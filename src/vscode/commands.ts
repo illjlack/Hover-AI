@@ -31,6 +31,7 @@ import { layerStateForUnsupported, panelSymbolOfRef } from '../core/panel-model.
 import type { PanelSymbol } from '../core/panel-model.ts';
 import { buildAnchor, documentRevisionOf, findOpenDocument, panelSymbolOf, relativePathOf, WORD_PATTERN } from './adapters.ts';
 import type { AnchorInDocument } from './adapters.ts';
+import { isCpp } from './code-analysis.ts';
 import { OPENAI_SECRET_KEY, readOpenAiModel, TOKEN_SECRET_KEY } from './config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './config.ts';
 import { readHoverSettings } from './settings.ts';
@@ -58,7 +59,6 @@ export interface CommandDeps {
   selectConnection(provider: ConnectionProvider): Promise<void>;
   selectOpenAiModel(selection: OpenAiModelSelection, validatedKey: string): Promise<void>;
   analyzeCode(kind: CodeAnalysisKind): Promise<void>;
-  enableDiffNotes(): Promise<void>;
   logger: Logger;
   /**
    * 状态栏。03 §3.4 要求「命令面板入口必须给反馈」（例如 `retryThis` 在没有可重试
@@ -197,8 +197,7 @@ export function notYetAvailable(title: string, milestone: Milestone): CommandHan
 type M3CommandId =
   | 'hoverAi.explainSymbol'
   | 'hoverAi.explainSelection'
-  | 'hoverAi.explainDiff'
-  | 'hoverAi.enableCodexDiffNotes'
+  | 'hoverAi.explainSelectionHistory'
   | 'hoverAi.selectOpenAiModel'
   | 'hoverAi.configureConnection'
   | 'hoverAi.setToken'
@@ -415,19 +414,7 @@ function promptGatewayToken(): Thenable<string | undefined> {
 
 const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHandler>> = {
   'hoverAi.explainSelection': (deps) => () => deps.analyzeCode('selection'),
-  'hoverAi.explainDiff': (deps) => () => deps.analyzeCode('diff'),
-  'hoverAi.enableCodexDiffNotes': (deps) => {
-    let installing = false;
-    return async () => {
-      if (installing) return;
-      installing = true;
-      try {
-        await deps.enableDiffNotes();
-      } finally {
-        installing = false;
-      }
-    };
-  },
+  'hoverAi.explainSelectionHistory': (deps) => () => deps.analyzeCode('history'),
   'hoverAi.configureConnection': (deps) => {
     let configuring = false;
     return async () => {
@@ -436,14 +423,22 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
       let stage = 'read';
       let failureMessage = '无法读取已保存的 AI 连接，请重试。';
       try {
+        const previous = deps.getConfig().runtime;
         const choice = await vscode.window.showQuickPick([
           { label: 'OpenAI 官方（GPT）', description: '只需 OpenAI API Key', provider: 'openai' },
           { label: '内网网关', description: '使用现有的网关、模型和令牌来源', provider: 'gateway' },
+          previous.provider === 'openai'
+            ? { label: '选择 OpenAI 模型', command: 'hoverAi.selectOpenAiModel' }
+            : { label: '更新网关令牌', command: 'hoverAi.setToken' },
+          { label: '诊断 AI 连接', command: 'hoverAi.diagnose' },
         ] as const, { title: 'Hover AI · 配置 AI 连接' });
         if (choice === undefined) return;
+        if (choice.command !== undefined) {
+          await vscode.commands.executeCommand(choice.command);
+          return;
+        }
 
         const settings = vscode.workspace.getConfiguration('hoverAi');
-        const previous = deps.getConfig().runtime;
         if (choice.provider === 'openai') {
           const savedKey = await deps.secrets.get(OPENAI_SECRET_KEY);
           const input = await vscode.window.showInputBox({
@@ -586,6 +581,11 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
    * 通用路径。钩子抛错时同样退回通用路径，并对错误记 warn（不让命令整体失败）。
    */
   'hoverAi.explainSymbol': (deps) => async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (editor?.selection.isEmpty === false && isCpp(editor.document)) {
+      await deps.analyzeCode('selection');
+      return;
+    }
     /**
      * 把状态栏从 `querying` 临时态恢复成真实状态。
      * 注入时交给 `extension.ts`（它知道网关结论与 clamp 提示）；未注入时兜底成 `ready`。
@@ -938,10 +938,9 @@ const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHa
  * （`test/unit/extension-manifest.test.ts` 锁的是 `package.json` 那一侧）。
  */
 const COMMAND_SPECS: readonly CommandSpec[] = [
-  { id: 'hoverAi.explainSymbol', title: '解释当前符号', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSymbol'] },
+  { id: 'hoverAi.explainSymbol', title: '解释当前代码', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSymbol'] },
   { id: 'hoverAi.explainSelection', title: '解释选中代码', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSelection'] },
-  { id: 'hoverAi.explainDiff', title: '解释当前差异', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainDiff'] },
-  { id: 'hoverAi.enableCodexDiffNotes', title: '启用 AI 改动说明', milestone: 'M3', factory: M3_HANDLERS['hoverAi.enableCodexDiffNotes'] },
+  { id: 'hoverAi.explainSelectionHistory', title: '解释这次提交的改动', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSelectionHistory'] },
   { id: 'hoverAi.openPanel', title: '打开讲解面板', milestone: 'M5', factory: M5_HANDLERS['hoverAi.openPanel'] },
   { id: 'hoverAi.setToken', title: '设置网关令牌', milestone: 'M3', factory: M3_HANDLERS['hoverAi.setToken'] },
   { id: 'hoverAi.configureConnection', title: '配置 AI 连接', milestone: 'M3', factory: M3_HANDLERS['hoverAi.configureConnection'] },

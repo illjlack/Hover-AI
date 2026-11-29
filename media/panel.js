@@ -93,7 +93,6 @@
       '  <div class="panel-tools" id="tools"></div>' +
       '</header>' +
       '<main class="panel-body" id="body">' +
-      '  <section id="diff-review" hidden aria-label="逐块改动说明"></section>' +
       '  <section id="code-analysis" hidden aria-live="polite"></section>' +
       '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
       '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
@@ -122,12 +121,12 @@
     dom = {
       root: root,
       body: root.querySelector('#body'),
+      header: root.querySelector('.panel-header'),
       title: root.querySelector('#title'),
       subtitle: root.querySelector('#subtitle'),
       tools: root.querySelector('#tools'),
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
-      diffReview: root.querySelector('#diff-review'),
       chat: root.querySelector('.panel-chat'),
       composer: root.querySelector('#composer'),
       callers: root.querySelector('#callers'),
@@ -232,7 +231,6 @@
       header: next.symbol,
       needsRefresh: next.needsRefresh,
       codeAnalysis: next.codeAnalysis,
-      diffReview: next.diffReview,
       incomingCalls: next.incomingCalls,
       outgoingCalls: next.outgoingCalls,
       layers: next.layers,
@@ -268,16 +266,13 @@
 
     renderHeader(next);
     var analyzing = Boolean(next.codeAnalysis);
-    var reviewing = Boolean(next.diffReview);
-    var specialMode = analyzing || reviewing;
-    renderCallSection(dom.callers, specialMode ? undefined : next.incomingCalls, '谁调用了它', true);
-    renderCallSection(dom.callees, specialMode ? undefined : next.outgoingCalls, '它调用谁', false);
-    dom.sections.hidden = specialMode;
-    dom.chat.hidden = specialMode;
-    dom.composer.hidden = specialMode;
+    renderCallSection(dom.callers, analyzing ? undefined : next.incomingCalls, '谁调用了它', true);
+    renderCallSection(dom.callees, analyzing ? undefined : next.outgoingCalls, '它调用谁', false);
+    dom.sections.hidden = analyzing;
+    dom.chat.hidden = analyzing;
+    dom.composer.hidden = analyzing;
     renderCodeAnalysis(next.codeAnalysis);
-    renderDiffReview(next.diffReview);
-    if (!specialMode) {
+    if (!analyzing) {
       renderSections(next);
       renderChat(next);
     }
@@ -291,10 +286,6 @@
     var callersOpened = next.incomingCalls && next.incomingCalls.kind === 'loading'
       && !(previous && previous.incomingCalls && previous.incomingCalls.kind === 'loading');
     dom.body.scrollTop = analyzing ? 0 : arrivedAnswer ? dom.body.scrollHeight : callersOpened ? 0 : scrollTop;
-    if (reviewing && next.diffReview.activeId && previous?.diffReview?.activeId !== next.diffReview.activeId) {
-      var activeBlock = dom.diffReview.querySelector('.panel-diff-active');
-      if (typeof activeBlock?.scrollIntoView === 'function') activeBlock.scrollIntoView({ block: 'nearest' });
-    }
     lastSignature = signatureOf(next);
   }
 
@@ -352,20 +343,21 @@
 
   function renderHeader(next) {
     var symbol = next.symbol;
-    if (next.diffReview) {
-      dom.title.textContent = '逐块改动说明';
-      dom.subtitle.textContent = next.diffReview.file;
-      dom.tools.textContent = '';
-      var dismiss = button(symbol ? '返回符号讲解' : '关闭');
-      dismiss.addEventListener('click', function () { vscode.postMessage({ type: 'close-diff-review' }); });
-      dom.tools.appendChild(dismiss);
-      return;
-    }
+    dom.header.className = next.codeAnalysis ? 'panel-header panel-reading-header' : 'panel-header';
     if (next.codeAnalysis) {
-      dom.title.textContent = next.codeAnalysis.kind === 'diff' ? '解释当前差异' : '解释选中代码';
-      dom.subtitle.textContent = next.codeAnalysis.subtitle;
+      var review = next.codeAnalysis;
+      dom.title.textContent = review.kind === 'history' ? '提交改动讲解' : (review.reading?.title || '选区讲解');
+      dom.subtitle.textContent = review.sourceLine ? '' : review.subtitle;
+      if (review.sourceLine) dom.subtitle.appendChild(selectionLineButton(review.subtitle, review.sourceLine));
+      var commit = review.kind === 'history' ? review.commits?.[0] : undefined;
+      if (commit) {
+        var reference = el('code', 'panel-history-reference', commit.hash.slice(0, 8));
+        reference.title = commit.hash;
+        dom.subtitle.appendChild(reference);
+      }
       dom.tools.textContent = '';
-      var close = button(symbol ? '返回符号讲解' : '关闭');
+      var close = button(symbol ? '返回' : '×', 'panel-button panel-reading-dismiss');
+      close.setAttribute('aria-label', symbol ? '返回符号讲解' : '关闭选区讲解');
       close.addEventListener('click', function () {
         vscode.postMessage({ type: 'close-code-analysis' });
       });
@@ -395,6 +387,13 @@
     }
   }
 
+  function selectionLineButton(label, line) {
+    var link = button(label, 'panel-reading-line');
+    link.title = '跳到源码第 ' + line + ' 行';
+    link.addEventListener('click', function () { vscode.postMessage({ type: 'jump-to-selection-line', line: line }); });
+    return link;
+  }
+
   function renderCodeAnalysis(review) {
     dom.codeAnalysis.hidden = !review;
     dom.codeAnalysis.textContent = '';
@@ -405,63 +404,94 @@
     }
     if (review.status === 'failed') {
       dom.codeAnalysis.appendChild(el('p', 'panel-failed-text', review.message));
+      if (review.canRetry) {
+        var retry = button('重试');
+        retry.addEventListener('click', function () { vscode.postMessage({ type: 'retry-code-analysis' }); });
+        dom.codeAnalysis.appendChild(retry);
+      }
       return;
     }
-    var headings = review.kind === 'diff'
-      ? ['改了什么', '改动前后', '影响与验证']
-      : ['这段做什么', '执行过程', '输入、输出与边界'];
-    var sections = [review.sections.what, review.sections.behavior, review.sections.impact];
-    sections.forEach(function (text, index) {
-      var group = el('section', 'panel-section');
-      group.appendChild(el('h2', 'panel-section-title', headings[index]));
-      group.appendChild(el('div', 'panel-content', text));
-      dom.codeAnalysis.appendChild(group);
+    if (review.reading) {
+      renderSelectionReading(review);
+      return;
+    }
+    if (review.kind === 'history') renderHistoryReading(review);
+  }
+
+  function historyText(tag, className, text) {
+    var parts = text.split(/`([^`\n]+)`/);
+    if (parts.length === 1) return el(tag, className, text);
+    var node = el(tag, className);
+    parts.forEach(function (part, index) {
+      if (part) node.appendChild(index % 2 ? el('code', 'panel-history-code', part) : el('span', '', part));
     });
+    return node;
   }
 
-  function renderDiffReview(review) {
-    dom.diffReview.hidden = !review;
-    dom.diffReview.textContent = '';
-    if (!review) return;
-    if (review.notice) dom.diffReview.appendChild(el('p', 'panel-callers-status', review.notice));
-    if (review.blocks.length === 0 && !review.notice) {
-      dom.diffReview.appendChild(el('p', 'panel-callers-status', '当前比较没有文本改动。'));
-    }
-    function lineLabel(start, count) {
-      if (count === 0) return '插入/删除点 ' + Math.max(1, start);
-      return count === 1 ? String(start) : start + '–' + (start + count - 1);
-    }
-    for (var block of review.blocks) {
-      var group = el('section', block.id === review.activeId ? 'panel-diff-block panel-diff-active' : 'panel-diff-block');
-      var jump = button('旧 ' + lineLabel(block.oldStart, block.oldLines) + ' / 新 ' + lineLabel(block.newStart, block.newLines), 'panel-call-site');
-      jump.title = '跳到此改动块';
-      jump.addEventListener('click', diffBlockAction('jump-to-diff-block', block.id));
-      group.appendChild(jump);
-      if (block.status === 'ready') {
-        group.appendChild(el('div', 'panel-diff-source', block.source === 'saved' ? '已有改动说明' : 'Hover AI 解释'));
-        var fields = [
-          ['改了什么', block.sections.what], ['为什么改', block.why],
-          ['改动前后', block.sections.behavior], ['影响与验证', block.sections.impact],
-        ];
-        for (var field of fields) {
-          if (!field[1]) continue;
-          group.appendChild(el('h3', 'panel-section-title', field[0]));
-          group.appendChild(el('div', 'panel-content', field[1]));
-        }
-      } else if (block.status === 'loading') {
-        group.appendChild(el('p', 'panel-callers-status', '正在解释该块…'));
-      } else {
-        group.appendChild(el('p', 'panel-callers-status', block.status === 'failed' ? block.message : '说明未匹配'));
-        var explain = button('解释此块');
-        explain.addEventListener('click', diffBlockAction('explain-diff-block', block.id));
-        group.appendChild(explain);
+  function renderHistoryReading(review) {
+    var content = el('div', 'panel-history-reading');
+    if (review.notice) content.appendChild(el('p', 'panel-callers-status', review.notice));
+    var sections = review.sections;
+    if (sections) {
+      content.appendChild(historyText('p', 'panel-reading-summary panel-history-summary', sections.what));
+      if (sections.before || sections.after) {
+        var compare = el('dl', 'panel-history-compare');
+        [['改动前', sections.before], ['改动后', sections.after]].forEach(function (entry) {
+          if (!entry[1]) return;
+          var row = el('div', 'panel-history-compare-row');
+          row.appendChild(el('dt', '', entry[0]));
+          row.appendChild(historyText('dd', '', entry[1]));
+          compare.appendChild(row);
+        });
+        content.appendChild(compare);
       }
-      dom.diffReview.appendChild(group);
+      [['为什么改', sections.behavior], ['行为与影响', sections.impact]].forEach(function (entry) {
+        var group = el('section', 'panel-history-detail');
+        group.appendChild(el('h2', 'panel-section-title', entry[0]));
+        group.appendChild(historyText('p', '', entry[1]));
+        content.appendChild(group);
+      });
     }
+    if (review.commits?.length) {
+      var evidence = el('details', 'panel-history-evidence');
+      evidence.appendChild(el('summary', '', '原始提交说明'));
+      for (var commit of review.commits) {
+        evidence.appendChild(el('code', 'panel-history-full-hash', commit.hash));
+        evidence.appendChild(el('div', 'panel-content', commit.message || '无提交说明'));
+      }
+      content.appendChild(evidence);
+    }
+    dom.codeAnalysis.appendChild(content);
   }
 
-  function diffBlockAction(type, id) {
-    return function () { vscode.postMessage({ type: type, id: id }); };
+  function renderSelectionReading(review) {
+    var reading = review.reading;
+    dom.codeAnalysis.appendChild(el('p', 'panel-reading-summary', reading.summary));
+    if (reading.steps.length) {
+      var steps = el('section', 'panel-reading-section');
+      steps.appendChild(el('h2', 'panel-section-title', '关键代码'));
+      for (var step of reading.steps) {
+        var row = el('div', 'panel-reading-step');
+        var label = step.start === step.end ? String(step.start) : step.start + '–' + step.end;
+        row.appendChild(selectionLineButton(label, step.start));
+        row.appendChild(el('p', 'panel-reading-explanation', step.explanation));
+        steps.appendChild(row);
+      }
+      dom.codeAnalysis.appendChild(steps);
+    }
+    if (reading.variables.length) {
+      var variables = el('details', 'panel-reading-section panel-reading-variables');
+      variables.appendChild(el('summary', 'panel-section-title', '变量速查（' + reading.variables.length + '）'));
+      var list = el('dl', 'panel-reading-variable-list');
+      for (var variable of reading.variables) {
+        var term = el('dt');
+        term.appendChild(el('code', 'panel-reading-name', variable.name));
+        list.appendChild(term);
+        list.appendChild(el('dd', '', variable.purpose));
+      }
+      variables.appendChild(list);
+      dom.codeAnalysis.appendChild(variables);
+    }
   }
 
   /**

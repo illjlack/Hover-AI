@@ -522,7 +522,10 @@ function resolveTerms(
  * `registerHover` 的本次激活新建。`deactivate` 之后没人再持有它，下一次 `activate`
  * 拿不到旧缓存——不会跨激活泄漏（模块级缓存会）。
  */
+type CreateLlmClient = (snapshot: HoverAiConfigSnapshot, token: string) => LlmClient;
+
 interface ExplainerRuntime {
+  createClient?: CreateLlmClient;
   ensureSyntax(): Promise<SyntaxHandle | null>;
   /**
    * 已经初始化成功的解析器；**没热身过就是 `null`**（不在这里等 Promise）。
@@ -541,6 +544,7 @@ interface ExplainerRuntime {
 export interface ExplainerOptions {
   getConfig(): HoverAiConfigSnapshot;
   getToken(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
+  createClient?: CreateLlmClient;
   extensionPath: string;
   logger: Logger;
   /**
@@ -639,6 +643,7 @@ function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
 
   return {
     ensureSyntax,
+    createClient: opts.createClient,
     currentSyntax: () => readySyntax,
     glossaryDeps,
     snapshot: () => opts.getConfig(),
@@ -673,6 +678,7 @@ function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
  * 依赖它。面板侧共用同一份内部件由 {@link createPanelExplainer} 负责。
  */
 export interface L0L1ExplainerDeps {
+  createClient?: CreateLlmClient;
   /** 取源码；返回 null 表示读不到（不在工作区 / 文件被删）。 */
   source(ref: SymbolRef): Promise<string | null>;
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
@@ -768,7 +774,7 @@ export function createL0L1Explainer(
     if (token === null) return empty; // 正常路径由 decide() 的 hasToken 闸住，这里只是兜底
     if (signal.aborted || explanationRef(ref, deps.getConfig()).cacheScope !== scopedRef.cacheScope) return empty;
 
-    const llm = new LlmClient(snapshot.runtime, token);
+    const llm = deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token);
     const { glossary, versions } = deps.glossary(ref);
     const tagIndex = deps.tagIndexFor?.(ref) ?? deps.tagIndex;
     const explainDeps: ExplainDeps = {
@@ -839,6 +845,7 @@ function makeL0L1Explainer(
     glossary: runtime.glossaryDeps,
     getConfig: runtime.snapshot,
     getToken: runtime.token,
+    createClient: runtime.createClient,
     logger,
     ...(memory !== undefined ? { memory } : {}),
     ...(budget !== undefined ? { budget } : {}),
@@ -859,6 +866,7 @@ export function createHoverExplainer(opts: ExplainerOptions): ReturnType<typeof 
  * {@link createPanelExplainer} 完成。
  */
 export interface DeepLayerDeps {
+  createClient?: CreateLlmClient;
   /** 取源码；返回 null 表示读不到（不在工作区 / 文件被删）。 */
   source(ref: SymbolRef): Promise<string | null>;
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
@@ -955,7 +963,7 @@ export function createDeepLayerRequester(
         source,
         {
           syntax,
-          client: new LlmClient(snapshot.runtime, token),
+          client: deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token),
           config: snapshot.runtime,
           logger: deps.logger,
           glossary,
@@ -1058,6 +1066,7 @@ function languageIdOf(relPath: string): string {
 
 /** 追问请求器的依赖。每一项都是窄接口，测试可以整组替换（不启动 VS Code）。 */
 export interface FollowupRequesterDeps {
+  createClient?: CreateLlmClient;
   /** 取源码；返回 null 表示读不到（不在工作区 / 文件被删）。 */
   source(ref: SymbolRef): Promise<string | null>;
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
@@ -1181,7 +1190,7 @@ export function createFollowupRequester(
     const result = await run(
       { symbol: symbolInput, question, history: turns, signal },
       {
-        complete: (options) => new LlmClient(snapshot.runtime, token).complete(options),
+        complete: (options) => (deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token)).complete(options),
         systemPrefix: buildExplainSystem(projectProfileFor(ref)),
         logger: deps.logger,
         config: snapshot.runtime,
@@ -1299,6 +1308,7 @@ export function createPanelExplainer(opts: ExplainerOptions): {
     glossary: runtime.glossaryDeps,
     getConfig: runtime.snapshot,
     getToken: runtime.token,
+    createClient: runtime.createClient,
     logger: opts.logger,
     prev,
     ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
@@ -1326,6 +1336,7 @@ export function createPanelExplainer(opts: ExplainerOptions): {
     syntax: runtime.ensureSyntax,
     getConfig: runtime.snapshot,
     getToken: runtime.token,
+    createClient: runtime.createClient,
     logger: opts.logger,
     prev,
     ...(opts.budget !== undefined ? { budget: opts.budget } : {}),

@@ -223,11 +223,13 @@ export class LlmClient {
    * 合法是为了已有构造点（CLI、测试桩、假 client）不必一次性改签名。
    */
   private readonly logger: Logger | undefined;
+  private readonly onCompleted: (() => void) | undefined;
 
-  constructor(config: RuntimeConfig, token: string, logger?: Logger) {
+  constructor(config: RuntimeConfig, token: string, logger?: Logger, onCompleted?: () => void) {
     this.config = config;
     this.token = token;
     this.logger = logger;
+    this.onCompleted = onCompleted;
   }
 
   /** 网关根地址，不带尾斜杠。 */
@@ -306,7 +308,9 @@ export class LlmClient {
 
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt += 1) {
       try {
-        return await this.completeOnce(attemptOptions);
+        const result = await this.completeOnce(attemptOptions);
+        if (!options.signal?.aborted) this.onCompleted?.();
+        return result;
       } catch (err) {
         // 用户已取消时，底层 fetch 有时抛的是自定义 reason / 裸 DOMException，未必是
         // 带 kind 的 GatewayError；先按 signal 状态统一成 cancelled，避免落进下面的

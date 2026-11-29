@@ -15,8 +15,8 @@
 
 import * as vscode from 'vscode';
 
-/** 状态栏能表达的五个状态。 */
-export type HoverAiStatus = 'starting' | 'ready' | 'querying' | 'offline' | 'indexMissing';
+/** 状态栏可显示的状态。 */
+export type HoverAiStatus = 'starting' | 'ready' | 'querying' | 'unverified' | 'offline' | 'indexMissing';
 
 export interface StatusBar {
   /**
@@ -36,6 +36,7 @@ const STATUS_TEXT: Readonly<Record<HoverAiStatus, string>> = {
   starting: '$(sync~spin) HoverAI: 启动中',
   ready: '$(check) HoverAI: 就绪',
   querying: '$(sync~spin) HoverAI: 查询中',
+  unverified: '$(question) HoverAI: 连接待确认',
   offline: '$(cloud-offline) HoverAI: 离线',
   indexMissing: '$(database) HoverAI: 索引未建立',
 };
@@ -45,7 +46,8 @@ const STATUS_HINT: Readonly<Record<HoverAiStatus, string>> = {
   starting: '正在读取配置并探测网关。',
   ready: '悬停即可获得解释。',
   querying: '正在为光标处的符号生成解释。',
-  offline: '网关不可用或未配置令牌，只使用本地缓存与离线提示。',
+  unverified: '后台连接检查未通过。读代码时仍可尝试生成讲解。',
+  offline: '当前无法生成新讲解。已有讲解可以继续查看。',
   indexMissing: '本地符号索引尚未建立，部分符号可能只有骨架信息。',
 };
 

@@ -45,6 +45,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -146,6 +147,7 @@ interface FakeContext {
 }
 
 interface UriLike {
+  query?: string;
   scheme: string;
   path: string;
   fsPath: string;
@@ -322,6 +324,7 @@ function createFakeHost(): FakeHost {
     Hover,
     Disposable,
     StatusBarAlignment: { Left: 1, Right: 2 },
+    TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     ProgressLocation: { Notification: 15 },
     TextEditorRevealType: { InCenter: 2 },
     workspace: {
@@ -616,6 +619,7 @@ interface FakeDocument {
   languageId: string;
   version: number;
   lineCount: number;
+  lineAt(line: number): { text: string };
   getText(range?: { start: { line: number; character: number }; end: { line: number; character: number } }): string;
   getWordRangeAtPosition(position: { line: number; character: number }, pattern: RegExp): unknown;
 }
@@ -641,6 +645,7 @@ function createDemoDocument(
     languageId: 'cpp',
     version: 7,
     lineCount: lines.length,
+    lineAt(line) { return { text: lines[line] ?? '' }; },
     getText(range) {
       if (range === undefined) return source;
       const start = range.start;
@@ -777,7 +782,7 @@ test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对�
   });
   await ext.activate(active);
   await tick();
-  const panelRegistration = HOST.webviewRegistrations.at(-1);
+  const panelRegistration = HOST.webviewRegistrations.findLast((entry) => entry.viewType === 'hoverAi-panel');
   assert.ok(panelRegistration);
   let receive: ((raw: unknown) => void) | undefined;
   let panelState: { needsRefresh?: boolean; layers?: Record<string, { text?: string }> } | undefined;
@@ -1116,239 +1121,87 @@ test('选择 OpenAI 模型：从已保存 Key 加载列表，验证后切换，�
   assert.equal(context.globalState.get('hoverAi.openAiModelSelection'), undefined);
 });
 
-test('启用 AI 改动说明保留已有项目指令，并升级旧版 C/C++ 说明规则', async (t) => {
-  freshHost();
-  const root = mkdtempSync(join(tmpdir(), 'hover-ai-enable-notes-'));
-  const extensionDir = join(root, 'extension');
-  const repo = join(root, 'repo');
-  mkdirSync(join(extensionDir, 'dist', 'vendor'), { recursive: true });
-  mkdirSync(join(repo, '.git'), { recursive: true });
-  writeFileSync(join(extensionDir, 'dist', 'diff-notes.js'), 'fixture helper\n');
-  writeFileSync(join(extensionDir, 'dist', 'vendor', 'diff-LICENSE'), 'fixture license\n');
-  writeFileSync(join(repo, 'AGENTS.md'), '# Existing rules\nPreserve this section.\n');
-  const window = HOST.api['window'] as { activeTextEditor: unknown };
-  window.activeTextEditor = { document: createDemoDocument(HOST.api, join(repo, 'sample.cpp')) };
-  const ext = await loadExtension();
-  t.after(() => {
-    ext.deactivate();
-    window.activeTextEditor = undefined;
-    rmSync(root, { recursive: true, force: true });
-  });
-  const context = HOST.createContext();
-  const Uri = HOST.api['Uri'] as { file(path: string): UriLike };
-  context.extensionUri = Uri.file(extensionDir);
-  await ext.activate(context);
-  const enable = HOST.commands.get('hoverAi.enableCodexDiffNotes');
-  assert.ok(enable);
-  await enable();
-  const agentFile = join(repo, 'AGENTS.md');
-  const initial = readFileSync(agentFile, 'utf8');
-  assert.match(initial, /完成文本源码改动和验证后/);
-  writeFileSync(agentFile, initial.replace('完成文本源码改动和验证后', '完成 C/C++ 代码改动和验证后') + '\n# Repository footer\n');
-  await enable();
-  const rules = readFileSync(agentFile, 'utf8');
-  assert.match(rules, /^# Existing rules\nPreserve this section\./);
-  assert.equal((rules.match(/<!-- hover-ai:diff-notes-v1 -->/g) ?? []).length, 1);
-  assert.match(rules, /node \.hover-ai\/diff-notes\.js list/);
-  assert.match(rules, /完成文本源码改动和验证后/);
-  assert.match(rules, /# Repository footer/);
-  assert.equal(readFileSync(join(repo, '.hover-ai', 'diff-notes.js'), 'utf8'), 'fixture helper\n');
-  assert.match(readFileSync(join(repo, '.hover-ai', '.gitignore'), 'utf8'), /\/diff-notes\.json/);
-});
-
-test('打开 Diff 自动挂载已有说明，切换比较时丢开旧说明，只解释明确点选的未匹配块', async (t) => {
-  freshHost();
-  const directory = mkdtempSync(join(tmpdir(), 'hover-ai-notes-review-'));
-  mkdirSync(join(directory, '.git'));
-  mkdirSync(join(directory, '.hover-ai'));
-  const { identifyDiffBlocks } = await import('../../src/core/diff-notes.ts');
-  const base = '// beginning\n\nint limit() {\n  return 1;\n}\n';
-  const changed = base.replace('return 1', 'return 3');
-  const shifted = '// independent\n' + changed;
-  const identified = identifyDiffBlocks('limit.cpp', base, changed);
-  const confirmed = identified.blocks[0];
-  assert.ok(confirmed);
-  const pyBase = '# beginning\n\ndef limit():\n    return 1\n';
-  const pyChanged = pyBase.replace('return 1', 'return 3');
-  const pyDiff = identifyDiffBlocks('limit.py', pyBase, pyChanged);
-  const pyConfirmed = pyDiff.blocks[0];
-  assert.ok(pyConfirmed);
-  writeFileSync(join(directory, '.hover-ai', 'diff-notes.json'), JSON.stringify({
-    version: 1,
-    files: [
-      { file: 'limit.cpp', baseHash: identified.baseHash, target: 'worktree', notes: [{
-        id: confirmed.id, what: '预写说明', why: '临时故障恢复', behavior: '一次到三次', impact: '延迟增加',
-      }] },
-      { file: 'limit.py', baseHash: pyDiff.baseHash, target: 'worktree', notes: [{
-        id: pyConfirmed.id, what: '调整默认上限', why: '允许重试', behavior: '一次到三次', impact: '执行时长增加',
-      }] },
-    ],
-  }));
-
-  const location = join(directory, 'limit.cpp');
-  const working = createDemoDocument(HOST.api, location, shifted);
-  function gitDoc(ref: string, content: string, filename = location): FakeDocument {
-    const document = createDemoDocument(HOST.api, filename, content);
-    const query = JSON.stringify({ path: filename, ref });
-    return {
-      ...document,
-      uri: {
-        ...document.uri, scheme: 'git', path: filename + '.git', fsPath: filename + '.git',
-        query, toString: () => `git:${filename}?${query}`,
-      } as UriLike,
-    };
-  }
-  const head = gitDoc('HEAD', base);
-  const stage = gitDoc('~', changed);
-  const otherBase = gitDoc('another-ref', base.replace('// beginning', '// another baseline'));
-  const pyPath = join(directory, 'limit.py');
-  const pyHead = gitDoc('HEAD', pyBase, pyPath);
-  const pyWorking = createDemoDocument(HOST.api, pyPath, '# independent Python comment\n' + pyChanged);
-  pyHead.languageId = 'python';
-  pyWorking.languageId = 'python';
-  const TabInput = HOST.api['TabInputTextDiff'] as new (original: UriLike, modified: UriLike) => unknown;
-  let changedTab: (() => void) | undefined;
-  const window = HOST.api['window'] as { tabGroups?: unknown; activeTextEditor: unknown };
-  const group = { activeTab: { label: 'limit.cpp (Working Tree)', input: new TabInput(head.uri, working.uri) } };
-  window.tabGroups = {
-    activeTabGroup: group,
-    onDidChangeTabs(cb: () => void) { changedTab = cb; return { dispose() {} }; },
-  };
-  window.activeTextEditor = { document: working, selection: { active: { line: 4, character: 0 } } };
-  t.after(() => {
-    delete window.tabGroups;
-    window.activeTextEditor = undefined;
-  });
-  const workspace = HOST.api['workspace'] as { openTextDocument(uri: UriLike): Promise<unknown> };
-  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => {
-    const match = [head, stage, working, otherBase, pyHead, pyWorking].find((document) => document.uri === uri);
-    assert.ok(match);
-    return match;
-  });
-  HOST.secrets.set('hoverAi.token', 'fixture-review');
-  const modelCalls: string[] = [];
-  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/models')) return Response.json({ data: [] });
-    const request = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
-    modelCalls.push(request.messages[1]?.content ?? '');
-    return Response.json({ choices: [{ message: { content: '{"what":"按需解释","behavior":"加了注释","impact":"没有行为变更"}' }, finish_reason: 'stop' }] });
-  });
-  const ext = await loadExtension();
-  t.after(() => { ext.deactivate(); rmSync(directory, { recursive: true, force: true }); });
-  await ext.activate(HOST.createContext());
-  const registration = HOST.webviewRegistrations.at(-1);
-  assert.ok(registration);
-  let receive: ((raw: unknown) => void) | undefined;
-  type Review = { blocks: { id: string; status: string; newStart: number; source?: string }[] };
-  let review: Review | undefined;
-  registration.provider.resolveWebviewView({
-    visible: true,
-    show() {},
-    onDidDispose() { return { dispose() {} }; },
-    webview: {
-      cspSource: 'vscode-resource:',
-      asWebviewUri: (uri: UriLike) => uri,
-      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
-      async postMessage(message: { type: string; payload?: { diffReview?: Review } }) {
-        if (message.type === 'state') review = message.payload?.diffReview;
-        return true;
-      },
-    },
-  }, {}, createCancellationToken());
-  receive?.({ type: 'ready' });
-
-  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
-  assert.equal(modelCalls.length, 0);
-  assert.equal(review?.blocks.find((block) => block.id === confirmed.id)?.source, 'saved');
-  assert.equal(review?.blocks.find((block) => block.id === confirmed.id)?.newStart, confirmed.newStart + 1);
-  const missing = review?.blocks.find((block) => block.status === 'unmatched');
-  assert.ok(missing);
-  receive?.({ type: 'explain-diff-block', id: confirmed.id });
-  await tick();
-  assert.equal(modelCalls.length, 0);
-  receive?.({ type: 'explain-diff-block', id: missing.id });
-  for (let i = 0; review?.blocks.find((block) => block.id === missing.id)?.source !== 'generated' && i < 35; ++i) await tick(20);
-  assert.equal(modelCalls.length, 1);
-  assert.match(modelCalls[0] ?? '', /independent/);
-  assert.doesNotMatch(modelCalls[0] ?? '', /return 3/);
-
-  group.activeTab = { label: 'limit.cpp (Index)', input: new TabInput(head.uri, stage.uri) };
-  changedTab?.();
-  assert.equal(review, undefined, '切换时同步移除旧说明');
-  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
-  assert.deepEqual((review as Review | undefined)?.blocks.map((block) => block.status), ['unmatched']);
-  group.activeTab = { label: 'limit.cpp (Another Revision)', input: new TabInput(otherBase.uri, working.uri) };
-  changedTab?.();
-  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
-  assert.ok((review as Review | undefined)?.blocks.length);
-  assert.ok((review as Review | undefined)?.blocks.every((block) => block.status === 'unmatched'));
-  assert.equal(modelCalls.length, 1);
-
-  group.activeTab = { label: 'limit.py (Working Tree)', input: new TabInput(pyHead.uri, pyWorking.uri) };
-  changedTab?.();
-  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
-  const pythonReview = review as Review | undefined;
-  assert.equal(pythonReview?.blocks.find((block) => block.id === pyConfirmed.id)?.source, 'saved');
-  assert.equal(modelCalls.length, 1, '读取 Python 的已有说明同样不调用模型');
-  const pyMissing = pythonReview?.blocks.find((block) => block.status === 'unmatched');
-  assert.ok(pyMissing);
-  receive?.({ type: 'explain-diff-block', id: pyMissing.id });
-  for (let i = 0; modelCalls.length < 2 && i < 35; ++i) await tick(20);
-  assert.equal(modelCalls.length, 2);
-  assert.equal(JSON.parse(modelCalls[1] ?? '{}').language, 'python');
-});
-
-test('解释选区和差异：命令把不同的材料传给模型，并显示到侧栏', async (t) => {
+test('普通选区自动讲解，提交比较的红绿选区只引用当前提交', async (t) => {
   freshHost();
   const ext = await loadExtension();
   t.after(() => ext.deactivate());
-  const gap = Array.from({ length: 13 }, (_, index) => `// gap ${index}\n`).join('');
-  const code = (retry: number, verbose: number) => `bool run() {\n  int retry = ${retry};\n  while (retry--) tryAgain();\n}\n${gap}int verbose = ${verbose};\n`;
-  const before = createDemoDocument(HOST.api, '/fixtures/before.cpp', code(1, 0));
-  const after = createDemoDocument(HOST.api, '/fixtures/after.cpp', code(3, 1));
+  const repo = mkdtempSync(join(tmpdir(), 'hover-ai-selection-history-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'Test Author');
+  git('config', 'user.email', 'test@example.test');
+  const location = join(repo, 'run.cpp');
+  const code = (retry: number) => `bool run() {\n  int retry = ${retry};\n  while (retry--) tryAgain();\n}\n`;
+  writeFileSync(location, code(1));
+  git('add', 'run.cpp');
+  git('commit', '-qm', 'Initial implementation');
+  const initialHash = git('rev-parse', 'HEAD');
+  writeFileSync(location, code(3));
+  git('commit', '-qam', 'Allow two extra retries', '-m', 'Recover from transient failures.');
+  const changedHash = git('rev-parse', 'HEAD');
+  const after = createDemoDocument(HOST.api, location, code(3));
   const baseGetText = after.getText.bind(after);
   const selected = '  int retry = 3;\n  while (retry--) tryAgain();\n';
   after.getText = (range) => range === undefined ? baseGetText() : selected;
-  const TextDiffInput = HOST.api['TabInputTextDiff'] as new (original: UriLike, modified: UriLike) => unknown;
+  type SelectionEvent = { textEditor: unknown; selections: unknown[]; kind: number };
+  let selectionChanged: ((event: SelectionEvent) => void) | undefined;
   const window = HOST.api['window'] as {
     activeTextEditor: unknown;
-    tabGroups?: { activeTabGroup: { activeTab?: { input: unknown } } };
+    tabGroups?: { activeTabGroup: { activeTab?: { input: unknown; label?: string } } };
+    createStatusBarItem(): { text: string };
+    onDidChangeTextEditorSelection?: (listener: (event: SelectionEvent) => void) => { dispose(): void };
   };
-  window.activeTextEditor = {
-    document: after,
-    selection: { isEmpty: false, start: { line: 1, character: 0 }, end: { line: 3, character: 0 } },
+  const statusItem = window.createStatusBarItem();
+  t.mock.method(window, 'createStatusBarItem', () => statusItem);
+  const selection = {
+    isEmpty: false, start: { line: 1, character: 0 }, end: { line: 3, character: 0 },
+    isEqual(other: unknown) { return this === other; },
   };
+  const editor = { document: after, selection };
+  window.activeTextEditor = editor;
   window.tabGroups = { activeTabGroup: {} };
+  window.onDidChangeTextEditorSelection = (listener) => {
+    selectionChanged = listener;
+    return { dispose() {} };
+  };
   t.after(() => {
     delete window.tabGroups;
+    delete window.onDidChangeTextEditorSelection;
     window.activeTextEditor = undefined;
   });
-  const workspace = HOST.api['workspace'] as { openTextDocument(uri: UriLike): Promise<unknown> };
-  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => uri === before.uri ? before : after);
   HOST.secrets.set('hoverAi.token', 'fixture-analysis');
-  const prompts: { kind: string; material: string }[] = [];
+  const prompts: { kind: string; historySide?: string; material: string; context?: { before: string[]; after: string[] }; commits?: { hash: string; message: string; patch: string }[] }[] = [];
+  let historyModelUnavailable = false;
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/models')) return Response.json({ data: [] });
+    if (url.endsWith('/models')) return new Response('Model list unavailable', { status: 503 });
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer fixture-analysis');
     const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
-    const input = JSON.parse(body.messages[1]?.content ?? '{}') as { kind: string; material: string };
+    const input = JSON.parse(body.messages[1]?.content ?? '{}') as (typeof prompts)[number];
     prompts.push(input);
+    if (input.kind === 'history' && historyModelUnavailable) return new Response('Unavailable', { status: 400 });
     return Response.json({
-      choices: [{ message: { content: JSON.stringify({
-        what: input.kind === 'selection' ? '解释重试循环' : '重试次数发生变化',
+      choices: [{ message: { content: JSON.stringify(input.kind === 'selection' ? {
+        summary: '解释重试循环', steps: [{ start: 2, end: 3, explanation: '最多重试三次' }],
+        variables: [{ name: 'retry', purpose: '剩余重试次数' }],
+      } : {
+        what: '重试次数发生变化',
         behavior: '执行过程', impact: '影响',
       }) }, finish_reason: 'stop' }],
     });
   });
 
   await ext.activate(HOST.createContext());
-  const registration = HOST.webviewRegistrations.at(-1);
+  for (let i = 0; !statusItem.text.includes('连接待确认') && i < 20; ++i) await tick(20);
+  assert.match(statusItem.text, /连接待确认/);
+  const registration = HOST.webviewRegistrations.findLast((entry) => entry.viewType === 'hoverAi-panel');
   assert.ok(registration);
   let receive: ((raw: unknown) => void) | undefined;
-  let result: { kind: string; status: string; sections?: { what: string } } | undefined;
+  let result: { kind: string; status: string; reading?: { summary: string }; sections?: { what: string }; commits?: { hash: string; message: string }[] } | undefined;
+  const focusPolicies: boolean[] = [];
   registration.provider.resolveWebviewView({
     visible: true,
-    show() {},
+    show(preserveFocus: boolean) { focusPolicies.push(preserveFocus); },
     onDidDispose() { return { dispose() {} }; },
     webview: {
       cspSource: 'vscode-resource:',
@@ -1361,19 +1214,64 @@ test('解释选区和差异：命令把不同的材料传给模型，并显示�
     },
   }, {}, createCancellationToken());
   receive?.({ type: 'ready' });
-  const select = HOST.commands.get('hoverAi.explainSelection');
-  const diff = HOST.commands.get('hoverAi.explainDiff');
-  assert.ok(select && diff);
-  await select();
+  const select = HOST.commands.get('hoverAi.explainSymbol');
+  const history = HOST.commands.get('hoverAi.explainSelectionHistory');
+  assert.ok(select && history);
+  assert.ok(selectionChanged);
+  const initialSelection = { ...selection, end: { line: 2, character: 0 } };
+  editor.selection = initialSelection;
+  selectionChanged({ textEditor: editor, selections: [initialSelection], kind: 2 });
+  editor.selection = selection;
+  selectionChanged({ textEditor: editor, selections: [selection], kind: 2 });
+  assert.equal(prompts.length, 0, '拖选期间不发请求');
+  for (let i = 0; result?.status !== 'ready' && i < 50; ++i) await tick(20);
+  assert.equal(prompts.length, 1);
   assert.equal(prompts[0]?.material, selected);
-  assert.equal(result?.sections?.what, '解释重试循环');
+  assert.equal(result?.reading?.summary, '解释重试循环');
+  assert.match(statusItem.text, /就绪/, '实际生成成功后更新共享连接状态');
+  assert.equal(prompts[0]?.context?.before[0], 'bool run() {');
+  assert.deepEqual(focusPolicies, [true]);
 
-  window.tabGroups.activeTabGroup.activeTab = { input: new TextDiffInput(before.uri, after.uri) };
-  await diff();
-  assert.match(prompts[1]?.material ?? '', /-  int retry = 1;/);
-  assert.match(prompts[1]?.material ?? '', /\+  int retry = 3;/);
-  assert.doesNotMatch(prompts[1]?.material ?? '', /verbose/);
+  await select();
+  assert.equal(prompts[1]?.material, selected);
+  assert.equal(result?.reading?.summary, '解释重试循环');
+
+  await history();
+  assert.equal(prompts.length, 2, '普通编辑器选区不会按历史提交解释');
+  const revision = (ref: string, retry: number) => {
+    const document = createDemoDocument(HOST.api, location, code(retry));
+    document.uri = { ...document.uri, scheme: 'git', query: JSON.stringify({ path: location, ref }), toString: () => `git:${location}?${ref}` };
+    document.getText = () => `  int retry = ${retry};\n  while (retry--) tryAgain();\n`;
+    return document;
+  };
+  const historicalAfter = { document: revision(changedHash, 3), selection };
+  const historicalBefore = { document: revision(initialHash, 1), selection };
+  window.tabGroups.activeTabGroup.activeTab = { input: undefined, label: `${changedHash.slice(0, 8)} - Allow two extra retries (1 file)` };
+  window.activeTextEditor = historicalAfter;
+  selectionChanged({ textEditor: historicalAfter, selections: [selection], kind: 2 });
+  for (let i = 0; prompts.length < 3 && i < 100; ++i) await tick(20);
+  for (let i = 0; result?.kind !== 'history' || result.status !== 'ready'; ++i) {
+    if (i >= 50) break;
+    await tick(20);
+  }
+  assert.equal(prompts[2]?.kind, 'history');
+  assert.equal(prompts[2]?.historySide, 'after');
+  assert.equal(prompts[2]?.material, selected);
+  const commits = prompts[2]?.commits;
+  assert.deepEqual(commits?.map((commit) => commit.hash), [changedHash]);
+  assert.match(commits?.find((commit) => commit.hash === changedHash)?.message ?? '', /Recover from transient failures/);
+  assert.match(commits?.find((commit) => commit.hash === changedHash)?.patch ?? '', /\+  int retry = 3;/);
   assert.equal(result?.sections?.what, '重试次数发生变化');
+  assert.ok(result?.commits?.some((commit) => commit.hash === changedHash));
+
+  historyModelUnavailable = true;
+  window.activeTextEditor = historicalBefore;
+  selectionChanged({ textEditor: historicalBefore, selections: [selection], kind: 3 });
+  await history();
+  assert.equal(prompts[3]?.historySide, 'before');
+  assert.match(prompts[3]?.commits?.[0]?.patch ?? '', /-  int retry = 1;/);
+  assert.equal(result?.status, 'ready');
+  assert.ok(result?.commits?.some((commit) => commit.hash === changedHash), 'AI 连接失败时仍显示 Git 提交');
 });
 
 test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的同名函数', async (t) => {
@@ -1460,7 +1358,7 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
     return { revealRange: () => {} };
   });
   await ext.activate(HOST.createContext());
-  const registration = HOST.webviewRegistrations.at(-1);
+  const registration = HOST.webviewRegistrations.findLast((entry) => entry.viewType === 'hoverAi-panel');
   assert.ok(registration);
   let receive: ((raw: unknown) => void) | undefined;
   type Result = { kind: string; groups: { sites: { id: string; label: string }[]; definitionId?: string }[] };
@@ -1551,7 +1449,8 @@ test('enabled 从 false 改成 true：配置事件触发后补上 HoverProvider 
   ext.deactivate();
 
   assert.ok(hoverCount >= 2, `补注册后应有两个 HoverProvider（符号块 + 内容块），实际 ${hoverCount}`);
-  assert.equal(webviewCount, 1, `补注册后应有一个 WebviewViewProvider，实际 ${webviewCount}`);
+  assert.equal(webviewCount, 2, `补注册后应有两个 WebviewViewProvider，实际 ${webviewCount}`);
+  assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel', 'hoverAi-panel-left']);
 });
 
 test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover 返回非空 Hover（离线路径，零网络）', async (t) => {

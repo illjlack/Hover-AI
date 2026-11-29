@@ -207,7 +207,7 @@ interface HarnessDeps {
 }
 
 interface Harness {
-  controller: { resolveWebviewView(view: unknown, ctx: unknown, token: unknown): void; showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>; retry(layer: PanelLayer): Promise<void>; dispose(): void };
+  controller: { resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void; showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>; retry(layer: PanelLayer): Promise<void>; dispose(): void };
   /** 当前（或下一个）假视图；`recreateView()` 后指向新视图。 */
   view: FakeView;
   /** 重建视图：先 dispose 旧的，再 resolve 一个新的并等待 ready。 */
@@ -446,6 +446,30 @@ test('缺陷2：视图重建后 ready 会补发内存中的符号与对话历史
     '标题必须回到原符号，而不是「讲解」'
   );
   assert.equal((state['turns'] as unknown[] | undefined)?.length, 1, '对话历史必须还在');
+});
+
+test('左右视图共享讲解和请求，关闭主视图后仍更新左侧', async () => {
+  const pending = deferred<LayerState>();
+  const h = await setup({ requestLayer: async () => pending.promise });
+  const mirror = makeView();
+  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
+  await h.controller.showSymbol(sym('shared'), { preserveFocus: true });
+  assert.equal(mirror.latestState(), undefined, '左侧独立等待 ready');
+  mirror.send({ type: 'ready' });
+  assert.deepEqual(mirror.latestState(), h.view.latestState());
+
+  const request = h.controller.retry('L0');
+  await flush();
+  assert.equal(h.layerCalls.length, 1, '两个视图只生成一次');
+  assert.deepEqual(mirror.latestState(), h.view.latestState());
+  h.view.dispose();
+  assert.equal(h.layerCalls[0]?.signal.aborted, false, '另一侧仍在显示请求');
+  pending.resolve({ kind: 'content', text: '同一份讲解', truncated: false });
+  await request;
+  assert.equal(layerOf(mirror.latestState(), 'L0')['text'], '同一份讲解');
+  await h.recreateView();
+  assert.deepEqual(h.view.latestState(), mirror.latestState());
+  h.controller.dispose();
 });
 
 test('缺陷2：首次 resolve（无符号、无对话）仍推送一份空状态，语义不变', async () => {

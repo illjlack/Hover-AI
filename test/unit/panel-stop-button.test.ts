@@ -545,7 +545,7 @@ test('webview：两侧出站消息类型一一对应（每次 postMessage 都必
       : type === 'retry' ? { type, layer: 'L0' }
       : type === 'expand-archived' ? { type, symbolId: 's' }
       : type === 'jump-to-call' ? { type, id: 'call-site' }
-      : type === 'jump-to-diff-block' || type === 'explain-diff-block' ? { type, id: 'diff-block' }
+      : type === 'jump-to-selection-line' ? { type, line: 7 }
       : { type };
     assert.notEqual(
       parseInboundMessage(sample),

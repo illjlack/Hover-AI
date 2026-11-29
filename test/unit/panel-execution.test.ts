@@ -192,45 +192,45 @@ test('被调函数的调用点与定义分别发送不同的定位 ID', async ()
   assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'site' });
 });
 
-test('选区和差异结果在侧栏分别显示相应的标题和内容', async () => {
+test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async () => {
   const h = await startPanel();
-  const sections = { what: '调整重试次数', behavior: '由一次变为三次', impact: '失败返回可能更晚' };
-  await h.pushState({ symbol: sym(), codeAnalysis: { kind: 'diff', subtitle: 'run.cpp · 1 处改动', status: 'ready', sections } });
-  assert.equal(h.byId('title').textContent, '解释当前差异');
+  const sections = { what: '增加瞬时故障的重试机会', before: '最多重试一次', after: '最多重试三次', behavior: '从暂时性错误中恢复', impact: '失败返回可能更晚' };
+  await h.pushState({ symbol: sym(), codeAnalysis: {
+    kind: 'history', subtitle: 'run.cpp:7–10', status: 'ready', sections,
+    commits: [{ hash: '0123456789abcdef', message: '避免瞬时错误' }],
+  } });
+  assert.equal(h.byId('title').textContent, '提交改动讲解');
   assert.equal(h.byId('sections').hidden, true);
   assert.equal(h.byId('composer').hidden, true);
-  assert.match(h.byId('code-analysis').textContent, /改动前后.*由一次变为三次/);
+  const review = h.byId('code-analysis');
+  assert.match(h.byId('subtitle').textContent, /01234567/);
+  assert.match(review.textContent, /增加瞬时故障的重试机会.*改动前最多重试一次.*改动后最多重试三次.*为什么改/);
+  assert.match(review.textContent, /原始提交说明.*0123456789abcdef.*避免瞬时错误/);
+  assert.equal(review.querySelector('.panel-history-evidence')?.open, false);
+  await h.pushState({ codeAnalysis: {
+    kind: 'history', subtitle: 'run.cpp:12', status: 'ready',
+    sections: { what: '新增测试', after: '验证 `expected(8)`', behavior: '覆盖整数格式化', impact: '验证数字形式' },
+  } });
+  assert.doesNotMatch(review.textContent, /改动前/);
+  assert.match(review.textContent, /改动后验证 expected\(8\)/);
+  assert.equal(review.querySelector('.panel-history-code')?.textContent, 'expected(8)');
   h.byId('tools').children[0]?.click();
   assert.deepEqual(h.env.posted.at(-1), { type: 'close-code-analysis' });
-  await h.pushState({ symbol: sym(), codeAnalysis: { kind: 'selection', subtitle: 'run.cpp:7–10', status: 'ready', sections } });
-  assert.equal(h.byId('title').textContent, '解释选中代码');
-  assert.match(h.byId('code-analysis').textContent, /执行过程/);
-});
-
-test('逐块说明显示预写内容，只给未匹配的块提供按需解释按钮', async () => {
-  const h = await startPanel();
-  await h.pushState({
-    diffReview: {
-      file: 'sample.cpp',
-      activeId: 'second',
-      blocks: [
-        {
-          id: 'first', oldStart: 3, oldLines: 1, newStart: 5, newLines: 1,
-          status: 'ready', source: 'saved', why: '覆盖瞬时错误',
-          sections: { what: '增加重试次数', behavior: '一次到三次', impact: '检查超时' },
-        },
-        { id: 'second', oldStart: 20, oldLines: 0, newStart: 23, newLines: 1, status: 'unmatched' },
-      ],
+  await h.pushState({ symbol: sym(), codeAnalysis: {
+    kind: 'selection', subtitle: 'run.cpp:7–10', sourceLine: 7, status: 'ready',
+    reading: {
+      title: 'run', summary: '优先展示的结论',
+      steps: [{ start: 8, end: 9, explanation: '短暂错误时重试' }],
+      variables: [{ name: 'retry', purpose: '剩余重试次数' }],
     },
-  });
-  const review = h.byId('diff-review');
-  assert.match(review.textContent, /已有改动说明/);
-  assert.match(review.textContent, /覆盖瞬时错误/);
-  assert.equal(buttonLabels(review).filter((label) => label === '解释此块').length, 1);
-  const highlighted = review.querySelector('.panel-diff-active');
-  assert.ok(highlighted);
-  highlighted.children.at(-1)?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'explain-diff-block', id: 'second' });
+  } });
+  assert.equal(h.byId('title').textContent, 'run');
+  const reading = h.byId('code-analysis');
+  assert.match(reading.textContent, /优先展示的结论.*关键代码.*短暂错误时重试.*变量速查/);
+  assert.equal(reading.querySelector('.panel-reading-variables')?.open, false);
+  reading.querySelector('.panel-reading-step')?.querySelector('.panel-reading-line')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8 });
+  assert.doesNotMatch(reading.textContent, /为什么改过|原始提交说明/);
 });
 
 test('启动：默认状态（与 initialState 同形）下四个分区都在、标题正确、全部是骨架', async () => {

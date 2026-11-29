@@ -486,7 +486,7 @@ test('编排：网关异常 → 降级为离线提示块，不抛栈', async () 
   const out = await resolveContentHover(ref, deps, new AbortController().signal);
   assert.ok(out !== null);
   assert.equal(out.vm.kind, 'offline');
-  assert.match(out.vm.l0 ?? '', /离线模式/);
+  assert.match(out.vm.l0 ?? '', /未能生成讲解/);
 });
 
 test('编排：取消（signal 已 abort）→ null，不发起请求', async () => {
@@ -563,7 +563,8 @@ test('编排：离线且无缓存 → 离线模式块，不发起请求', async 
   });
   const out = await resolveContentHover(ref, deps, new AbortController().signal);
   assert.ok(out !== null);
-  assert.match(out.vm.l0 ?? '', /离线模式/);
+  assert.match(out.vm.l0 ?? '', /未能生成讲解/);
+  assert.doesNotMatch(out.vm.l0 ?? '', /缓存|上次/);
   assert.equal(called, 0);
 });
 

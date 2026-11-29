@@ -20,7 +20,7 @@
 import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
-import type { CodeAnalysisInput, CodeAnalysisSections } from '../core/code-analysis.ts';
+import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
 import type { CallLocation, CallRelationships } from './call-hierarchy.ts';
 
 import {
@@ -38,7 +38,6 @@ import {
   type ChatTurn,
   type LayerState,
   type PanelInboundMessage,
-  type PanelDiffReview,
   type PanelLayer,
   type PanelOutboundMessage,
   type PanelState,
@@ -56,6 +55,14 @@ import {
  * 两处描述符都要给 `icon: media/panel.svg`（硬约束 4：schema 必需项）。
  */
 export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
+export const PANEL_MIRROR_VIEW_TYPE = 'hoverAi-panel-left' as const;
+type PanelViewType = typeof PANEL_VIEW_TYPE | typeof PANEL_MIRROR_VIEW_TYPE;
+
+interface AttachedPanelView {
+  view: vscode.WebviewView;
+  ready: boolean;
+  disposables: vscode.Disposable[];
+}
 
 /**
  * 面板专用请求超时，默认 **8000ms**。
@@ -68,9 +75,9 @@ export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
 const DEFAULT_PANEL_TIMEOUT_MS = 8000;
 const CODE_ANALYSIS_TIMEOUT_MS = 20_000;
 
-interface DiffReviewHandlers {
-  explain(id: string, signal: AbortSignal): Promise<CodeAnalysisSections>;
-  reveal(id: string): Promise<void>;
+interface CodeAnalysisActions {
+  navigate?(line: number): Promise<void>;
+  retry?(): Promise<void>;
 }
 
 /** 请求在途时刷新已用时长的间隔（只用于 8s 进度提示，不是超时判定）。 */
@@ -182,9 +189,7 @@ function makeNonce(): string {
 /**
  * 面板控制器。
  *
- * 生命周期（03 §4.2 第 1 点）：`resolveWebviewView` 只初始化一次并保存 `view` 引用；
- * `postMessage` 在 webview 尚未创建时**会静默失败**，所以数据先暂存在 `pendingState`，
- * 等 webview 脚本加载完发来 `{type:'ready'}` 再统一 flush。
+ * 两个视图共用一份状态和请求。每个 webview 独立握手，准备好后收到当前状态。
  */
 export class PanelController {
   /** 供 `contributes.views` 的 `hoverAi-panel` 用；`registerWebviewViewProvider` 需要它。 */
@@ -209,22 +214,14 @@ export class PanelController {
 
   /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
   private state: PanelState = initialState();
-  private diffReviewHandlers?: DiffReviewHandlers;
-  private diffRequests = new Map<string, AbortController>();
   private codeAnalysisRequest?: AbortController;
   private codeAnalysisSourceUris: readonly string[] = [];
+  private codeAnalysisActions: CodeAnalysisActions = {};
   private callRequest?: AbortController;
   private callNavigation?: AbortController;
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
-  /** 已解析的 view；`undefined` 表示 webview 尚未创建或已 dispose。 */
-  private view: vscode.WebviewView | undefined;
-  /** 只注册一次的 webview 级监听器（`onDidReceiveMessage` / `onDidDispose`）。 */
-  private viewDisposables: vscode.Disposable[] = [];
-  /** webview 是否已发过 `{type:'ready'}`（未 ready 前不发数据，03 §4.2 第 1 点）。 */
-  private ready = false;
-  /** ready 之前要补发的状态（`postMessage` 在 webview 未创建时静默失败）。 */
-  private pendingState: PanelState | undefined;
+  private readonly views = new Map<PanelViewType, AttachedPanelView>();
 
   /**
    * 在途请求：`dispose()` 必须全部 abort（任务硬要求 8）。
@@ -264,76 +261,35 @@ export class PanelController {
   /* 一、WebviewViewProvider（03 §4.2 第 1/2 点）                       */
   /* ---------------------------------------------------------------- */
 
-  /**
-   * `WebviewViewProvider` 的实现体。由 extension.ts 交给
-   * `registerWebviewViewProvider(viewType, provider, { webviewOptions: { retainContextWhenHidden: true } })`。
-   *
-   * 只做**一次**初始化（重复回调直接忽略，除非旧 view 已 dispose 需要重建）。
-   */
   resolveWebviewView(
     view: vscode.WebviewView,
     _context: vscode.WebviewViewResolveContext,
-    _token: vscode.CancellationToken
+    _token: vscode.CancellationToken,
+    viewType: PanelViewType = PANEL_VIEW_TYPE,
   ): void {
-    if (this.disposed) return;
-    // 03 §4.2 第 1 点：已解析且仍存活时不再重复初始化。
-    if (this.view !== undefined) return;
+    if (this.disposed || this.views.has(viewType)) return;
 
-    this.view = view;
-    this.ready = false;
-
-    const mediaUri = this.mediaUri();
-
-    // 03 §4.2 第 2 点：`retainContextWhenHidden` 必须开——面板里有多轮对话，
-    // 隐藏后重建会丢历史；代价是一个 iframe 的内存，对话不多可接受。
-    //
-    // 注意类型差异：`WebviewView.webview.options` 的 `WebviewOptions` **没有**
-    // `retainContextWhenHidden`，它只能通过注册时的
-    // `registerWebviewViewProvider(viewType, provider, { webviewOptions: { retainContextWhenHidden: true } })`
-    // 指定。所以这里只设 `enableScripts` 与资源根，保留上下文的开关由
-    // {@link registrationOptions} 交给接线方。
-    //
-    // `localResourceRoots` 限定到 `media/`，webview 读不到扩展其它文件。
-    view.webview.options = {
-      enableScripts: true,
-      localResourceRoots: [mediaUri],
-    };
-
-    view.webview.html = this.renderHtml(view.webview, mediaUri);
-
-    this.viewDisposables.push(
-      view.webview.onDidReceiveMessage((raw: unknown) => this.onMessage(raw)),
-      view.onDidDispose(() => this.onViewDisposed(view))
+    const attachment: AttachedPanelView = { view, ready: false, disposables: [] };
+    this.views.set(viewType, attachment);
+    attachment.disposables.push(
+      view.webview.onDidReceiveMessage((raw: unknown) => {
+        if (this.views.get(viewType) === attachment) this.onMessage(raw, viewType, attachment);
+      }),
+      view.onDidDispose(() => this.onViewDisposed(viewType, attachment)),
     );
-
-    // 缺陷 2：dispose 后重建时，把内存里还活着的状态重新排进 `pendingState`。
-    //
-    // 为什么不能只在 `onReady` 里「pendingState 为空就推当前 state」：`pendingState` 的
-    // 原语义是「ready 之前的最新一份状态快照」，而 `post()` 在 view 为 undefined 时也会
-    // 往这里写——如果 `onReady` 无条件兜底推 `this.state`，那么「旧 view 销毁前最后一次
-    // push 的快照」会被当成已消费、覆盖掉当前值，语义就变成了两份缓存的竞争。seed 放在
-    // `resolveWebviewView` 更准确：此刻新旧 view 交替已经结束，`this.state` 就是应当
-    // 显示的唯一真相（`onViewDisposed` 按 03 §4.4 故意保留 turns/archived）。
-    //
-    // 注意 `onViewDisposed` 里 `pendingState = undefined` 那一行**不删**：它清掉的是
-    // 「发往已死 view 的快照」，与这里的重新 seed 配合正好是「死了就丢、活了再给」。
-    // 若之后有任何 `showSymbol` 在 ready 前又改状态，`pushState()` 会覆盖这份 seed，
-    // 行为与首次 resolve 完全一致。
-    this.pendingState = this.state;
-
-    this.deps.log('panel.resolve', { viewType: this.viewType });
+    const mediaUri = this.mediaUri();
+    view.webview.options = { enableScripts: true, localResourceRoots: [mediaUri] };
+    view.webview.html = this.renderHtml(view.webview, mediaUri);
+    this.deps.log('panel.resolve', { viewType });
   }
 
-  /** webview 被销毁：释放句柄与在途请求，**不清空状态与归档**（03 §4.4）。 */
-  private onViewDisposed(view: vscode.WebviewView): void {
-    if (this.view !== view) return;
-    this.view = undefined;
-    this.ready = false;
-    this.pendingState = undefined;
-    this.disposeViewListeners();
-    // 面板关闭后请求继续跑没有意义：abort 全部在途请求（与 dispose 同口径）。
-    this.abortAll();
-    this.deps.log('panel.viewDisposed', {});
+  private onViewDisposed(viewType: PanelViewType, attachment: AttachedPanelView): void {
+    if (this.views.get(viewType) !== attachment) return;
+    this.views.delete(viewType);
+    for (const disposable of attachment.disposables) disposable.dispose();
+    if (viewType === PANEL_VIEW_TYPE) this.pendingFocusInput = false;
+    if (this.views.size === 0) this.abortAll();
+    this.deps.log('panel.viewDisposed', { viewType });
   }
 
   /* ---------------------------------------------------------------- */
@@ -363,7 +319,6 @@ export class PanelController {
     }
   ): Promise<void> {
     if (this.disposed) return;
-    this.clearDiffReview(false);
     this.resetCodeAnalysis();
 
     const previousSymbol = this.state.symbol;
@@ -409,15 +364,14 @@ export class PanelController {
       autoLayer: opts.autoLayer ?? null,
     });
 
-    // 从未解析过 view 时用 `<viewId>.focus` 触发 VS Code 解析 provider；解析是同步的，
-    // 但 ready 握手仍是异步的，所以后续数据走 pendingState。
-    if (this.view === undefined) {
+    // 打开主视图，左侧同步视图由用户自行打开。
+    if (!this.views.has(PANEL_VIEW_TYPE)) {
       await this.focusView();
     }
 
     this.reveal(opts.preserveFocus);
     if (opts.focusInput === true) {
-      if (this.ready) {
+      if (this.views.get(PANEL_VIEW_TYPE)?.ready) {
         this.post({ type: 'focus-input', presets: [...this.state.presets] });
       } else {
         this.pendingFocusInput = true;
@@ -432,12 +386,12 @@ export class PanelController {
   }
 
   async showCodeAnalysis(
-    input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'>,
+    input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'> & { sourceLine?: number },
     sourceUris: readonly string[],
-    explain: (signal: AbortSignal) => Promise<CodeAnalysisSections>,
+    explain: (signal: AbortSignal) => Promise<CodeAnalysisResult>,
+    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions } = {},
   ): Promise<void> {
     if (this.disposed) return;
-    this.clearDiffReview(false);
     this.resetCodeAnalysis();
     this.resetCalls();
     this.abortSymbolRequests(this.state.symbol?.symbolId ?? null);
@@ -445,19 +399,21 @@ export class PanelController {
     const controller = new AbortController();
     this.codeAnalysisRequest = controller;
     this.codeAnalysisSourceUris = sourceUris;
+    this.codeAnalysisActions = options.actions ?? {};
     this.state = { ...this.state, codeAnalysis: { ...input, status: 'loading' } };
-    if (this.view === undefined) await this.focusView();
+    const preserveFocus = options.preserveFocus ?? false;
+    if (!this.views.has(PANEL_VIEW_TYPE)) await this.focusView(preserveFocus);
     if (this.codeAnalysisRequest !== controller) return;
-    this.reveal(false);
+    this.reveal(preserveFocus);
     this.pushState();
     try {
-      const sections = await this.withTimeout(explain(controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      const result = await this.withTimeout(explain(controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
       if (this.codeAnalysisRequest === controller) {
-        this.state = { ...this.state, codeAnalysis: { ...input, status: 'ready', sections } };
+        this.state = { ...this.state, codeAnalysis: { ...input, status: 'ready', ...result } };
       }
     } catch (err) {
       if (this.codeAnalysisRequest === controller) {
-        this.state = { ...this.state, codeAnalysis: { ...input, status: 'failed', message: this.failureMessage(err) } };
+        this.state = { ...this.state, codeAnalysis: { ...input, status: 'failed', message: this.failureMessage(err), canRetry: options.actions?.retry !== undefined } };
       }
     } finally {
       if (this.codeAnalysisRequest === controller) {
@@ -467,76 +423,9 @@ export class PanelController {
     }
   }
 
-  async showDiffReview(
-    review: PanelDiffReview,
-    handlers: DiffReviewHandlers,
-  ): Promise<void> {
-    if (this.disposed) return;
-    this.clearDiffReview(false);
-    this.resetCodeAnalysis();
-    this.resetCalls();
-    this.abortSymbolRequests(this.state.symbol?.symbolId ?? null);
-    this.pendingFocusInput = false;
-    this.diffReviewHandlers = handlers;
-    this.state = { ...this.state, diffReview: review };
-    if (this.view === undefined) await this.focusView();
-    if (this.diffReviewHandlers !== handlers) return;
-    this.reveal(true);
-    this.pushState();
-  }
-
-  clearDiffReview(push = true): void {
-    for (const task of this.diffRequests.values()) task.abort();
-    this.diffRequests.clear();
-    this.diffReviewHandlers = undefined;
-    if (this.state.diffReview === undefined) return;
-    this.state = { ...this.state, diffReview: undefined };
-    if (push) this.pushState();
-  }
-
-  focusDiffBlock(id: string | undefined): void {
-    const review = this.state.diffReview;
-    if (review === undefined || review.activeId === id) return;
-    this.state = { ...this.state, diffReview: { ...review, activeId: id } };
-    this.pushState();
-  }
-
-  private async explainDiffBlock(id: string): Promise<void> {
-    const initial = this.state.diffReview?.blocks.find((block) => block.id === id);
-    const handlers = this.diffReviewHandlers;
-    if (handlers === undefined || initial === undefined || (initial.status !== 'unmatched' && initial.status !== 'failed')) return;
-
-    const controller = new AbortController();
-    const update = (block: PanelDiffReview['blocks'][number]) => {
-      const review = this.state.diffReview;
-      if (review === undefined || this.diffRequests.get(id) !== controller) return;
-      this.state = { ...this.state, diffReview: { ...review, blocks: review.blocks.map((entry) => entry.id === id ? block : entry) } };
-      this.pushState();
-    };
-    this.diffRequests.set(id, controller);
-    update({ ...initial, status: 'loading' });
+  private async focusView(preserveFocus = false): Promise<void> {
     try {
-      const sections = await this.withTimeout(handlers.explain(id, controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
-      update({ ...initial, status: 'ready', source: 'generated', sections });
-    } catch (err) {
-      update({ ...initial, status: 'failed', message: this.failureMessage(err) });
-    } finally {
-      if (this.diffRequests.get(id) === controller) this.diffRequests.delete(id);
-    }
-  }
-
-  private async jumpToDiffBlock(id: string): Promise<void> {
-    if (!this.state.diffReview?.blocks.some((block) => block.id === id)) return;
-    try {
-      await this.diffReviewHandlers?.reveal(id);
-    } catch (err) {
-      this.notifyUser(`定位改动失败：${errorText(err)}`, 'warning');
-    }
-  }
-
-  private async focusView(): Promise<void> {
-    try {
-      await vscode.commands.executeCommand(`${this.viewType}.focus`);
+      await vscode.commands.executeCommand(`${this.viewType}.focus`, { preserveFocus });
     } catch (err) {
       this.deps.log('panel.focusCommandFailed', { error: errorText(err) });
     }
@@ -546,12 +435,13 @@ export class PanelController {
     this.codeAnalysisRequest?.abort();
     this.codeAnalysisRequest = undefined;
     this.codeAnalysisSourceUris = [];
+    this.codeAnalysisActions = {};
     if (this.state.codeAnalysis !== undefined) this.state = { ...this.state, codeAnalysis: undefined };
   }
 
   invalidateCodeAnalysis(documentUri: string): void {
     if (!this.codeAnalysisSourceUris.includes(documentUri)) return;
-    this.endCodeAnalysis('源码已变更，请重新解释选区或差异。');
+    this.endCodeAnalysis('源码已变更，请重新选择要解释的代码。');
   }
 
   private endCodeAnalysis(message: string): void {
@@ -672,21 +562,21 @@ export class PanelController {
     if (this.disposed) return;
     this.disposed = true;
 
-    this.clearDiffReview(false);
     this.resetCodeAnalysis();
     this.resetCalls();
     this.abortAll();
     this.stopElapsedTimer();
-    this.disposeViewListeners();
+    for (const attachment of this.views.values()) {
+      for (const disposable of attachment.disposables) disposable.dispose();
+    }
+    this.views.clear();
 
     const archived = this.state.archived;
     this.state = initialState();
     // 显式保留归档并注释理由（否则后来者会以为是漏了清）。
     this.state = { ...this.state, archived };
 
-    this.view = undefined;
-    this.ready = false;
-    this.pendingState = undefined;
+    this.pendingFocusInput = false;
     this.deps.log('panel.dispose', { archivedCount: archived.length });
   }
 
@@ -698,7 +588,7 @@ export class PanelController {
    * 任何消息处理异常都只记日志，**不弹通知**：webview 侧脚本可能被用户修改、
    * 可能是旧版本缓存，异常不该打断编辑器。
    */
-  private onMessage(raw: unknown): void {
+  private onMessage(raw: unknown, viewType: PanelViewType, attachment: AttachedPanelView): void {
     try {
       const message = parseInboundMessage(raw);
       if (message === null) {
@@ -706,32 +596,33 @@ export class PanelController {
         return;
       }
       this.deps.log('panel.message', { type: message.type });
-      this.dispatch(message);
+      if (message.type === 'ready') this.onReady(viewType, attachment);
+      else this.dispatch(message);
     } catch (err) {
       this.deps.log('panel.message.error', { error: errorText(err) });
     }
   }
 
   /** 消息分发。异步动作一律 `void` 调用，避免未处理的 rejection。 */
-  private dispatch(message: PanelInboundMessage): void {
-    if (this.state.diffReview !== undefined && message.type !== 'ready') {
-      if (message.type === 'close-diff-review') this.clearDiffReview();
-      if (message.type === 'jump-to-diff-block') void this.jumpToDiffBlock(message.id);
-      if (message.type === 'explain-diff-block') void this.explainDiffBlock(message.id);
-      return;
-    }
-    if (this.state.codeAnalysis !== undefined && message.type !== 'ready') {
+  private dispatch(message: Exclude<PanelInboundMessage, { type: 'ready' }>): void {
+    if (this.state.codeAnalysis !== undefined) {
       if (message.type === 'close-code-analysis') {
         this.resetCodeAnalysis();
         this.pushState();
       }
       if (message.type === 'stop') this.endCodeAnalysis('已停止解释。');
+      const actions = this.codeAnalysisActions;
+      const review = this.state.codeAnalysis;
+      let task: Promise<void> | undefined;
+      if (message.type === 'jump-to-selection-line'
+        && (message.line === review?.sourceLine || (review?.status === 'ready' && review.reading?.steps.some((step) => step.start === message.line)))) {
+        task = actions.navigate?.(message.line);
+      }
+      if (message.type === 'retry-code-analysis' && review?.status === 'failed') task = actions.retry?.();
+      void task?.catch((error: unknown) => this.deps.log('panel.analysisActionFailed', { error: errorText(error) }));
       return;
     }
     switch (message.type) {
-      case 'ready':
-        this.onReady();
-        return;
       case 'ask':
         void this.ask(message.question);
         return;
@@ -757,9 +648,8 @@ export class PanelController {
         this.stopAll();
         return;
       case 'close-code-analysis':
-      case 'close-diff-review':
-      case 'jump-to-diff-block':
-      case 'explain-diff-block':
+      case 'jump-to-selection-line':
+      case 'retry-code-analysis':
         return;
       case 'expand-archived':
         this.expandArchived(message.symbolId);
@@ -774,7 +664,7 @@ export class PanelController {
    * `switchSymbol` 本来就有「切回已归档的符号时把它的 turns 取回、并从 `archived`
    * 移除」这一条（`panel-model.ts` 的实现细节 2，单测 `panel-model.test.ts` 覆盖），
    * 所以展开 = 切回该符号；当前符号原有的非空会话会同时进归档，两边都不丢。
-   * 状态推给 webview 走 `pushState()`：`ready` 之前只会暂存在 `pendingState`，
+   * 已完成握手的视图会收到 `pushState()`，其他视图握手时读取当前状态。
    * 不会出现「未 ready 就 postMessage 导致静默失败」。
    *
    * 不调 `showSymbol`：那条路径还会 `reveal()` 并可能 `await executeCommand`，
@@ -815,24 +705,14 @@ export class PanelController {
     void this.requestLayer('L1');
   }
 
-  /**
-   * `{type:'ready'}` 握手（03 §4.2 第 1 点第 1475–1476 行）。
-   * 收到后才允许 `postMessage`；此前状态暂存在 `pendingState`。
-   */
-  private onReady(): void {
-    this.ready = true;
-    const pending = this.pendingState;
-    this.pendingState = undefined;
-    if (pending !== undefined) {
-      this.post({ type: 'state', payload: pending });
+  private onReady(viewType: PanelViewType, attachment: AttachedPanelView): void {
+    attachment.ready = true;
+    this.postToView(attachment.view, { type: 'state', payload: this.state });
+    if (viewType === PANEL_VIEW_TYPE && this.pendingFocusInput) {
+      this.pendingFocusInput = false;
+      this.postToView(attachment.view, { type: 'focus-input', presets: [...this.state.presets] });
     }
-    // 只有显式请求过「聚焦输入框」才补发（`askAbout`）。不按 presets 有无自动聚焦：
-    // 每次 state 推送都抢焦点会打断正在读代码的用户。
-    if (this.pendingFocusInput) {
-      this.post({ type: 'focus-input', presets: pending === undefined ? [] : pending.presets });
-    }
-    this.pendingFocusInput = false;
-    this.deps.log('panel.ready', {});
+    this.deps.log('panel.ready', { viewType });
   }
 
   /* ---------------------------------------------------------------- */
@@ -892,7 +772,7 @@ export class PanelController {
 
   /** 重新请求某一层。 */
   private async requestLayer(layer: PanelLayer): Promise<void> {
-    if (this.state.needsRefresh || this.state.codeAnalysis !== undefined || this.state.diffReview !== undefined) return;
+    if (this.state.needsRefresh || this.state.codeAnalysis !== undefined) return;
     const symbol = this.state.symbol;
     if (symbol === null) {
       this.deps.log('panel.layer.noSymbol', { layer });
@@ -1241,7 +1121,7 @@ export class PanelController {
     this.stopElapsedTimer();
     this.busyStartedAt = undefined;
     this.state = { ...this.state, busy: false, busyElapsedMs: 0 };
-    if (this.ready) this.pushState();
+    this.pushState();
   }
 
   /**
@@ -1278,36 +1158,18 @@ export class PanelController {
     this.pushState();
   }
 
-  private disposeViewListeners(): void {
-    for (const disposable of this.viewDisposables) disposable.dispose();
-    this.viewDisposables = [];
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* 六、向 webview 发数据（03 §4.2 第 1 点：ready 前只暂存）            */
-  /* ---------------------------------------------------------------- */
-
-  /** 推整份状态。webview 未 ready 时暂存，等 ready 再补发。 */
   private pushState(): void {
-    if (!this.ready || this.view === undefined) {
-      this.pendingState = this.state;
-      return;
-    }
     this.post({ type: 'state', payload: this.state });
   }
 
-  /** `postMessage` 是异步 Promise；失败只记日志，绝不弹通知。 */
   private post(message: PanelOutboundMessage): void {
-    const view = this.view;
-    if (view === undefined) {
-      // 03 §4.2 第 1 点：webview 未创建时 postMessage 静默失败，先暂存。
-      if (message.type === 'state') this.pendingState = message.payload;
-      return;
+    for (const [viewType, attachment] of this.views) {
+      if (!attachment.ready || (message.type === 'focus-input' && viewType !== PANEL_VIEW_TYPE)) continue;
+      this.postToView(attachment.view, message);
     }
-    if (!this.ready) {
-      if (message.type === 'state') this.pendingState = message.payload;
-      return;
-    }
+  }
+
+  private postToView(view: vscode.WebviewView, message: PanelOutboundMessage): void {
     void view.webview.postMessage(message).then(
       (delivered) => {
         if (!delivered) this.deps.log('panel.post.undelivered', { type: message.type });
@@ -1330,7 +1192,7 @@ export class PanelController {
    * `show(preserveFocus)`（03 §4.2 流程图第 1461 行）。
    */
   private reveal(preserveFocus: boolean): void {
-    const view = this.view;
+    const view = this.views.get(PANEL_VIEW_TYPE)?.view;
     if (view === undefined) return;
     if (!view.visible) view.show(true);
     view.show(preserveFocus);

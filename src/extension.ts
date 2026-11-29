@@ -32,7 +32,6 @@ import { LlmClient, listModels, verifyOpenAiConnection } from './core/llm/client
 import { BudgetExhaustedError } from './core/budget-port.ts';
 import { explainCodeAnalysis, MAX_CODE_ANALYSIS_CHARS } from './core/code-analysis.ts';
 import type { CodeAnalysisInput } from './core/code-analysis.ts';
-import { codeAnalysisForBlock } from './core/diff-notes.ts';
 import { GatewayError } from './core/llm/errors.ts';
 import { createLogger, teeLogger } from './core/log.ts';
 import type { Logger } from './core/log.ts';
@@ -46,9 +45,9 @@ import { loadGlossary } from './core/prompt/glossary.ts';
 import type { GlossaryEntry } from './core/prompt/glossary.ts';
 
 import { registerCommands } from './vscode/commands.ts';
-import { captureCodeAnalysis } from './vscode/code-analysis.ts';
-import { activeDiffTab, captureDiffReview, diffBlockAt, enableDiffNotes, revealDiffBlock } from './vscode/diff-review.ts';
-import type { ActiveDiff, CapturedDiffReview } from './vscode/diff-review.ts';
+import { captureSelectionAnalysis, historySource, isCpp, isDiffEditor } from './vscode/code-analysis.ts';
+import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
+import { readSelectionHistory } from './vscode/selection-history.ts';
 import { findCallRelationships, revealCallLocation } from './vscode/call-hierarchy.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
@@ -64,11 +63,11 @@ import {
 import type { PersistLookup } from './vscode/persist-cache.ts';
 import { createHoverProvider, hoverSelector } from './vscode/hover.ts';
 import type { HoverProviderHandle } from './vscode/hover.ts';
-import { PanelController, PANEL_VIEW_TYPE } from './vscode/panel.ts';
+import { PanelController, PANEL_MIRROR_VIEW_TYPE, PANEL_VIEW_TYPE } from './vscode/panel.ts';
 import { createStatusBar } from './vscode/statusbar.ts';
 import type { HoverAiStatus, StatusBar } from './vscode/statusbar.ts';
 import type { GatewayState, HoverCached } from './core/hover-state.ts';
-import type { DiffReviewBlock, LayerState, PanelLayer, PanelSymbol } from './core/panel-model.ts';
+import type { LayerState, PanelLayer, PanelSymbol } from './core/panel-model.ts';
 import type { SymbolRef } from './core/types.ts';
 
 /** esbuild 在构建期注入（`esbuild.mjs` 的 `define`）。tsc 检查时不存在，故声明为可选。 */
@@ -226,6 +225,7 @@ interface HoverDeps {
   statusBar: StatusBar;
   extensionPath: string;
   getToken: ReadConnectionToken;
+  createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
   gateway(): GatewayState;
   hasToken(): boolean | null;
 }
@@ -331,6 +331,7 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
   const baseExplainer = createHoverExplainer({
     getConfig: () => stateRef.config,
     getToken: deps.getToken,
+    createClient: deps.createClient,
     extensionPath: deps.extensionPath,
     logger: deps.logger,
     // 配额护栏：悬停的 L0/L1 是真实网关请求，必须与面板共用同一本账（`stateRef.budget`）。
@@ -410,6 +411,7 @@ interface PanelDepsCtx {
   /** `context.extensionUri.fsPath`：`createHoverExplainer` 用它定位 `data/glossary.json`。 */
   extensionPath: string;
   getToken: ReadConnectionToken;
+  createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
 }
 
 /** 由 `relPath` 定位符号所在文档的 URI：先找已打开文档，再按工作区文件夹拼绝对路径。 */
@@ -444,6 +446,7 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
   const explainer = createPanelExplainer({
     getConfig: () => stateRef.config,
     getToken: deps.getToken,
+    createClient: deps.createClient,
     extensionPath: deps.extensionPath,
     logger: deps.logger,
     // 与悬停共享同一份 L0/L1 内容缓存：面板请求 L0/L1 时先查它，命中即不发网关。
@@ -535,11 +538,20 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
   });
 
   stateRef.panel = panel;
-  const registration = vscode.window.registerWebviewViewProvider(
+  const primaryRegistration = vscode.window.registerWebviewViewProvider(
     PANEL_VIEW_TYPE,
     panel,
     panel.registrationOptions,
   );
+  const mirrorRegistration = vscode.window.registerWebviewViewProvider(
+    PANEL_MIRROR_VIEW_TYPE,
+    { resolveWebviewView: (view, context, token) => panel.resolveWebviewView(view, context, token, PANEL_MIRROR_VIEW_TYPE) },
+    panel.registrationOptions,
+  );
+  const registration = { dispose: () => {
+    primaryRegistration.dispose();
+    mirrorRegistration.dispose();
+  } };
   stateRef.panelRegistration = registration;
   deps.logger.info('panel.registered', { viewType: PANEL_VIEW_TYPE });
   return registration;
@@ -577,10 +589,8 @@ interface ProbeLive {
    */
   hasTokenFlag: boolean | null;
   /**
-   * 最近一次网关探测的原始结论。`probeGateway` 的四种结果里，`no-token` 与
-   * `unreachable` 都会被压成 `gatewayState = 'offline'`，但用户该做的事完全不同
-   * （去配令牌 vs 去查网络）。诊断报告（`hoverAi.diagnose`）需要这个区分，
-   * 所以把原始值单独留一份。`null` = 还没探测过。
+   * 最近一次连接结论。诊断用它区分未配置、鉴权错误和后台检查未通过。
+   * 成功的实际讲解请求也可以确认连接可用。
    */
   probeOutcome: ProbeOutcome | null;
   detail?: string | undefined;
@@ -649,29 +659,24 @@ function runGatewayProbe(
       outcome = err instanceof GatewayError && err.kind === 'auth' ? 'auth-error' : 'unreachable';
       detail = err instanceof GatewayError && err.userMessage !== undefined
         ? err.userMessage
-        : '无法连接 OpenAI，请检查网络后重试。';
+        : '启动时未能确认 OpenAI 连接。';
     }
 
     // 探测期间扩展可能已经被 deactivate（`state` 置空）、重新激活（`stateRef` 换了），
     // 或又发起了一次探测（`probeAbort` 换了）：都不能拿旧结论覆盖新状态。
     if (!isCurrent()) return;
 
-    // 把网关状态落进 hover 的同步读取器（`hasTokenFlag` 已在读令牌时落值，这里不重写，
-    // 避免 secrets 读失败被探测结论覆盖成 false）。网关状态按 §6.2/§6.4 的三态映射。
+    // 模型列表的后台探测失败时，仍允许带有效配置的请求尝试生成讲解。
     live.gatewayState =
-      outcome === 'reachable' ? 'online' : outcome === 'auth-error' ? 'authError' : 'offline';
-    // 原始结论另存一份：`no-token` 与 `unreachable` 在 `gatewayState` 里都是 offline，
-    // 但诊断用户该改令牌还是该查网络，必须靠这个字段区分。
+      outcome === 'reachable' ? 'online' : outcome === 'auth-error' ? 'authError' : outcome === 'unreachable' ? 'degraded' : 'offline';
     live.probeOutcome = outcome;
     live.detail = detail;
 
     logger.info('gateway.probe', { outcome });
-    // 四种结论都要让用户能分辨：没令牌和连不上都显示「离线」，但 tooltip 给出的
-    // 下一步不同（去设置令牌 / 去查网络），这正是 03 §6.1 / §6.2 的分工。
     if (outcome === 'reachable') {
       refreshStatus(stateRef, statusBar, 'ready', snapshot.runtime.provider === 'openai' ? 'OpenAI 已连接' : undefined);
     } else {
-      refreshStatus(stateRef, statusBar, 'offline', detail ?? PROBE_DETAIL[outcome]);
+      refreshStatus(stateRef, statusBar, outcome === 'unreachable' ? 'unverified' : 'offline', detail ?? PROBE_DETAIL[outcome]);
     }
   })();
 }
@@ -796,21 +801,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // ── hover 依赖：网关状态与令牌存在性是**同步**读取的闭包变量 ──────────────
   // 两个初值的理由见 `ProbeLive` 的字段注释；由 `runGatewayProbe` 写、这里只读。
   const live: ProbeLive = { gatewayState: 'online', hasTokenFlag: null, probeOutcome: null };
+  const createClient = (snapshot: HoverAiConfigSnapshot, token: string): LlmClient => {
+    const probe = stateRef.probeAbort;
+    return new LlmClient(snapshot.runtime, token, undefined, () => {
+      if (state !== stateRef || stateRef.config !== snapshot || !snapshot.enabled || stateRef.probeAbort !== probe
+        || live.probeOutcome === 'reachable') return;
+      probe?.abort();
+      live.gatewayState = 'online';
+      live.hasTokenFlag = true;
+      live.probeOutcome = 'reachable';
+      live.detail = undefined;
+      logger.info('gateway.confirmed', { source: 'completion' });
+      refreshStatus(stateRef, statusBar, 'ready', snapshot.runtime.provider === 'openai' ? 'OpenAI 已连接' : undefined);
+    });
+  };
   const hoverDeps: HoverDeps = {
     logger,
     statusBar,
     extensionPath: context.extensionUri.fsPath,
     getToken,
+    createClient,
     gateway: () => live.gatewayState,
     hasToken: () => live.hasTokenFlag,
   };
-  // 面板依赖与 hover 共享 logger / 令牌 / 扩展路径（但不需要状态栏与网关状态）：
-  // 面板是用户主动打开，不参与 hover 的闸门，也不写状态栏。
+  // 面板和悬停共享凭据与实际请求的连接结论。
   const panelDeps: PanelDepsCtx = {
     logger,
     extensionUri: context.extensionUri,
     extensionPath: context.extensionUri.fsPath,
     getToken: hoverDeps.getToken,
+    createClient,
   };
 
   // ── 命令与状态栏：两条路径都要注册（03 §1.3 第 2 步「只注册命令与状态栏」） ──
@@ -978,109 +998,118 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     await fn(panel);
   };
   const generateCodeAnalysis = async (input: CodeAnalysisInput, signal: AbortSignal) => {
-    if (input.material.length > MAX_CODE_ANALYSIS_CHARS) throw new Error('这个改动块过大，请缩小要解释的代码范围。');
+    if (input.material.length > MAX_CODE_ANALYSIS_CHARS) throw new Error('选区过大，请缩小要解释的代码范围。');
     const snapshot = stateRef.config;
     const token = await getToken(snapshot);
     signal.throwIfAborted();
     if (token === null) throw new Error('请先运行「Hover AI: 配置 AI 连接」。');
     const budget = stateRef.budget.guard;
-    const verdict = budget.check('interactive');
-    if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
-    const llm = new LlmClient(snapshot.runtime, token);
-    budget.record('interactive');
+    const llm = createClient(snapshot, token);
     try {
-      return await explainCodeAnalysis(input, (options) => llm.complete(options), signal);
+      return await explainCodeAnalysis(input, (options) => {
+        const verdict = budget.check('interactive');
+        if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
+        budget.record('interactive');
+        return llm.complete(options);
+      }, signal);
     } catch (err) {
       if (err instanceof GatewayError) throw new Error(err.toUserMessage());
       throw err;
     }
   };
+  const showCodeAnalysis = (
+    captured: CapturedCodeAnalysis,
+    preserveFocus = false,
+    history?: NonNullable<ReturnType<typeof historySource>>,
+  ): Promise<void> =>
+    withPanel((panel) => panel.showCodeAnalysis(
+      { kind: history === undefined ? 'selection' : 'history', subtitle: captured.input.subtitle, sourceLine: captured.start },
+      captured.sourceUris,
+      async (signal) => {
+        if (history === undefined) return generateCodeAnalysis(captured.input, signal);
+        const commit = await readSelectionHistory(history, captured.start, captured.end,
+          AbortSignal.any([signal, AbortSignal.timeout(9000)]));
+        const commits = [{ hash: commit.hash, message: commit.message }];
+        try {
+          const result = await generateCodeAnalysis({ kind: 'history', subtitle: captured.input.subtitle, material: captured.input.material,
+            commits: [{ ...commit, message: commit.message.slice(0, 900) }], historySide: history.side },
+            AbortSignal.any([signal, AbortSignal.timeout(8000)]));
+          return { ...result, commits };
+        } catch (err) {
+          signal.throwIfAborted();
+          return { commits, notice: `AI 讲解暂不可用。${errorMessage(err)}` };
+        }
+      },
+      { preserveFocus, actions: {
+        navigate: async (line) => {
+          const document = await vscode.workspace.openTextDocument(captured.uri);
+          if (document.version !== captured.version) return;
+          const position = new vscode.Position(line - 1, 0);
+          const selection = new vscode.Range(position, position);
+          const editor = await vscode.window.showTextDocument(document, { preview: false, selection });
+          editor.revealRange(selection, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        },
+        retry: () => showCodeAnalysis(captured, false, history),
+      } },
+    ));
 
-  let observedDiff: ActiveDiff | undefined;
-  let displayedDiff: CapturedDiffReview | undefined;
-  let diffGeneration = 0;
-  let codeAnalysisGeneration = 0;
-  let diffTimer: ReturnType<typeof setTimeout> | undefined;
-  function refreshDiffReview(force = false): void {
-    const diff = stateRef.config.enabled ? activeDiffTab() : undefined;
-    if (!force && diff?.key === observedDiff?.key) return;
-    observedDiff = diff;
-    displayedDiff = undefined;
-    const generation = ++diffGeneration;
-    const analysisAtOpen = codeAnalysisGeneration;
-    if (diffTimer !== undefined) clearTimeout(diffTimer);
-    stateRef.panel?.clearDiffReview();
-    if (diff === undefined || stateRef.panel === null) return;
-    diffTimer = setTimeout(() => {
-      void captureDiffReview(diff).then(async (review) => {
-        if (state !== stateRef || diffGeneration !== generation || codeAnalysisGeneration !== analysisAtOpen
-          || activeDiffTab()?.key !== diff.key || stateRef.panel === null) return;
-        displayedDiff = review;
-        const blocks = review.blocks.map(({ id, oldStart, oldLines, newStart, newLines }): DiffReviewBlock => {
-          const note = review.notes.get(id);
-          const anchor = { id, oldStart, oldLines, newStart, newLines };
-          return note === undefined ? { ...anchor, status: 'unmatched' } : {
-            ...anchor,
-            status: 'ready',
-            source: 'saved',
-            sections: { what: note.what, behavior: note.behavior, impact: note.impact },
-            why: note.why,
-          };
-        });
-        const byId = new Map(review.blocks.map((block) => [block.id, block]));
-        await stateRef.panel.showDiffReview({
-          file: review.file, blocks, notice: review.notice,
-          activeId: diffBlockAt(review, vscode.window.activeTextEditor),
-        }, {
-          explain: async (id, signal) => {
-            const block = byId.get(id);
-            if (block === undefined || activeDiffTab()?.key !== diff.key || diffGeneration !== generation) {
-              throw new Error('比较版本已经切换，请重新选择当前改动块。');
-            }
-            return generateCodeAnalysis(codeAnalysisForBlock(review.file, block, review.language), signal);
-          },
-          reveal: async (id) => {
-            const block = byId.get(id);
-            if (block !== undefined) await revealDiffBlock(diff, block);
-          },
-        });
-      }).catch((err: unknown) => {
-        if (state !== stateRef || diffGeneration !== generation) return;
-        logger.warn('diffReview.loadFailed', { error: errorMessage(err) });
+  let selectionTimer: ReturnType<typeof setTimeout> | undefined;
+  let historicEditor: vscode.TextEditor | undefined;
+  function updateHistoricalEditor(editor: vscode.TextEditor | undefined): void {
+    const next = editor !== undefined && isCpp(editor.document) && historySource(editor.document) !== undefined ? editor : undefined;
+    if (next === historicEditor) return;
+    historicEditor = next;
+    void Promise.resolve(vscode.commands.executeCommand('setContext', 'hoverAi.historicalEditor', next !== undefined)).catch(() => undefined);
+  }
+  function cancelQueuedSelection(): void {
+    if (selectionTimer !== undefined) clearTimeout(selectionTimer);
+    selectionTimer = undefined;
+  }
+
+  function queueSelectionAnalysis({ textEditor, selections, kind }: vscode.TextEditorSelectionChangeEvent): void {
+    const history = historySource(textEditor.document);
+    if (textEditor !== vscode.window.activeTextEditor && history === undefined) return;
+    updateHistoricalEditor(textEditor);
+    cancelQueuedSelection();
+    const selection = selections[0];
+    if (!stateRef.config.autoExplainSelection || stateRef.panel === null || (history === undefined && isDiffEditor())
+      || selections.length !== 1 || selection?.isEmpty !== false
+      || (kind !== vscode.TextEditorSelectionChangeKind.Mouse && kind !== vscode.TextEditorSelectionChangeKind.Keyboard)) return;
+
+    const version = textEditor.document.version;
+    const tab = vscode.window.tabGroups?.activeTabGroup.activeTab;
+    selectionTimer = setTimeout(() => {
+      selectionTimer = undefined;
+      if (state !== stateRef || !stateRef.config.autoExplainSelection || stateRef.panel === null
+        || tab !== vscode.window.tabGroups?.activeTabGroup.activeTab
+        || (history === undefined ? textEditor !== vscode.window.activeTextEditor : textEditor !== historicEditor)
+        || textEditor.document.version !== version || !textEditor.selection.isEqual(selection)) return;
+      const captured = captureSelectionAnalysis(textEditor);
+      if ('message' in captured) return;
+      void showCodeAnalysis(captured, true, history).catch((err: unknown) => {
+        logger.warn('selectionAnalysis.failed', { error: errorMessage(err) });
       });
-    }, force ? 120 : 0);
+    }, 500);
   }
 
   context.subscriptions.push(
     ...registerCommands({
       getConfig: (): HoverAiConfigSnapshot => stateRef.config,
-      enableDiffNotes: async () => {
-        try {
-          await enableDiffNotes(context.extensionUri.fsPath);
-          void vscode.window.showInformationMessage('Hover AI · 已安装本地说明工具并设置 AGENTS.md。读取项目规则的 AI 可以按块保存说明。');
-          refreshDiffReview(true);
-        } catch (err) {
-          void vscode.window.showErrorMessage(`Hover AI · ${errorMessage(err)}`);
-        }
-      },
       analyzeCode: async (kind) => {
-        const generation = ++codeAnalysisGeneration;
-        let captured;
-        try {
-          captured = await captureCodeAnalysis(kind);
-        } catch (err) {
-          if (generation === codeAnalysisGeneration) {
-            void vscode.window.showInformationMessage(`Hover AI · ${errorMessage(err)}`);
-          }
+        cancelQueuedSelection();
+        const editor = kind === 'history' ? (historicEditor ?? vscode.window.activeTextEditor) : vscode.window.activeTextEditor;
+        const captured = captureSelectionAnalysis(editor);
+        if ('message' in captured) {
+          void vscode.window.showInformationMessage(`Hover AI · ${captured.message}`);
           return;
         }
-        if (state !== stateRef || generation !== codeAnalysisGeneration) return;
-        const { input, sourceUris } = captured;
-        await withPanel((panel) => panel.showCodeAnalysis(
-          { kind: input.kind, subtitle: input.subtitle },
-          sourceUris,
-          (signal) => generateCodeAnalysis(input, signal),
-        ));
+        const document = editor?.document;
+        const history = kind === 'history' && document !== undefined ? historySource(document) : undefined;
+        if (kind === 'history' && history === undefined) {
+          void vscode.window.showInformationMessage('Hover AI · 请先打开具体的 Git 提交，再选中改动行。');
+          return;
+        }
+        await showCodeAnalysis(captured, false, history);
       },
       selectConnection: async (provider) => {
         await context.globalState.update(CONNECTION_STATE_KEY, provider);
@@ -1183,6 +1212,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const previous = stateRef.config;
     const next = readVscodeConfig(selectedConnection(), selectedModel());
     stateRef.config = next;
+    if (!next.enabled || !next.autoExplainSelection) cancelQueuedSelection();
     stateRef.notices = next.notices;
     logger.info('config.changed', { enabled: next.enabled, notices: next.notices.length });
     const connectionChanged = previous.runtime.provider !== next.runtime.provider || previous.baseUrl !== next.baseUrl
@@ -1205,7 +1235,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       // 面板独立撤销：裁定 A —— `hoverAi.enabled === false` 时面板同样不注册。
       unregisterPanel(stateRef, logger);
-      refreshDiffReview();
     } else if (!previous.enabled || languagesChanged) {
       // 开：补一次真注册（这一步由配置事件驱动，不在 activate 的同步路径上）。
       // 语言列表变了也走这里：先撤销再按新选择器重建，避免旧选择器继续命中。
@@ -1219,7 +1248,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       // 只在「从 false 改回 true」时需要补注册：`registerPanel` 幂等，已注册时直接返回
       // 既有 Disposable，重复 push 到 subscriptions 不会造成二次注册。
       context.subscriptions.push(registerPanel(stateRef, panelDeps));
-      refreshDiffReview();
     }
 
     // clamp 提示随配置变化，必须重绘状态栏才能让用户看到「已按 X 使用」。
@@ -1250,35 +1278,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
       if (contentChanges.length > 0) {
         const uri = document.uri.toString();
-        if (observedDiff?.original.toString() === uri || observedDiff?.modified.toString() === uri) refreshDiffReview(true);
         stateRef.panel?.invalidateCodeAnalysis(uri);
         stateRef.panel?.invalidateExplanation(uri);
         stateRef.panel?.invalidateCallLocations(uri);
       }
     }));
   }
-  context.subscriptions.push({ dispose: () => { if (diffTimer !== undefined) clearTimeout(diffTimer); } });
+  context.subscriptions.push({ dispose: cancelQueuedSelection });
   if (typeof vscode.window.onDidChangeActiveTextEditor === 'function') {
-    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(() => refreshDiffReview()));
-  }
-  if (typeof vscode.window.tabGroups?.onDidChangeTabs === 'function') {
-    context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => refreshDiffReview()));
-  }
-  if (typeof vscode.window.onDidChangeTextEditorSelection === 'function') {
-    context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => {
-      if (displayedDiff !== undefined && activeDiffTab()?.key === displayedDiff.tab.key) {
-        stateRef.panel?.focusDiffBlock(diffBlockAt(displayedDiff, textEditor));
-      }
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((editor) => {
+      cancelQueuedSelection();
+      updateHistoricalEditor(editor);
     }));
   }
-  if (typeof vscode.workspace.createFileSystemWatcher === 'function') {
-    const notesWatcher = vscode.workspace.createFileSystemWatcher('**/.hover-ai/diff-notes.json');
-    context.subscriptions.push(notesWatcher,
-      notesWatcher.onDidCreate(() => refreshDiffReview(true)),
-      notesWatcher.onDidChange(() => refreshDiffReview(true)),
-      notesWatcher.onDidDelete(() => refreshDiffReview(true)));
+  if (typeof vscode.window.onDidChangeTextEditorSelection === 'function') {
+    context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(queueSelectionAnalysis));
   }
-
+  updateHistoricalEditor(vscode.window.activeTextEditor);
   // ── 第 2 步：enabled === false 时到此为止（只注册命令与状态栏，不注册 provider） ──
   if (!snapshot.enabled) {
     logger.info('extension.activate.disabled', {});
@@ -1296,7 +1312,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // 面板 Provider 同步注册，与 hover 同在任何 await 之前；`registerWebviewViewProvider`
   // 是同步 API，`PanelController` 的 `resolveWebviewView` 只在用户打开面板时才被调用。
   context.subscriptions.push(registerPanel(stateRef, panelDeps));
-  refreshDiffReview();
 
   // ── 第 4 步：状态栏 → 「启动中」 ────────────────────────────────────────
   refreshStatus(stateRef, statusBar, 'starting');

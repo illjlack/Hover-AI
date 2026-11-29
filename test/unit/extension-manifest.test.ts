@@ -139,8 +139,7 @@ function readPanelViewType(): string {
 const EXPECTED_COMMAND_IDS: readonly string[] = [
   'hoverAi.explainSymbol',
   'hoverAi.explainSelection',
-  'hoverAi.explainDiff',
-  'hoverAi.enableCodexDiffNotes',
+  'hoverAi.explainSelectionHistory',
   'hoverAi.openPanel',
   'hoverAi.setToken',
   'hoverAi.configureConnection',
@@ -168,6 +167,7 @@ const EXPECTED_COMMAND_IDS: readonly string[] = [
 const EXPECTED_PROPERTY_KEYS: readonly string[] = [
   'hoverAi.projectProfile',
   'hoverAi.enabled',
+  'hoverAi.autoExplainSelection',
   'hoverAi.enabledLanguages',
   'hoverAi.provider',
   'hoverAi.openAiModel',
@@ -357,9 +357,8 @@ test('清单：Hover AI 有独立的活动栏容器，容器 id 不含点', () =
 
   const containers = viewsContainers[VIEW_CONTAINER_SLOT];
   assert.ok(Array.isArray(containers), `viewsContainers.${VIEW_CONTAINER_SLOT} 不是数组`);
-  // 一条坏描述会让整个数组被丢弃（硬约束 2：`return false` 而不是 `continue`），
-  // 所以这里连「多出来的第二项」也不放行。
-  assert.equal(containers.length, 1, `容器应恰好 1 个，实际 ${containers.length}`);
+  assert.deepEqual(containers.map((entry) => entry.id), [PANEL_CONTAINER_ID, 'hoverAi-panel-left-container']);
+  assert.ok(containers.every((entry) => /^[a-zA-Z0-9_-]+$/.test(entry.id ?? '')));
 
   const container = containers[0];
   assert.ok(container !== undefined, '容器描述符缺失');
@@ -396,14 +395,10 @@ test('清单：views 的键逐字符等于容器 id，view 描述符齐备且带
   const views = contributes?.views;
   assert.ok(views !== undefined, 'package.json 缺少 contributes.views');
 
-  const keys = Object.keys(views);
-  assert.equal(keys.length, 1, `views 只应有 1 个键，实际 ${JSON.stringify(keys)}`);
-  // 硬约束 3：对不上时只 `warn` 然后落到 Explorer——静默跑错地方，必须逐字符比对。
-  assert.equal(
-    keys[0],
-    containerId,
-    `views 的键必须与容器 id 逐字符相等：容器 id ${JSON.stringify(containerId)}，实际键 ${JSON.stringify(keys[0])}`,
-  );
+  assert.deepEqual(Object.keys(views).sort(), [containerId, 'hoverAi-panel-left-container'].sort());
+  assert.deepEqual(views['hoverAi-panel-left-container'], [{
+    type: 'webview', id: 'hoverAi-panel-left', name: '同步讲解', icon: PANEL_ICON, when: 'config.hoverAi.enabled',
+  }]);
 
   const descriptors = views[containerId];
   assert.ok(Array.isArray(descriptors), `views[${JSON.stringify(containerId)}] 不是数组`);

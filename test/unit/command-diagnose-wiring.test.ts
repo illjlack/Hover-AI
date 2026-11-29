@@ -119,9 +119,11 @@ test('hoverAi.diagnose：钩子未注入时写状态栏人话，不静默、不�
   assert.match(String(statuses[0]?.detail), /诊断/, '反馈里要说清楚是诊断没接上');
 });
 
-test('命令总表：符号讲解之外也注册选区和差异讲解', async () => {
+test('命令总表：注册普通选区和历史提交讲解', async () => {
   const { deps } = makeDeps({ withHook: false });
-  const { registerCommands } = await commandsPromise;
-  const disposables = registerCommands(deps as never);
-  assert.equal(disposables.length, 23, '23 条命令必须全部注册');
+  await handlerOf(deps, 'hoverAi.explainSelection');
+  await handlerOf(deps, 'hoverAi.explainSelectionHistory');
+  const stub = (await import('vscode')) as unknown as { __handlers: Map<string, unknown> };
+  assert.equal(stub.__handlers.has('hoverAi.explainDiff'), false);
+  assert.equal(stub.__handlers.has('hoverAi.enableCodexDiffNotes'), false);
 });

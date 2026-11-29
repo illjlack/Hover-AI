@@ -845,13 +845,13 @@ export function offlineViewModel(
   reason: 'no-token' | 'auth-error' | 'offline',
   cached: HoverCached | null,
 ): HoverViewModel {
+  const hasCached = cached !== null && cached.l0 !== null;
   const notice =
     reason === 'no-token'
       ? 'Hover AI 尚未配置 AI 连接。配置后即可悬停看讲解。'
       : reason === 'auth-error'
         ? 'AI 连接鉴权失败，请检查 Key 或令牌。'
-        : 'AI 解释暂不可用，当前为离线模式（只显示缓存内容）。';
-  const hasCached = cached !== null && cached.l0 !== null;
+        : hasCached ? 'AI 服务暂时不可用，正在显示上次生成的讲解。' : '本次未能生成讲解。可以重试。';
   // 有缓存时连同它的 kind / signature 一起带给面板：这两项与内容同源，一起带才自洽。
   const extra = hasCached ? { kind: cached.kind, signature: cached.signature } : {};
   return sanitizeCachedFields({
@@ -864,7 +864,7 @@ export function offlineViewModel(
     footnotes: hasCached ? [notice] : [],
     links:
       reason === 'offline'
-        ? [...contentLinks(ref, extra)]
+        ? [...RETRY_LINKS, ...contentLinks(ref, extra)]
         : [...SET_TOKEN_LINKS, ...(hasCached ? contentLinks(ref, extra) : localCallLinks(ref))],
     truncated: false,
     kind: 'offline',
@@ -1100,7 +1100,6 @@ export async function resolveContentHover(
           file: ref.relPath,
           error: err instanceof Error ? err.message : String(err),
         });
-        deps.statusBar?.setState('offline');
         return { vm: offlineViewModel(ref, 'offline', null), decision };
       }
       deps.memory.set(key, content);

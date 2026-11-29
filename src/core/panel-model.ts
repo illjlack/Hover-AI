@@ -17,7 +17,7 @@
 
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
-import type { CodeAnalysisKind, CodeAnalysisSections } from './code-analysis.ts';
+import type { CodeAnalysisKind, CodeAnalysisResult } from './code-analysis.ts';
 
 /* ------------------------------------------------------------------ */
 /* 一、数据结构（03 §4.2 / §4.3 / §4.4）                                */
@@ -219,36 +219,16 @@ export type CallSectionState =
   | { kind: 'message'; message: string }
   | { kind: 'ready'; groups: CallGroup[] };
 
-export type PanelCodeAnalysis = { kind: CodeAnalysisKind; subtitle: string } & (
+export type PanelCodeAnalysis = { kind: CodeAnalysisKind; subtitle: string; sourceLine?: number } & (
   | { status: 'loading' }
-  | { status: 'ready'; sections: CodeAnalysisSections }
-  | { status: 'failed'; message: string }
+  | ({ status: 'ready' } & CodeAnalysisResult)
+  | { status: 'failed'; message: string; canRetry?: boolean }
 );
-
-export type DiffReviewBlock = {
-  id: string;
-  oldStart: number;
-  oldLines: number;
-  newStart: number;
-  newLines: number;
-} & (
-  | { status: 'unmatched' | 'loading' }
-  | { status: 'ready'; source: 'saved' | 'generated'; sections: CodeAnalysisSections; why?: string }
-  | { status: 'failed'; message: string }
-);
-
-export interface PanelDiffReview {
-  file: string;
-  notice?: string;
-  activeId?: string;
-  blocks: DiffReviewBlock[];
-}
 
 export interface PanelState {
   symbol: PanelSymbol | null;
   needsRefresh?: boolean;
   codeAnalysis?: PanelCodeAnalysis;
-  diffReview?: PanelDiffReview;
   incomingCalls?: CallSectionState;
   outgoingCalls?: CallSectionState;
   layers: Record<PanelLayer, LayerState>;
@@ -600,9 +580,8 @@ export type PanelInboundMessage =
   | { type: 'copy' }
   | { type: 'clear-chat' }
   | { type: 'close-code-analysis' }
-  | { type: 'close-diff-review' }
-  | { type: 'jump-to-diff-block'; id: string }
-  | { type: 'explain-diff-block'; id: string }
+  | { type: 'jump-to-selection-line'; line: number }
+  | { type: 'retry-code-analysis' }
   /** 用户点了「停止」：abort 全部在途请求。无字段，幂等。 */
   | { type: 'stop' }
   | { type: 'expand-archived'; symbolId: string };
@@ -660,7 +639,7 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'copy':
     case 'clear-chat':
     case 'close-code-analysis':
-    case 'close-diff-review':
+    case 'retry-code-analysis':
     case 'stop':
       return { type };
 
@@ -679,11 +658,13 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       return symbolId === null ? null : { type: 'expand-archived', symbolId };
     }
 
-    case 'jump-to-call':
-    case 'jump-to-diff-block':
-    case 'explain-diff-block': {
+    case 'jump-to-call': {
       const id = nonEmptyString(raw['id']);
       return id === null ? null : { type, id };
+    }
+    case 'jump-to-selection-line': {
+      const line = raw['line'];
+      return typeof line === 'number' && Number.isInteger(line) && line > 0 ? { type, line } : null;
     }
 
     default:

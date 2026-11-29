@@ -67,6 +67,7 @@ export function readOpenAiModel(cfg: vscode.WorkspaceConfiguration, selection?: 
  */
 export interface HoverAiConfigSnapshot extends HoverSettings {
   openAiModel: string;
+  autoExplainSelection: boolean;
   /** 01 §2.0 的按层输出上限；object 型设置项，默认值见 `05 §2.2`。 */
   layerMaxTokens: Record<LayerName, number>;
   noteAutosaveDebounceMs: number;
@@ -214,6 +215,7 @@ export function readVscodeConfig(provider?: ConnectionProvider, modelSelection?:
   return {
     ...settings,
     openAiModel,
+    autoExplainSelection: cfg.get<boolean>('autoExplainSelection') !== false,
     baseUrl: runtime.baseUrl,
     model: runtime.model,
     authMode: runtime.provider === 'openai' ? 'secretStorage' : settings.authMode,
