@@ -20,7 +20,7 @@ import {
 import { ALLOWED_COMMANDS, renderHoverModel } from '../core/render.ts';
 import type { Logger } from '../core/log.ts';
 import {
-  createAnchorCache, createCoreDeps, definitionUriOf, editorFontSize, hoverFromLines, rememberAnchor,
+  createAnchorCache, createCoreDeps, definitionUriOf, documentRevisionOf, editorFontSize, explanationRef, hoverFromLines, rememberAnchor,
 } from './adapters.ts';
 import type { HoverAiConfigSnapshot } from './config.ts';
 import type { StatusBar } from './statusbar.ts';
@@ -99,8 +99,10 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
       token.onCancellationRequested(() => {
         if (shouldAbortOnCancel('L0')) controller.abort();
       });
-      const result = await resolveContentHover(built.ref, coreDeps(snapshot), controller.signal);
-      if (result === null) return undefined;
+      const ref = explanationRef(built.ref, snapshot);
+      const result = await resolveContentHover(ref, coreDeps(snapshot), controller.signal);
+      if (result === null || documentRevisionOf(document) !== ref.documentRevision
+        || explanationRef(ref, deps.getConfig()).cacheScope !== ref.cacheScope) return undefined;
       // 03 §7.2：`hoverMaxLines === 0` 表示「按编辑器字号自动算」，由 core/config.ts 的
       // `computeHoverMaxLines` 给出（`render.ts` 的 `<= 0` 只是不限行的兜底）。
       const opt = {

@@ -292,8 +292,8 @@ test('同源性：extension.ts 不得直接读 SecretStorage，且探测与 hove
   // 3) hover 与面板的 getToken 都走同一个实例，而不是各自写一段。
   assert.match(
     source,
-    /getToken:\s*\(\)\s*=>\s*tokens\.getToken\(\)/,
-    'hover 依赖的 getToken 必须转发到共享读取器 tokens.getToken()',
+    /const getToken: ReadConnectionToken = \(config\) => config\.runtime\.provider === 'openai'/,
+    '共享读取器必须按调用方捕获的连接快照选择凭据',
   );
   assert.match(
     source,
@@ -301,11 +301,11 @@ test('同源性：extension.ts 不得直接读 SecretStorage，且探测与 hove
     '面板依赖必须复用 hover 的 getToken（同一个读取器），不得另写一份',
   );
 
-  // 4) 探测也拿同一个实例：runGatewayProbe 的入参必须是 tokens。
-  const probeCalls = source.match(/runGatewayProbe\([^)]*\)/g) ?? [];
+  // 4) 探测也拿同一个共享读取器。
+  const probeCalls = source.match(/runGatewayProbe\(stateRef,[^)]*\)/g) ?? [];
   assert.ok(probeCalls.length >= 2, `runGatewayProbe 应有 activate 与 reprobeGateway 两处调用，实际 ${probeCalls.length}`);
   for (const call of probeCalls) {
-    assert.match(call, /\btokens\b/, `runGatewayProbe 必须以共享读取器 tokens 为令牌来源：${call}`);
+    assert.match(call, /\bgetToken\b/, `runGatewayProbe 必须以共享读取器 getToken 为令牌来源：${call}`);
   }
 
   // 5) authMode 必须是**现读**的 getter，不得在 activate 时闭包成常量。

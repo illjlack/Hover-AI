@@ -26,7 +26,7 @@ export type AuthMode = 'secretStorage' | 'configFile' | 'env';
 
 /** 读取器契约。探测路径与 hover 路径都只依赖这一个方法。 */
 export interface TokenReader {
-  getToken(): Promise<string | null>;
+  getToken(authMode?: AuthMode): Promise<string | null>;
 }
 
 export interface AuthTokenReaderDeps {
@@ -63,8 +63,8 @@ export function createAuthTokenReader(deps: AuthTokenReaderDeps): TokenReader {
   const env = deps.env ?? process.env;
 
   return {
-    async getToken(): Promise<string | null> {
-      switch (deps.getAuthMode()) {
+    async getToken(authMode = deps.getAuthMode()): Promise<string | null> {
+      switch (authMode) {
         case 'secretStorage': {
           const value = await deps.readSecret();
           // 与改造前 `context.secrets.get(...)` 的判定完全相同：空串视同未设置。

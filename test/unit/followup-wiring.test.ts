@@ -188,7 +188,7 @@ test('正常路径：off-topic 结果同样返回话术 answer（面板一视同
 /* 3. 没令牌：抛中文错误，网关一次都不调                                 */
 /* ------------------------------------------------------------------ */
 
-test('没令牌：抛中文错误（提示去设置令牌），且网关未被调用', async () => {
+test('没令牌：提示配置 AI 连接，且网关未被调用', async () => {
   const { createFollowupRequester } = await adaptersPromise;
   const gateway = makeGateway();
   const { deps } = makeDeps({ getToken: async () => null, run: runWithGateway(gateway) });
@@ -198,7 +198,7 @@ test('没令牌：抛中文错误（提示去设置令牌），且网关未被�
     () => request(makeSymbol(), '它做什么？', [], new AbortController().signal),
     (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.match(err.message, /令牌/, '缺令牌必须说清要「设置网关令牌」，不能落成泛化失败');
+      assert.match(err.message, /配置 AI 连接/);
       return true;
     },
   );

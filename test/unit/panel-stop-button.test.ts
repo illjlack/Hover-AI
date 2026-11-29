@@ -541,7 +541,12 @@ test('webview：两侧出站消息类型一一对应（每次 postMessage 都必
   assert.ok(types.size >= 4, `只抽到 ${JSON.stringify([...types])}，提取器可能已失效`);
 
   for (const type of types) {
-    const sample = type === 'ask' ? { type, question: 'q' } : type === 'retry' ? { type, layer: 'L0' } : type === 'expand-archived' ? { type, symbolId: 's' } : { type };
+    const sample = type === 'ask' ? { type, question: 'q' }
+      : type === 'retry' ? { type, layer: 'L0' }
+      : type === 'expand-archived' ? { type, symbolId: 's' }
+      : type === 'jump-to-call' ? { type, id: 'call-site' }
+      : type === 'jump-to-diff-block' || type === 'explain-diff-block' ? { type, id: 'diff-block' }
+      : { type };
     assert.notEqual(
       parseInboundMessage(sample),
       null,
@@ -554,7 +559,7 @@ test('webview：两侧出站消息类型一一对应（每次 postMessage 都必
 
 test('webview：panel.css 为「停止」按钮与慢速提示提供了样式', () => {
   assert.match(PANEL_CSS_SOURCE, /\.panel-stop\s*\{/, 'panel.css 没有 .panel-stop 样式');
-  // `.panel-chat-head` 是 flex，hidden 会被 flex item 覆盖，必须显式还原。
+  // 停止按钮隐藏时不占输入区的空间。
   assert.match(
     PANEL_CSS_SOURCE,
     /\.panel-stop\[hidden\]\s*\{[^}]*display:\s*none/,

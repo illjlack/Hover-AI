@@ -35,7 +35,7 @@ import { DEFAULT_CONFIG } from '../../src/core/config.ts';
 import { GatewayError } from '../../src/core/llm/errors.ts';
 import type { CompleteOptions, CompletionResult } from '../../src/core/llm/client.ts';
 import type { Logger, LogLevel } from '../../src/core/log.ts';
-import { P0_PREFIX_TEXT, PROJECT_BRIEF_TEXT } from '../../src/core/prompt/explain.ts';
+import { buildExplainSystem } from '../../src/core/prompt/project-profile.ts';
 
 // ── 测试替身 ─────────────────────────────────────────────────────────────
 
@@ -143,12 +143,12 @@ test('1. 正常回答 → ok，答案进结果，请求按 L4 / JSON 发出', as
   );
 });
 
-test('2. system 段逐字等于 P0 + 空行 + 项目简报（前缀缓存前提）', async () => {
+test('2. 默认追问复用通用解释的 system 前缀', async () => {
   const gateway = makeGateway();
   await runFollowup(makeInput(), makeDeps(gateway));
 
   const system = gateway.calls[0]?.messages[0]?.content ?? '';
-  assert.equal(system, `${P0_PREFIX_TEXT}\n\n${PROJECT_BRIEF_TEXT}`);
+  assert.equal(system, buildExplainSystem());
   // 符号上下文绝不能进 system（03 §4.4：符号变一次，前缀缓存就全不命中）。
   assert.ok(!system.includes('ConsumeFrozenSurfaceBuffers'), 'system 不得含符号名');
   assert.ok(!system.includes('rs_main_thread.cpp'), 'system 不得含文件路径');

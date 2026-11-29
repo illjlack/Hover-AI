@@ -51,3 +51,7 @@ config.json
 **/config.json
 **/.env
 **/.env.*
+
+# 本地凭据文件
+**/api-key.txt
+**/*.pem

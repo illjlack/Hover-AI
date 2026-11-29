@@ -17,6 +17,7 @@
 
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
+import type { CodeAnalysisKind, CodeAnalysisSections } from './code-analysis.ts';
 
 /* ------------------------------------------------------------------ */
 /* 一、数据结构（03 §4.2 / §4.3 / §4.4）                                */
@@ -31,6 +32,10 @@ export interface PanelSymbol {
   subtitle: string;
   relPath: string;
   line: number;
+  documentUri?: string;
+  documentRevision?: string;
+  documentVersion?: number;
+  character?: number;
   /** `bodyHash`：代码变更标注的判定输入，**不进会话主键**（03 §4.4） */
   bodyHash: string | null;
   /**
@@ -49,8 +54,7 @@ export interface PanelSymbol {
    * 符号所在文档的语言 id（VS Code 的 `document.languageId`，如 `'cpp'` / `'arkts'`）。
    * **可选**：命令层从光标或已打开文档拿得到就带上，拿不到（老链接、文档未打开）就不写。
    *
-   * 用途只有一处：`layerStateForUnsupported` 判定「L3 + ArkTS 类语言」是否置灰
-   * （`01` §6.5）。**不进** `symbolId`：身份仍只看路径与名字（03 §4.4）。
+   * 用于 `layerStateForUnsupported` 判定「L3 + ArkTS 类语言」是否置灰（`01` §6.5）。
    */
   languageId?: string;
 }
@@ -58,12 +62,8 @@ export interface PanelSymbol {
 /**
  * 由符号身份构造一个 `PanelSymbol`（纯函数）。
  *
- * `symbolId` 口径：`${relPath}|${qualName ?? ''}|${name}`，此处 `qualName` 固定空串
- * ——`SymbolRef` 没有 `enclosingContext`，多解析一次 AST 不值得（取舍见
- * `src/vscode/adapters.ts` 的 `panelSymbolOf` 注释）。悬停卡片的链接只携带
- * `relPath`/`line`/`name`，必须用同一条公式还原，否则从链接打开的面板符号与从光标
- * 打开的不是同一个 `symbolId`，会话归档与切符号判定都会错位，所以公式**只此一份**。
- * `kind` / `signature` **不进**这条公式：身份仍只看路径与名字。
+ * 新链接按文档 URI、光标位置和名字区分同名符号。缺少 URI 的旧链接保留原来的会话身份。
+ * 悬停链接和命令面板用同一条公式。
  *
  * 放在 core 而不是 adapters：它对 vscode 零依赖，且命令层从 `command:` 参数还原符号
  * 时也要用它，core 侧可离线单测。
@@ -76,6 +76,10 @@ export function panelSymbolOfRef(ref: {
   relPath: string;
   line: number;
   word: string | null;
+  documentUri?: string;
+  documentRevision?: string;
+  documentVersion?: number;
+  character?: number;
   /** 符号种类（悬停侧本来就知道）；缺省 / `unknown` / 不在词表里 → 副标题退回「符号」。 */
   kind?: string;
   /** 签名原文；缺省不强求，面板预置问题会因此少解析两个字段。 */
@@ -91,7 +95,9 @@ export function panelSymbolOfRef(ref: {
 }): PanelSymbol {
   const name = ref.word ?? '';
   const symbol: PanelSymbol = {
-    symbolId: `${ref.relPath}|${''}|${name}`,
+    symbolId: ref.documentUri === undefined
+      ? `${ref.relPath}||${name}`
+      : JSON.stringify([ref.documentUri, ref.line, ref.character ?? 0, name]),
     name,
     subtitle: panelSubtitleOf(ref.relPath, ref.line, ref.kind),
     relPath: ref.relPath,
@@ -99,6 +105,10 @@ export function panelSymbolOfRef(ref: {
     bodyHash:
       typeof ref.bodyHash === 'string' && ref.bodyHash.trim() !== '' ? ref.bodyHash.trim() : null,
   };
+  if (ref.documentUri !== undefined) symbol.documentUri = ref.documentUri;
+  if (ref.documentRevision !== undefined) symbol.documentRevision = ref.documentRevision;
+  if (ref.documentVersion !== undefined) symbol.documentVersion = ref.documentVersion;
+  if (ref.character !== undefined) symbol.character = ref.character;
   if (typeof ref.kind === 'string' && ref.kind.trim() !== '') symbol.kind = ref.kind.trim();
   if (typeof ref.signature === 'string' && ref.signature.trim() !== '') {
     symbol.signature = ref.signature;
@@ -192,8 +202,55 @@ export interface ChatTurn {
   bodyHash: string | null;
 }
 
+export interface CallSite {
+  id: string;
+  label: string;
+  column: number;
+}
+
+export interface CallGroup {
+  name: string;
+  sites: CallSite[];
+  definitionId?: string;
+}
+
+export type CallSectionState =
+  | { kind: 'loading' }
+  | { kind: 'message'; message: string }
+  | { kind: 'ready'; groups: CallGroup[] };
+
+export type PanelCodeAnalysis = { kind: CodeAnalysisKind; subtitle: string } & (
+  | { status: 'loading' }
+  | { status: 'ready'; sections: CodeAnalysisSections }
+  | { status: 'failed'; message: string }
+);
+
+export type DiffReviewBlock = {
+  id: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+} & (
+  | { status: 'unmatched' | 'loading' }
+  | { status: 'ready'; source: 'saved' | 'generated'; sections: CodeAnalysisSections; why?: string }
+  | { status: 'failed'; message: string }
+);
+
+export interface PanelDiffReview {
+  file: string;
+  notice?: string;
+  activeId?: string;
+  blocks: DiffReviewBlock[];
+}
+
 export interface PanelState {
   symbol: PanelSymbol | null;
+  needsRefresh?: boolean;
+  codeAnalysis?: PanelCodeAnalysis;
+  diffReview?: PanelDiffReview;
+  incomingCalls?: CallSectionState;
+  outgoingCalls?: CallSectionState;
   layers: Record<PanelLayer, LayerState>;
   /** 追问历史（按时间正序） */
   turns: ChatTurn[];
@@ -538,8 +595,14 @@ export type PanelInboundMessage =
   | { type: 'ask'; question: string }
   | { type: 'retry'; layer: PanelLayer }
   | { type: 'locate' }
+  | { type: 'refresh-calls' }
+  | { type: 'jump-to-call'; id: string }
   | { type: 'copy' }
   | { type: 'clear-chat' }
+  | { type: 'close-code-analysis' }
+  | { type: 'close-diff-review' }
+  | { type: 'jump-to-diff-block'; id: string }
+  | { type: 'explain-diff-block'; id: string }
   /** 用户点了「停止」：abort 全部在途请求。无字段，幂等。 */
   | { type: 'stop' }
   | { type: 'expand-archived'; symbolId: string };
@@ -593,8 +656,11 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
   switch (type) {
     case 'ready':
     case 'locate':
+    case 'refresh-calls':
     case 'copy':
     case 'clear-chat':
+    case 'close-code-analysis':
+    case 'close-diff-review':
     case 'stop':
       return { type };
 
@@ -611,6 +677,13 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'expand-archived': {
       const symbolId = nonEmptyString(raw['symbolId']);
       return symbolId === null ? null : { type: 'expand-archived', symbolId };
+    }
+
+    case 'jump-to-call':
+    case 'jump-to-diff-block':
+    case 'explain-diff-block': {
+      const id = nonEmptyString(raw['id']);
+      return id === null ? null : { type, id };
     }
 
     default:

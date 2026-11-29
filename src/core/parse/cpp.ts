@@ -1365,7 +1365,7 @@ function isMacroTypeChild(child: Node): boolean {
  * - **不看 `root.hasError`**：基准文件解析后有 ERROR 节点，但函数定义仍可正常定位。
  * - 返回值的 `startLine` / `endLine` 是 **1-based**（`row + 1`）。
  */
-export function findSymbolAt(root: Node, source: string, line: number): RawSymbol | null {
+export function findSymbolAt(root: Node, source: string, line: number, character?: number): RawSymbol | null {
   // 语法家族分派：TypeScript / ArkTS（grammar 根是 `program`）走 ts 家族的节点映射表，
   // 其余（`translation_unit`）仍走本文件既有的 C++ 实现。见本文件末尾「TS/ets 语法家族」。
   if (isTypeScriptProgram(root)) return findSymbolAtTs(root, source, line);
@@ -1381,7 +1381,7 @@ export function findSymbolAt(root: Node, source: string, line: number): RawSymbo
   // 会被外层容器节点吞掉（例如整个 `class` 的 `{`），从而错返回容器而不是成员。
   // 行首非空白字符正是一个「真实 token」，从这里上溯最内层具名符号才符合
   // 「光标在这一行」的语义。
-  const column = firstNonBlankColumn(source, row);
+  const column = character ?? firstNonBlankColumn(source, row);
   const start = root.descendantForPosition({ row, column });
   let cur: Node | null = start === null ? root : start;
 

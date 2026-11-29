@@ -8,6 +8,7 @@
  */
 
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { explain } from '../core/explain.ts';
 import type { ExplainDeps, ExplainResult, PreExtractedContext } from '../core/explain.ts';
@@ -42,11 +43,14 @@ import type { ChatTurn, LayerState, PanelSymbol } from '../core/panel-model.ts';
 import { panelSymbolOfRef } from '../core/panel-model.ts';
 import { termFootnotes } from '../core/render.ts';
 import { loadGlossary } from '../core/prompt/glossary.ts';
+import { buildExplainSystem } from '../core/prompt/project-profile.ts';
 import type { GlossaryEntry } from '../core/prompt/glossary.ts';
 import { KIND_NOUNS } from '../core/prompt/presets.ts';
 import { glossaryVersion, PROJECT_CTX_VERSION } from '../core/prompt/version.ts';
 import { createAuthTokenReader } from '../core/token-source.ts';
+import type { TokenReader } from '../core/token-source.ts';
 import type { SymbolKind, SymbolContext, SymbolRef } from '../core/types.ts';
+import { explanationScope, projectProfileOf } from './config.ts';
 import type { HoverAiConfigSnapshot } from './config.ts';
 import type { StatusBar } from './statusbar.ts';
 
@@ -91,6 +95,18 @@ export function relativePathOf(uri: vscode.Uri): string {
   return path.relative(folder.uri.fsPath, uri.fsPath).split(path.sep).join('/');
 }
 
+const documentRevisions = new WeakMap<vscode.TextDocument, { version: number; revision: string }>();
+
+export function documentRevisionOf(document: vscode.TextDocument): string | undefined {
+  const cached = documentRevisions.get(document);
+  if (cached !== undefined && cached.version === document.version) return cached.revision;
+  const source = document.getText();
+  if (typeof source !== 'string') return undefined;
+  const revision = createHash('sha256').update(source).digest('hex');
+  documentRevisions.set(document, { version: document.version, revision });
+  return revision;
+}
+
 /** `TextDocument` + `Position` + 锚点 → `SymbolRef`（`04` §8.1，纯数据）。 */
 export function toSymbolRef(
   document: vscode.TextDocument,
@@ -99,6 +115,8 @@ export function toSymbolRef(
 ): SymbolRef {
   return {
     relPath: relativePathOf(document.uri),
+    documentUri: document.uri.toString(),
+    documentRevision: documentRevisionOf(document),
     languageId: document.languageId,
     line: position.line + 1, // vscode 0-based → core 1-based
     character: anchor.wordRange.start.character,
@@ -117,11 +135,6 @@ export function toSymbolRef(
  */
 export function definitionUriOf(document: vscode.TextDocument, line1Based: number): string {
   return `${document.uri.toString()}#L${line1Based}`;
-}
-
-/** `SecretStorage` → `getToken(): Promise<string | null>`（`03` §1.4）。 */
-export interface TokenReader {
-  getToken(): Promise<string | null>;
 }
 
 /**
@@ -269,7 +282,7 @@ export function createAnchorCache(capacity = 8): AnchorCache {
   const map = new Map<string, { anchor: AnchorInDocument; ref: SymbolRef }>();
   return {
     at(document, position) {
-      const key = `${document.uri.toString()}|${document.version}|${position.line}:${position.character}`;
+      const key = `${document.uri.toString()}|${documentRevisionOf(document) ?? document.version}|${document.version}|${position.line}:${position.character}`;
       const hit = map.get(key);
       if (hit !== undefined) return hit;
       const built = buildAnchor(document, position);
@@ -335,21 +348,71 @@ export function createCoreDeps(opts: {
  *
  * 为什么放这里而不是 core：它要 `vscode.workspace`，`src/core/**` 禁止 import vscode。
  */
-export async function resolveDocumentText(ref: SymbolRef): Promise<string | null> {
-  const opened = vscode.workspace.textDocuments.filter((d) => relativePathOf(d.uri) === ref.relPath);
-  const sameVersion = opened.find((d) => d.version === ref.documentVersion) ?? opened[0];
-  if (sameVersion !== undefined) return sameVersion.getText();
+type DocumentReference = Pick<SymbolRef, 'relPath' | 'documentUri'>;
 
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  for (const folder of folders) {
-    const uri = vscode.Uri.joinPath(folder.uri, ...ref.relPath.split('/'));
-    try {
-      return (await vscode.workspace.openTextDocument(uri)).getText();
-    } catch {
-      // 该工作区文件夹下没有这个文件：试下一个，全部失败再返回 null。
-    }
+export function findOpenDocument(ref: DocumentReference): vscode.TextDocument | undefined {
+  const documents = vscode.workspace.textDocuments ?? [];
+  if (ref.documentUri !== undefined) {
+    return documents.find((doc) => doc.uri.toString() === ref.documentUri && relativePathOf(doc.uri) === ref.relPath);
   }
-  return null;
+  if ((vscode.workspace.workspaceFolders?.length ?? 0) > 1) return undefined;
+  const matches = documents.filter((doc) => relativePathOf(doc.uri) === ref.relPath);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function workspaceDocumentUri(ref: DocumentReference): vscode.Uri | undefined {
+  const opened = findOpenDocument(ref);
+  if (opened !== undefined) return opened.uri;
+  if (ref.documentUri === undefined) {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (folders.length !== 1 || !folders[0] || ref.relPath.startsWith('/')
+      || /[\\:]/.test(ref.relPath) || ref.relPath.split('/').includes('..')) return undefined;
+    return vscode.Uri.joinPath(folders[0].uri, ...ref.relPath.split('/'));
+  }
+  try {
+    const uri = vscode.Uri.parse(ref.documentUri, true);
+    if (vscode.workspace.getWorkspaceFolder(uri) && relativePathOf(uri) === ref.relPath) return uri;
+  } catch {
+    // 无效的命令链接不进入文件读取。
+  }
+  return undefined;
+}
+
+export function workspaceRootOf(ref: DocumentReference): string | undefined {
+  const uri = workspaceDocumentUri(ref);
+  return uri === undefined ? undefined : vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+}
+
+export function projectProfileFor(ref: DocumentReference) {
+  if (ref.documentUri === undefined) return 'general';
+  const uri = workspaceDocumentUri(ref);
+  return uri === undefined ? 'general' : projectProfileOf(uri);
+}
+
+export function explanationRef(ref: SymbolRef, config: HoverAiConfigSnapshot): SymbolRef {
+  return ref.documentUri === undefined ? ref : {
+    ...ref,
+    cacheScope: explanationScope(config.runtime, projectProfileFor(ref)),
+  };
+}
+
+export function panelExplanationKey(symbol: PanelSymbol, config: HoverAiConfigSnapshot): string {
+  return symbol.documentUri === undefined ? symbol.symbolId : memoryKeyOf(explanationRef(symbolRefOf(symbol), config));
+}
+
+export async function resolveDocumentText(ref: SymbolRef): Promise<string | null> {
+  try {
+    const opened = findOpenDocument(ref);
+    const uri = opened?.uri ?? workspaceDocumentUri(ref);
+    if (uri === undefined) return null;
+    const document = opened ?? await vscode.workspace.openTextDocument(uri);
+    if (ref.documentRevision !== undefined && documentRevisionOf(document) !== ref.documentRevision) return null;
+    if (ref.documentRevision === undefined && ref.documentUri !== undefined
+      && ref.documentVersion >= 0 && document.version !== ref.documentVersion) return null;
+    return document.getText();
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -469,15 +532,15 @@ interface ExplainerRuntime {
    * 不改任何既有路径的行为。
    */
   currentSyntax(): SyntaxHandle | null;
-  glossaryDeps(): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
+  glossaryDeps(ref: SymbolRef): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
   snapshot(): HoverAiConfigSnapshot;
   /** 读令牌；失败记 warn 后返回 null（与「没有令牌」同一出口，调用方都当不可用）。 */
-  token(): Promise<string | null>;
+  token(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
 }
 
 export interface ExplainerOptions {
   getConfig(): HoverAiConfigSnapshot;
-  getToken(): Promise<string | null>;
+  getToken(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
   extensionPath: string;
   logger: Logger;
   /**
@@ -511,6 +574,7 @@ export interface ExplainerOptions {
    * 由 `extension.ts` 在 `activate` 里建一份共享实例传进来）。
    */
   tagIndex?: TagIndex;
+  tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined;
   /**
    * 跨文件调用方查找器的工厂，**可选**。
    *
@@ -556,7 +620,10 @@ function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
     }
   };
 
-  const glossaryDeps = (): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] } => {
+  const generalGlossary: GlossaryEntry[] = [];
+  const generalVersions = { glossary: glossaryVersion(generalGlossary), projectCtx: PROJECT_CTX_VERSION };
+  const glossaryDeps = (ref: SymbolRef): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] } => {
+    if (projectProfileFor(ref) === 'general') return { glossary: generalGlossary, versions: generalVersions };
     if (glossaryCache === null) {
       try {
         glossaryCache = loadGlossary(path.join(opts.extensionPath, 'data', 'glossary.json'));
@@ -575,9 +642,9 @@ function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
     currentSyntax: () => readySyntax,
     glossaryDeps,
     snapshot: () => opts.getConfig(),
-    token: async () => {
+    token: async (snapshot) => {
       try {
-        return await opts.getToken();
+        return await opts.getToken(snapshot);
       } catch (err) {
         opts.logger.warn('hover.token-read-failed', { error: messageOf(err) });
         return null;
@@ -610,9 +677,9 @@ export interface L0L1ExplainerDeps {
   source(ref: SymbolRef): Promise<string | null>;
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
   syntax(): Promise<SyntaxHandle | null>;
-  glossary(): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
+  glossary(ref: SymbolRef): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
   getConfig(): HoverAiConfigSnapshot;
-  getToken(): Promise<string | null>;
+  getToken(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
   logger: Logger;
   /**
    * 与悬停共享的 L0/L1 内容缓存。**可选**：缺省时这个入口逐条保持历史的
@@ -634,6 +701,7 @@ export interface L0L1ExplainerDeps {
    * `ExplainDeps.tagIndex` 才会被填上，`extract` 才能给出带定义位置的调用边。
    */
   tagIndex?: TagIndex;
+  tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined;
 }
 
 /**
@@ -664,12 +732,22 @@ export function createL0L1Explainer(
   const run = deps.explain ?? explain;
   return async (ref, layer, signal, reuse): Promise<HoverCached> => {
     const empty: HoverCached = { l0: null, l1: null };
+    const snapshot = deps.getConfig();
+    const projectProfile = projectProfileFor(ref);
+    const scopedRef = explanationRef(ref, snapshot);
+    if (ref.cacheScope !== undefined && ref.cacheScope !== scopedRef.cacheScope) return empty;
+    const key = memoryKeyOf(scopedRef);
+    // 侧栏链接可能早于文件当前版本，命中内存前也要核对源码。
+    const checkedSource = ref.documentUri !== undefined && deps.memory !== undefined
+      ? await deps.source(ref)
+      : undefined;
+    if (checkedSource === null) return empty;
     // 共享镜像命中：悬停早已拿到的这一层，直接返回，**不打网关**。这是「打开同一符号
     // 的面板仍发 4 次请求」的修复点——面板的 L0/L1 与悬停读的是同一份 `memory`。
     // 额度用完也照样走这条：`05` §7.2 的「超限只允许缓存命中」就落在这里，命中缓存
     // 不判额度、不记账。
     if (deps.memory !== undefined) {
-      const hit = layerFromMemory(deps.memory, memoryKeyOf(ref), layer);
+      const hit = layerFromMemory(deps.memory, key, layer);
       if (hit !== null) return hit;
     }
 
@@ -681,17 +759,18 @@ export function createL0L1Explainer(
       if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
     }
 
-    const source = await deps.source(ref);
+    const source = checkedSource ?? await deps.source(ref);
     if (source === null) return empty;
     const syntax = await deps.syntax();
     if (syntax === null) return empty;
 
-    const snapshot = deps.getConfig();
-    const token = await deps.getToken();
+    const token = await deps.getToken(snapshot);
     if (token === null) return empty; // 正常路径由 decide() 的 hasToken 闸住，这里只是兜底
+    if (signal.aborted || explanationRef(ref, deps.getConfig()).cacheScope !== scopedRef.cacheScope) return empty;
 
     const llm = new LlmClient(snapshot.runtime, token);
-    const { glossary, versions } = deps.glossary();
+    const { glossary, versions } = deps.glossary(ref);
+    const tagIndex = deps.tagIndexFor?.(ref) ?? deps.tagIndex;
     const explainDeps: ExplainDeps = {
       syntax,
       client: llm,
@@ -699,9 +778,11 @@ export function createL0L1Explainer(
       logger: deps.logger,
       glossary,
       versions,
+      projectProfile,
+      ...(ref.documentUri !== undefined ? { explanationIdentity: key } : {}),
       // 只有注入时才带 `tagIndex` 键（与 `explain.ts` 的缺省语义一致：没有索引时
       // 对 `extract` 是"没传 index"，不是"传了一个 undefined"）。
-      ...(deps.tagIndex !== undefined ? { tagIndex: deps.tagIndex } : {}),
+      ...(tagIndex !== undefined ? { tagIndex } : {}),
       // 预抽取结果：按本次层级对应的档位（L0→brief，L1→full，与下面 `detail` 同一
       // 口径）放进该槽位。档位由 `layer` 决定而不是由调用方再传，避免「复用结果档位
       // 与本次 `opts.detail` 不一致」这种静默错误。`core/explain.ts` 还会再按 relPath +
@@ -732,7 +813,7 @@ export function createL0L1Explainer(
     }
     const converted = toHoverCached(result, layer, glossary);
     // 成功的那一层合并回共享镜像（保留另一层；失败的层不写，避免冲掉旧值）。
-    if (deps.memory !== undefined) mergeLayerIntoMemory(deps.memory, memoryKeyOf(ref), layer, converted);
+    if (deps.memory !== undefined) mergeLayerIntoMemory(deps.memory, key, layer, converted);
     return converted;
   };
 }
@@ -750,6 +831,7 @@ function makeL0L1Explainer(
   memory?: MemoryLike,
   budget?: BudgetGuard,
   tagIndex?: TagIndex,
+  tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined,
 ): ReturnType<typeof createL0L1Explainer> {
   return createL0L1Explainer({
     source: resolveDocumentText,
@@ -761,13 +843,14 @@ function makeL0L1Explainer(
     ...(memory !== undefined ? { memory } : {}),
     ...(budget !== undefined ? { budget } : {}),
     ...(tagIndex !== undefined ? { tagIndex } : {}),
+    ...(tagIndexFor !== undefined ? { tagIndexFor } : {}),
   });
 }
 
 export function createHoverExplainer(opts: ExplainerOptions): ReturnType<typeof createL0L1Explainer> {
   // 悬停的 L0/L1 请求器**不**包 memory（理由见 `ExplainerOptions.memory`），但 quota
   // 护栏必须有：否则悬停路径会绕开额度（面板有、悬停没有），等于护栏对最常用的入口失效。
-  return makeL0L1Explainer(createExplainerRuntime(opts), opts.logger, undefined, opts.budget, opts.tagIndex);
+  return makeL0L1Explainer(createExplainerRuntime(opts), opts.logger, undefined, opts.budget, opts.tagIndex, opts.tagIndexFor);
 }
 
 /**
@@ -780,9 +863,9 @@ export interface DeepLayerDeps {
   source(ref: SymbolRef): Promise<string | null>;
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
   syntax(): Promise<SyntaxHandle | null>;
-  glossary(): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
+  glossary(ref: SymbolRef): { glossary: GlossaryEntry[]; versions: ExplainDeps['versions'] };
   getConfig(): HoverAiConfigSnapshot;
-  getToken(): Promise<string | null>;
+  getToken(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
   logger: Logger;
   /** 读者已看过的 L0/L1（`symbolId` 为键）。 */
   prev: PrevLayersStore;
@@ -796,6 +879,8 @@ export interface DeepLayerDeps {
   budget?: BudgetGuard;
   /** tags 索引，**可选**（与 `ExplainerOptions.tagIndex` 同一含义）。 */
   tagIndex?: TagIndex;
+  tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined;
+  crossFileCallersFor?: (ref: SymbolRef) => DeepLayerDeps['crossFileCallers'];
   /**
    * 跨文件调用方查找器的工厂，**可选**（与 `ExplainerOptions.crossFileCallers` 同一形状）。
    *
@@ -839,12 +924,12 @@ export function createDeepLayerRequester(
     }
 
     const snapshot = deps.getConfig();
-    const token = await deps.getToken();
+    const token = await deps.getToken(snapshot);
     if (token === null) {
       // 与 hover 不同，面板这里要说清「是缺令牌」而不是「生成失败」，因为面板没有
       // hover 的 `hasToken` 闸门会在请求前给出引导卡。
       deps.logger.warn('panel.layer.noToken', { layer });
-      return { kind: 'failed', message: '未配置网关令牌：运行「Hover AI: 设置网关令牌」后重试' };
+      return { kind: 'failed', message: '未配置 AI 连接：运行「Hover AI: 配置 AI 连接」后重试' };
     }
 
     // 额度判定：所有「发不出去」的前置条件都过了，再判一次额度。不允许就返回 failed，
@@ -858,7 +943,9 @@ export function createDeepLayerRequester(
       }
     }
 
-    const { glossary, versions } = deps.glossary();
+    const { glossary, versions } = deps.glossary(ref);
+    const tagIndex = deps.tagIndexFor?.(ref) ?? deps.tagIndex;
+    const crossFileCallers = deps.crossFileCallersFor?.(ref) ?? deps.crossFileCallers;
     // 前置条件全部通过，`run` 一定会到达网关：记账点放在这里（「真的发出去才记」）。
     deps.budget?.record('interactive');
     let result: ExplainDeepResult;
@@ -873,9 +960,10 @@ export function createDeepLayerRequester(
           logger: deps.logger,
           glossary,
           versions,
-          prev: deps.prev.get(symbol.symbolId),
-          ...(deps.tagIndex !== undefined ? { tagIndex: deps.tagIndex } : {}),
-          ...(deps.crossFileCallers !== undefined ? { crossFileCallers: deps.crossFileCallers } : {}),
+          projectProfile: projectProfileFor(ref),
+          prev: deps.prev.get(panelExplanationKey(symbol, snapshot)),
+          ...(tagIndex !== undefined ? { tagIndex } : {}),
+          ...(crossFileCallers !== undefined ? { crossFileCallers } : {}),
         },
         { layer, signal },
       );
@@ -975,7 +1063,7 @@ export interface FollowupRequesterDeps {
   /** 懒初始化的 tree-sitter 句柄；null 表示初始化失败。 */
   syntax(): Promise<SyntaxHandle | null>;
   getConfig(): HoverAiConfigSnapshot;
-  getToken(): Promise<string | null>;
+  getToken(snapshot: HoverAiConfigSnapshot): Promise<string | null>;
   logger: Logger;
   /**
    * 读者已看过的 L0/L1（`symbolId` 为键）。追问 prompt 用它填「已看过的一层内容」，
@@ -1036,24 +1124,25 @@ export function createFollowupRequester(
     }
 
     const snapshot = deps.getConfig();
-    const token = await deps.getToken();
+    const token = await deps.getToken(snapshot);
     if (token === null) {
       // 缺令牌要在发请求之前说清「去设置令牌」，不能落到泛化的「请求失败」。
       deps.logger.warn('panel.followup.noToken', {});
-      throw new Error('未配置网关令牌：运行「Hover AI: 设置网关令牌」后重试');
+      throw new Error('未配置 AI 连接：运行「Hover AI: 配置 AI 连接」后重试');
     }
 
     const ctx = extract(source, ref.relPath, ref.line, {
       detail: FOLLOWUP_DETAIL,
       syntax,
       word: ref.word,
+      ...(ref.documentUri !== undefined ? { character: ref.character } : {}),
     });
     if (ctx === null) {
       deps.logger.warn('panel.followup.symbolNotFound', { relPath: symbol.relPath, line: symbol.line });
       throw new Error('在当前位置没有找到可解释的符号，可能代码已经改动');
     }
 
-    const prev = deps.prev.get(symbol.symbolId);
+    const prev = deps.prev.get(panelExplanationKey(symbol, snapshot));
     const symbolInput: FollowupSymbolInput = {
       name: ctx.name,
       kind: ctx.kind,
@@ -1093,6 +1182,7 @@ export function createFollowupRequester(
       { symbol: symbolInput, question, history: turns, signal },
       {
         complete: (options) => new LlmClient(snapshot.runtime, token).complete(options),
+        systemPrefix: buildExplainSystem(projectProfileFor(ref)),
         logger: deps.logger,
         config: snapshot.runtime,
       },
@@ -1185,7 +1275,7 @@ export function createPanelExplainer(opts: ExplainerOptions): {
   // L0/L1：复用与 `createHoverExplainer` 完全相同的逻辑，但共用本函数新建的 runtime。
   // 若调用方传了 `opts.memory`（与悬停共享的同一份镜像），这里会先查、命中即返回、
   // 成功后合并回写——因此「悬停已拿到的 L0/L1」在面板里不再触发第二次网关请求。
-  const explain = makeL0L1Explainer(runtime, opts.logger, opts.memory, opts.budget, opts.tagIndex);
+  const explain = makeL0L1Explainer(runtime, opts.logger, opts.memory, opts.budget, opts.tagIndex, opts.tagIndexFor);
 
   // L2/L3 与 L0/L1 共用同一份 prev 缓存：前者读、后者在成功后写（写入由调用方完成，
   // 因为只有 `PanelDeps.requestLayer` 拿得到 `PanelSymbol.symbolId`）。
@@ -1213,6 +1303,16 @@ export function createPanelExplainer(opts: ExplainerOptions): {
     prev,
     ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
     ...(opts.tagIndex !== undefined ? { tagIndex: opts.tagIndex } : {}),
+    ...(opts.tagIndexFor !== undefined ? {
+      tagIndexFor: opts.tagIndexFor,
+      crossFileCallersFor: (ref: SymbolRef) => {
+        const workspaceRoot = workspaceRootOf(ref);
+        const tagIndex = opts.tagIndexFor?.(ref);
+        const syntax = runtime.currentSyntax();
+        if (workspaceRoot === undefined || tagIndex === undefined || syntax === null) return undefined;
+        return createCrossFileCallerLookup({ workspaceRoot, tagIndex, syntax, logger: opts.logger });
+      },
+    } : {}),
     // 跨文件调用方的默认装配：只有同时有 tags 索引与解析器时才建。
     // 两者任一缺失 → 不传这个键 → `explainDeep` 整段跳过，行为与落地前逐字段相同。
     ...(crossFileCallers !== undefined ? { crossFileCallers } : {}),
@@ -1248,11 +1348,13 @@ export function createPanelExplainer(opts: ExplainerOptions): {
 export function symbolRefOf(symbol: PanelSymbol): SymbolRef {
   return {
     relPath: symbol.relPath,
+    ...(symbol.documentUri !== undefined ? { documentUri: symbol.documentUri } : {}),
+    ...(symbol.documentRevision !== undefined ? { documentRevision: symbol.documentRevision } : {}),
     languageId: '',
     line: symbol.line,
-    character: 0,
+    character: symbol.character ?? 0,
     word: symbol.name,
-    documentVersion: -1,
+    documentVersion: symbol.documentVersion ?? -1,
   };
 }
 
@@ -1341,9 +1443,7 @@ export function panelSymbolOf(
   extra: { kind?: SymbolKind; signature?: string | null } = {},
 ): PanelSymbol {
   return panelSymbolOfRef({
-    relPath: ref.relPath,
-    line: ref.line,
-    word: ref.word,
+    ...ref,
     kind: extra.kind,
     signature: extra.signature,
   });

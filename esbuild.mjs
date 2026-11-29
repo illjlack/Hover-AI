@@ -31,7 +31,8 @@ const entries = probe
   ? [{ in: 'test/probe/probe.ts', out: 'test/probe/out/probe.js' }]
   : [
       { in: 'src/extension.ts', out: `${outDir}/extension.js` },
-      { in: 'src/cli.ts', out: `${outDir}/cli.js`, banner: { js: '#!/usr/bin/env node' } }
+      { in: 'src/cli.ts', out: `${outDir}/cli.js`, banner: { js: '#!/usr/bin/env node' } },
+      { in: 'src/diff-notes-cli.ts', out: `${outDir}/diff-notes.js`, banner: { js: '#!/usr/bin/env node' } }
     ];
 
 // 包名 → 包内 wasm 文件名。三个 grammar 包只在 npm 包根目录带一个 wasm（0.22.3 及更早不带，D3）
@@ -45,6 +46,7 @@ async function copyAssets() {
   await mkdir(`${outDir}/vendor`, { recursive: true });
   // 0.25.10 的包内文件是 tree-sitter.cjs；0.27.x 已改名 web-tree-sitter.cjs（D1/T9 锁 0.25.10，故用前者）
   await copyFile('node_modules/web-tree-sitter/tree-sitter.cjs', `${outDir}/vendor/tree-sitter.cjs`);
+  await copyFile('node_modules/diff/LICENSE', `${outDir}/vendor/diff-LICENSE`);
   await mkdir('media', { recursive: true });
   await copyFile('node_modules/web-tree-sitter/tree-sitter.wasm', 'media/tree-sitter.wasm');
   for (const [p, f] of GRAMMARS) {

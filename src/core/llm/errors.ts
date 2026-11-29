@@ -10,6 +10,7 @@ export type ErrorKind =
   | 'auth'        // 401 Invalid token —— 令牌错误，重试无用
   | 'model'       // model_not_found —— 模型名错误，重试无用
   | 'rate-limit'  // 429 或网关侧限流
+  | 'quota'
   | 'server'      // 5xx 瞬时故障，可重试
   | 'timeout'     // 客户端超时，可重试
   | 'cancelled'   // 用户主动 abort，不可重试（重试用户已经不要的请求没有意义）
@@ -22,24 +23,27 @@ export class GatewayError extends Error {
   readonly kind: ErrorKind;
   readonly retryable: boolean;
   readonly status?: number;
+  readonly userMessage?: string;
   /** 网关返回的 request id，排障时给管理员看 */
   readonly requestId?: string;
 
   constructor(
     kind: ErrorKind,
     message: string,
-    options: { retryable: boolean; status?: number; requestId?: string; cause?: unknown },
+    options: { retryable: boolean; status?: number; requestId?: string; cause?: unknown; userMessage?: string },
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'GatewayError';
     this.kind = kind;
     this.retryable = options.retryable;
     if (options.status !== undefined) this.status = options.status;
+    if (options.userMessage !== undefined) this.userMessage = options.userMessage;
     if (options.requestId !== undefined) this.requestId = options.requestId;
   }
 
   /** 面向用户的中文说明，不包含堆栈。 */
   toUserMessage(): string {
+    if (this.userMessage !== undefined) return this.userMessage;
     switch (this.kind) {
       case 'auth':
         return '网关令牌无效或已过期。请检查 ANTHROPIC_AUTH_TOKEN，或在 VS Code 里运行「Hover AI: 设置网关令牌」。';
@@ -47,6 +51,8 @@ export class GatewayError extends Error {
         return `模型不可用：${this.message}。请检查 hoverAi.model 设置，或联系网关管理员确认模型名。`;
       case 'rate-limit':
         return '网关限流，请稍后重试。';
+      case 'quota':
+        return 'API 额度不足，请检查 API 项目的余额和用量限制。';
       case 'server':
         return `网关内部错误（可重试）：${this.message}`;
       case 'timeout':
@@ -120,6 +126,28 @@ export function classifyHttpError(status: number, bodyText: string): GatewayErro
   }
 
   return new GatewayError('unknown', message, { retryable: false, status, ...(requestId && { requestId }) });
+}
+
+/** OpenAI 的错误正文可能包含凭据片段，只向调用方提供固定的说明。 */
+export function classifyOpenAiHttpError(status: number, bodyText: string): GatewayError {
+  const { code } = parseErrorBody(bodyText);
+  const classified = classifyHttpError(status, bodyText);
+  let { kind, retryable } = classified;
+  let message = `OpenAI 请求失败（HTTP ${status}）。`;
+  if (kind === 'auth') {
+    message = 'OpenAI API Key 无效或已过期，请重新填写。';
+  } else if (kind === 'model' || status === 403 || status === 404) {
+    kind = 'model';
+    retryable = false;
+    message = '当前 API Key 无权调用所选 OpenAI 模型，或该模型不可用。请检查 API 项目权限和 Hover AI 的 OpenAI 模型设置。';
+  } else if (kind === 'rate-limit' && code === 'insufficient_quota') {
+    kind = 'quota';
+    retryable = false;
+    message = 'OpenAI API 额度不足，请检查 API 项目的余额和用量限制。';
+  } else if (kind === 'rate-limit') {
+    message = 'OpenAI API 请求过于频繁，请稍后重试。';
+  }
+  return new GatewayError(kind, message, { retryable, status, userMessage: message });
 }
 
 /**

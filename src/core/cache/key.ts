@@ -43,6 +43,7 @@ export interface ContentKeyInput {
   body: string; // 原始（未归一化）
   glossaryVersion: number;
   projectCtxVersion: number;
+  explanationIdentity?: string;
 }
 
 /** sha256(utf8(text)) 的**前 16 字节**，输出 32 字符小写 hex（02 §2.3）。 */
@@ -171,6 +172,7 @@ export function contentKey(input: ContentKeyInput): string {
     String(input.glossaryVersion),
     String(input.projectCtxVersion),
   ];
+  if (input.explanationIdentity !== undefined) segments.push(input.explanationIdentity);
   return sha256Hex16(segments.join(UNIT_SEP));
 }
 

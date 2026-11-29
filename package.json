@@ -1,8 +1,8 @@
 {
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
-  "description": "悬停即解释 OpenHarmony 源码：本地符号 + 缓存 + 内部 LLM 网关三级回答",
-  "version": "0.3.15",
+  "description": "为 C/C++ 提供悬停讲解、侧栏追问和调用关系，支持 OpenAI 与内网网关",
+  "version": "0.3.25",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -24,8 +24,13 @@
   "contributes": {
     "commands": [
       { "command": "hoverAi.explainSymbol", "title": "解释当前符号", "category": "Hover AI" },
+      { "command": "hoverAi.explainSelection", "title": "解释选中代码", "category": "Hover AI" },
+      { "command": "hoverAi.explainDiff", "title": "解释当前差异", "category": "Hover AI" },
+      { "command": "hoverAi.enableCodexDiffNotes", "title": "启用 AI 改动说明", "category": "Hover AI" },
       { "command": "hoverAi.openPanel", "title": "打开讲解面板", "category": "Hover AI" },
       { "command": "hoverAi.setToken", "title": "设置网关令牌", "category": "Hover AI" },
+      { "command": "hoverAi.configureConnection", "title": "配置 AI 连接", "category": "Hover AI" },
+      { "command": "hoverAi.selectOpenAiModel", "title": "选择 OpenAI 模型", "category": "Hover AI" },
       { "command": "hoverAi.clearCache", "title": "清空缓存", "category": "Hover AI" },
       { "command": "hoverAi.cacheStats", "title": "缓存统计", "category": "Hover AI" },
       { "command": "hoverAi.showLog", "title": "显示日志", "category": "Hover AI" },
@@ -42,6 +47,20 @@
       { "command": "hoverAi.searchNotes", "title": "搜索笔记", "category": "Hover AI" },
       { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "hoverAi.explainSelection",
+          "when": "config.hoverAi.enabled && editorHasSelection && editorLangId =~ /^(cpp|c)$/",
+          "group": "hoverAi@1"
+        },
+        {
+          "command": "hoverAi.explainDiff",
+          "when": "config.hoverAi.enabled && isInDiffEditor",
+          "group": "hoverAi@2"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "hoverAi.explainSymbol",
@@ -51,7 +70,7 @@
       }
     ],
     "viewsContainers": {
-      "secondarySidebar": [
+      "activitybar": [
         {
           "id": "hoverAi-panel-container",
           "title": "Hover AI",
@@ -73,6 +92,13 @@
     "configuration": {
       "title": "Hover AI",
       "properties": {
+        "hoverAi.projectProfile": {
+          "type": "string",
+          "enum": ["general", "openharmony"],
+          "default": "general",
+          "scope": "resource",
+          "description": "当前工作区文件夹的讲解背景。通用适合普通 C/C++ 项目；OpenHarmony 适合 graphic_2d，启用 Rosen 背景、术语和原有索引约定。"
+        },
         "hoverAi.enabled": {
           "type": "boolean",
           "default": true,
@@ -88,6 +114,19 @@
             "c"
           ],
           "description": "启用悬停解释的语言 ID 列表。M3 只支持 cpp 与 c；M5 起可加 arkts、typescript。把自己不用的语言删掉，可避免在这些文件上多做一次解析与网关请求。"
+        },
+        "hoverAi.provider": {
+          "type": "string",
+          "enum": ["gateway", "openai"],
+          "default": "gateway",
+          "scope": "application",
+          "description": "旧版 AI 连接设置。新版用命令「Hover AI: 配置 AI 连接」选择 OpenAI 官方或内网网关。"
+        },
+        "hoverAi.openAiModel": {
+          "type": "string",
+          "default": "gpt-4.1-mini",
+          "scope": "application",
+          "description": "OpenAI 官方连接使用的模型。可运行「Hover AI: 选择 OpenAI 模型」从 API 列表选取，也可在此手动填写模型 ID。修改此设置会覆盖之前的列表选择。"
         },
         "hoverAi.baseUrl": {
           "type": "string",
@@ -216,7 +255,7 @@
           "default": 1024,
           "minimum": 64,
           "maximum": 2048,
-          "description": "cache.db 内容上限（MB）：`layer_contents` 的逻辑字节数（未压缩长度之和）超过本值时，按“最久未被读过”优先淘汰，直到回到上限内。只淘汰内容行，符号索引不受影响；被淘汰的内容会重新生成。改动在下一轮容量维护生效（最多再写 64 次持久缓存，约 32 次悬停；一次悬停最多写 2 层），无需重启。调小不会立即腾出磁盘空间，要等下一轮维护。"
+          "description": "每个工作区文件夹的缓存内容上限（MB）。超过时优先淘汰最久未读取的讲解；改动在下一轮容量维护生效，无需重启。"
         },
         "hoverAi.noteAutosaveDebounceMs": {
           "type": "number",
@@ -254,11 +293,15 @@
     "verify:dist": "node scripts/verify-dist.mjs",
     "check:release": "node scripts/check-release-freshness.mjs",
     "check:secrets": "node scripts/check-vsix-secrets.mjs",
+
+
     "lint:expect": "node scripts/lint-expect.mjs ${HOVER_AI_EVAL_REPORT:+--body-source=$HOVER_AI_EVAL_REPORT}",
     "lint:glossary": "node scripts/lint-glossary.mjs",
     "cli": "node dist/cli.js",
     "explain": "node dist/cli.js explain",
     "eval": "node dist/cli.js eval",
+
+
     "probe:build": "node esbuild.mjs --probe",
     "package": "bash scripts/package.sh",
     "install:local": "bash scripts/install-local.sh"
@@ -273,5 +316,8 @@
     "tree-sitter-typescript": "0.23.2",
     "typescript": "5.9.3",
     "web-tree-sitter": "0.25.10"
+  },
+  "dependencies": {
+    "diff": "8.0.4"
   }
 }

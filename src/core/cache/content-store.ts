@@ -98,6 +98,7 @@ export interface ContentLookupInput {
   body: string;
   glossaryVersion: number;
   projectCtxVersion: number;
+  explanationIdentity?: string;
 }
 
 /** 写入的入参：定位字段 + 要落库的内容。 */
@@ -208,6 +209,7 @@ function computeKeyHex(input: ContentLookupInput): string | null {
     body: input.body,
     glossaryVersion: input.glossaryVersion,
     projectCtxVersion: input.projectCtxVersion,
+    explanationIdentity: input.explanationIdentity,
   });
 }
 

@@ -48,6 +48,7 @@ import { PROMPT_VERSIONS } from './prompt/version.ts';
 import { buildGlossaryBlock } from './prompt/glossary.ts';
 import type { GlossaryEntry } from './prompt/glossary.ts';
 import { buildExplainPrompt } from './prompt/explain.ts';
+import type { ProjectProfile } from './prompt/project-profile.ts';
 import type { PromptParts } from './prompt/explain.ts';
 import type { CompletionResult, LlmClient } from './llm/client.ts';
 import type { RuntimeConfig } from './config.ts';
@@ -97,6 +98,8 @@ export interface ExplainDeps {
   logger: Logger;
   /** 补充 1：术语表数据源（M1 允许空表） */
   glossary: GlossaryEntry[];
+  projectProfile?: ProjectProfile;
+  explanationIdentity?: string;
   /** 补充 2：`content_key` 第 9/10 段的版本号来源 */
   versions: { glossary: number; projectCtx: number };
   /** 补充 3：测试注入缝；生产缺省即真实 `extractSymbol` */
@@ -188,6 +191,7 @@ function computeContentKey(
   ctx: SymbolContext,
   layer: 'L0' | 'L1',
   versions: ExplainDeps['versions'],
+  explanationIdentity?: string,
 ): string | null {
   const lang = langFromPath(ctx.relPath);
   if (lang === null) return null;
@@ -213,6 +217,7 @@ function computeContentKey(
     body: ctx.codeBody ?? '',
     glossaryVersion: versions.glossary,
     projectCtxVersion: versions.projectCtx,
+    explanationIdentity,
   });
 }
 
@@ -288,6 +293,7 @@ export async function explain(
         detail: opts.detail,
         syntax: deps.syntax,
         word: ref.word,
+        ...(ref.documentUri !== undefined ? { character: ref.character } : {}),
         ...(deps.tagIndex !== undefined ? { index: { tagIndex: deps.tagIndex } } : {}),
       });
   const extractMs = nowMs() - extractStart;
@@ -297,7 +303,7 @@ export async function explain(
   }
 
   // ── 2. 缓存键 ──────────────────────────────────────────────────────────
-  const key = computeContentKey(ctx, opts.layer, deps.versions);
+  const key = computeContentKey(ctx, opts.layer, deps.versions, deps.explanationIdentity);
 
   // ── 3. prompt 组装 ─────────────────────────────────────────────────────
   const promptStart = nowMs();
@@ -311,7 +317,7 @@ export async function explain(
     material,
     new Set<string>(),
   );
-  const prompt = buildExplainPrompt(opts.layer, ctx, glossaryBlock);
+  const prompt = buildExplainPrompt(opts.layer, ctx, glossaryBlock, deps.projectProfile);
   const promptMs = nowMs() - promptStart;
 
   // ── 4. dryRun：只回 prompt，不碰网关 ──────────────────────────────────

@@ -11,7 +11,7 @@
  * - 本文件只有类型，天然满足"类型擦除友好"；
  * - 不得 `import ... from 'vscode'`。
  *
- * 字段与契约文件 §1 **完全一致**，不得增删字段、不得改字段名、不得改可选性。
+ * 编辑器可附带文档身份和快照指纹，独立的命令行入口也能构造引用。
  */
 
 /**
@@ -23,6 +23,12 @@
 export interface SymbolRef {
   /** 相对工作区根的路径（POSIX 风格），口径见 `02` §2.1。 */
   relPath: string;
+  /** 编辑器中的完整 URI，包含工作区路径及远程主机。 */
+  documentUri?: string;
+  /** 编辑器源码快照指纹，跨关闭/重新打开仍可区分内容。 */
+  documentRevision?: string;
+  /** 本次解释的项目配置和模型设置，非凭据。 */
+  cacheScope?: string;
   /**
    * VS Code 的 `document.languageId`（如 `'cpp'` / `'c'` / `'arkts'` / `'typescript'`）。
    * 仅用于 provider 选择器与语言注册，**不进任何缓存 key、不参与 `lang` 判定**
@@ -35,7 +41,7 @@ export interface SymbolRef {
   character: number;   // 0-based
   /** 光标处的单词，可能为 `null`（空白/注释/字符串内取不到时）。 */
   word: string | null;
-  /** 文档版本号，只做快筛，不进缓存 key（`02` §2.2 / C-8）。 */
+  /** 文档版本号。未打开文档或命令行可用 -1。 */
   documentVersion: number;
 }
 

@@ -7,8 +7,8 @@
  * 不触碰任何扩展源码。
  *
  * 设计依据：
- * - 03 §3.4 的命令总表（**恰好 18 条**，03 §0.2 的 `activationEvents` 五事件）；
- * - 03 §7.3 / 05 §2.2 的配置清单（**恰好 22 项**）；
+ * - 原有命令和 AI 连接命令，以及 03 §0.2 的五个激活事件；
+ * - 原有配置和 OpenAI 连接配置；
  * - 03 §1.3 / §0.2 与 PROGRESS U3 的硬裁定：`activationEvents` 改成 `[]` 会让
  *   悬停永远不激活扩展——这是「provider 注册了但没人调用」这类假绿的最大来源；
  * - 05 §2.2（键位表）与 05 §2.3 / §3.5（版本号 M3 = 0.3.0）。
@@ -133,13 +133,18 @@ function readPanelViewType(): string {
 }
 
 /**
- * 03 §3.4 命令总表的 id（**18 条**，顺序即表序）。
+ * 03 §3.4 的原有命令与 AI 连接命令。
  * 这张表是唯一事实来源；`package.json` 与 `src/vscode/commands.ts` 都必须与它一致。
  */
 const EXPECTED_COMMAND_IDS: readonly string[] = [
   'hoverAi.explainSymbol',
+  'hoverAi.explainSelection',
+  'hoverAi.explainDiff',
+  'hoverAi.enableCodexDiffNotes',
   'hoverAi.openPanel',
   'hoverAi.setToken',
+  'hoverAi.configureConnection',
+  'hoverAi.selectOpenAiModel',
   'hoverAi.clearCache',
   'hoverAi.cacheStats',
   'hoverAi.showLog',
@@ -158,12 +163,14 @@ const EXPECTED_COMMAND_IDS: readonly string[] = [
 ];
 
 /**
- * 03 §7.3 的 21 行 + `layerMaxTokens`（由 05 §2.2 定义）= **22 项**。
- * 计数口径见 03 §7.3 的「计数」块：18（05 基线）+ 1（prefetchDelayMs）+ 3（笔记三项）。
+ * 03 §7.3 的原有配置、按层输出上限和 OpenAI 连接配置。
  */
 const EXPECTED_PROPERTY_KEYS: readonly string[] = [
+  'hoverAi.projectProfile',
   'hoverAi.enabled',
   'hoverAi.enabledLanguages',
+  'hoverAi.provider',
+  'hoverAi.openAiModel',
   'hoverAi.baseUrl',
   'hoverAi.model',
   'hoverAi.authMode',
@@ -196,15 +203,13 @@ const REQUIRED_ACTIVATION_EVENTS: readonly string[] = [
 ];
 
 /**
- * 03 §4.1 / 05 §2.2 的面板视图约定（两处文档要求逐字符一致，G-10）。
+ * 独立的活动栏容器，也支持 Cursor 使用的 VS Code 1.105 API。
  *
- * - 容器只能放在 `secondarySidebar`：`viewsContainersContribution` 只接受
- *   `activitybar`/`panel`/`secondarySidebar`，03 §4.1 与 U7 都裁定位置固定为右侧栏；
  * - 容器 id 不能带点（schema `pattern` 是 `^[a-zA-Z0-9_-]+$`，硬约束 1）；
  * - `views` 的键必须与容器 id 逐字符相等（硬约束 3），对不上只会 `warn` 后落到 Explorer；
  * - 容器与 view 两个描述符的 `required` 都含 `icon`（硬约束 4），都指向 `media/panel.svg`。
  */
-const VIEW_CONTAINER_SLOT = 'secondarySidebar';
+const VIEW_CONTAINER_SLOT = 'activitybar';
 const PANEL_CONTAINER_ID = 'hoverAi-panel-container';
 const PANEL_ICON = 'media/panel.svg';
 
@@ -215,10 +220,10 @@ const PANEL_SOURCE = join(REPO_ROOT, 'src', 'vscode', 'panel.ts');
 /* 1. contributes.commands                                              */
 /* ------------------------------------------------------------------ */
 
-test('清单：contributes.commands 恰好 18 条，id 与 03 §3.4 逐字相等', () => {
+test('清单：contributes.commands 包括原有命令与 AI 连接命令', () => {
   const commands = readManifest().contributes?.commands;
   assert.ok(Array.isArray(commands), 'package.json 缺少 contributes.commands');
-  assert.equal(commands.length, 18, `contributes.commands 应有 18 条，实际 ${commands.length}`);
+  assert.equal(commands.length, EXPECTED_COMMAND_IDS.length);
 
   const actual = commands.map((c) => c.command ?? '');
   assert.deepEqual(
@@ -244,7 +249,7 @@ test('清单：每条命令都有非空 title，category 一律 Hover AI，title
 /* 2. contributes.configuration                                         */
 /* ------------------------------------------------------------------ */
 
-test('清单：contributes.configuration 恰好 22 项，键集合与 03 §7.3 逐字相等', () => {
+test('清单：contributes.configuration 包括原有设置与 OpenAI 连接设置', () => {
   const configuration = readManifest().contributes?.configuration;
   assert.ok(configuration !== undefined, 'package.json 缺少 contributes.configuration');
   assert.equal(configuration.title, 'Hover AI', 'configuration.title 应为 Hover AI');
@@ -252,7 +257,7 @@ test('清单：contributes.configuration 恰好 22 项，键集合与 03 §7.3 �
   const properties = configuration.properties;
   assert.ok(properties !== undefined, 'configuration 缺少 properties');
   const actualKeys = Object.keys(properties);
-  assert.equal(actualKeys.length, 22, `properties 应有 22 项，实际 ${actualKeys.length}`);
+  assert.equal(actualKeys.length, EXPECTED_PROPERTY_KEYS.length);
   assert.deepEqual(
     [...actualKeys].sort(),
     [...EXPECTED_PROPERTY_KEYS].sort(),
@@ -338,7 +343,7 @@ test('清单：explainSymbol 的键位是 ctrl+alt+h（mac 为 cmd+alt+h），�
 /* 5. contributes.viewsContainers / contributes.views（03 §4.1）        */
 /* ------------------------------------------------------------------ */
 
-test('清单：viewsContainers 只有一条 secondarySidebar，容器 id 不含点', () => {
+test('清单：Hover AI 有独立的活动栏容器，容器 id 不含点', () => {
   const viewsContainers = readManifest().contributes?.viewsContainers;
   assert.ok(viewsContainers !== undefined, 'package.json 缺少 contributes.viewsContainers');
 
@@ -347,7 +352,7 @@ test('清单：viewsContainers 只有一条 secondarySidebar，容器 id 不含�
   assert.equal(
     slots[0],
     VIEW_CONTAINER_SLOT,
-    `viewsContainers 的位置键应为 ${VIEW_CONTAINER_SLOT}（03 §4.1 / U7：位置固定），实际 ${String(slots[0])}`,
+    `viewsContainers 的位置键应为 ${VIEW_CONTAINER_SLOT}，实际 ${String(slots[0])}`,
   );
 
   const containers = viewsContainers[VIEW_CONTAINER_SLOT];
@@ -480,7 +485,7 @@ test('清单：main 指向 ./dist/extension.js', () => {
  *
  * 为什么这条值得单独守（它没有任何代码引用，改错了没人会发现）：
  *
- * 本扩展的实际使用场景是 **Remote-SSH 连 development-host**（用户 2026-11-28 明确要求）。
+ * 本扩展的实际使用场景是 **Remote-SSH 连接远程主机**。
  * 它要做的事全部依赖「工作区侧」的能力：
  * - `workspace.fs` / `workspace.textDocuments` 读 `L2/source/` 的源码；
  * - `registerWebviewViewProvider` 的 `viewsContainers` 也是 workspace 侧；
@@ -488,7 +493,7 @@ test('清单：main 指向 ./dist/extension.js', () => {
  *
  * 不声明时 VS Code 按能力推断，通常也会装到 remote；但**推断不是契约**——
  * 某些连接方式或以后的推断规则变化可能让它落到 UI 侧，那时 `workspace.fs`
- * 读到的是**客户端**的文件系统，而 `L2/source/` 在 development-host 上，于是源码一律读不到。
+ * 读到的是**客户端**的文件系统，而 `L2/source/` 在远程主机上，于是源码一律读不到。
  * 表现是「悬停只出符号块、内容块永远空」，日志里还没有错误——极难排查。
  *
  * 断言写成「数组且恰好等于 ['workspace']」而不是 `includes('workspace')`：
@@ -533,20 +538,15 @@ test('清单：version 属于 M3（0.3.x，05 §2.3 的 0.M.0 规则 + §3.5 同
  * 「本机开跳板、Remote 侧指向它」——`machine` 会把这条已经跑通的路径堵死。
  * `application` 保留了远程机器设置这条能力，只砍掉工作区覆盖，正好是需要的边界。
  *
- * ## 为什么断言写成「恰好这两个」而不是「这两个在里面」
- *
- * 把 `hoverAi.model` 之类也设成 application 不算安全问题，但会缩小用户的可配置面，
- * 且会让这条守卫失去「只保护发送面」的准确性。写死成这两个键，将来有人给
- * 第三个「会往外发东西」的配置项加进来时，必须显式改这条表——那时他会被迫思考
- * 一次作用域。
+ * 服务选择和 OpenAI 模型也只能由用户设置指定。
  */
-test('清单：baseUrl 与 authMode 必须是 application 作用域（阻止工作区覆盖，防令牌外发）', () => {
+test('清单：连接相关配置必须是 application 作用域', () => {
   const properties: Record<string, ConfigurationProperty> | undefined =
     readManifest().contributes?.configuration?.properties;
   assert.ok(properties !== undefined, 'package.json 缺少 contributes.configuration.properties');
-  const SEND_SURFACE = ['hoverAi.baseUrl', 'hoverAi.authMode'];
+  const APP_SETTINGS = ['hoverAi.baseUrl', 'hoverAi.authMode', 'hoverAi.provider', 'hoverAi.openAiModel'];
 
-  for (const key of SEND_SURFACE) {
+  for (const key of APP_SETTINGS) {
     const prop: ConfigurationProperty | undefined = properties[key];
     assert.ok(prop !== undefined, `package.json 缺少配置项 ${key}`);
     assert.equal(
@@ -561,26 +561,23 @@ test('清单：baseUrl 与 authMode 必须是 application 作用域（阻止工�
 
   // 反向：不能有人顺手把别的配置项也设成 application（会无谓缩小用户可配置面）
   const others = Object.entries(properties)
-    .filter(([key]) => !SEND_SURFACE.includes(key))
+    .filter(([key]) => !APP_SETTINGS.includes(key) && key !== 'hoverAi.projectProfile')
     .filter(([, prop]: [string, ConfigurationProperty]) => prop.scope !== undefined);
   assert.deepEqual(
     others.map(([key]) => key),
     [],
-    `除 ${SEND_SURFACE.join(' / ')} 外不应有其他配置项声明 scope，实际多出：${others.map(([k]) => k).join(', ')}`,
+    `除 ${APP_SETTINGS.join(' / ')} 外不应有其他配置项声明 scope，实际多出：${others.map(([k]) => k).join(', ')}`,
   );
+  assert.equal(properties['hoverAi.projectProfile']?.scope, 'resource');
 });
 
 /* ------------------------------------------------------------------ */
 /* 7. 自检：扫描管线本身有效                                             */
 /* ------------------------------------------------------------------ */
 
-test('自检：清单的 18/22 两个计数与表长一致（防止改表时漏改断言）', () => {
-  // 这条测试保护的是「上面的期望表」本身：若有人往 EXPECTED_COMMAND_IDS 里加了第 19 条
-  // 却没改 assert.equal(…, 18)，两条断言会互相矛盾，这里先报出来，避免把矛盾留到排查时。
-  assert.equal(EXPECTED_COMMAND_IDS.length, 18);
-  assert.equal(new Set(EXPECTED_COMMAND_IDS).size, 18, '命令 id 表里有重复项');
-  assert.equal(EXPECTED_PROPERTY_KEYS.length, 22);
-  assert.equal(new Set(EXPECTED_PROPERTY_KEYS).size, 22, '配置键表里有重复项');
+test('自检：命令和配置清单没有重复项', () => {
+  assert.equal(new Set(EXPECTED_COMMAND_IDS).size, EXPECTED_COMMAND_IDS.length, '命令 id 表里有重复项');
+  assert.equal(new Set(EXPECTED_PROPERTY_KEYS).size, EXPECTED_PROPERTY_KEYS.length, '配置键表里有重复项');
   assert.ok(
     EXPECTED_PROPERTY_KEYS.every((key) => key.startsWith('hoverAi.')),
     '配置键必须全部挂在 hoverAi. 下',

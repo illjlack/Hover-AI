@@ -117,7 +117,8 @@ export const ALLOWED_COMMANDS: readonly string[] = Object.freeze([
   'hoverAi.explainDeeper', // L2：在面板里请求「深入解释」
   'hoverAi.showRelations', // L3：在面板里请求「调用关系」
   'hoverAi.askAbout', // 打开面板并把光标放到输入框
-  'hoverAi.setToken', // 「未配置令牌 / 鉴权失败」卡片专用
+  'hoverAi.setToken',
+  'hoverAi.configureConnection', // 「未配置令牌 / 鉴权失败」卡片专用
   'hoverAi.retryThis', // 超时或失败短块里的「重试」
 ]);
 

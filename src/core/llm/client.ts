@@ -14,6 +14,7 @@ import type { RuntimeConfig } from '../config.ts';
 import {
   GatewayError,
   classifyHttpError,
+  classifyOpenAiHttpError,
   classifyNetworkError,
 } from './errors.ts';
 import { estimateTokens, resolveMaxTokens } from './tokens.ts';
@@ -358,15 +359,17 @@ export class LlmClient {
   }
 
   private async completeOnce(options: CompleteOptions): Promise<CompletionResult> {
+    const openAi = this.config.provider === 'openai';
+    const maxTokens = effectiveMaxTokens(this.config, options);
     const body = {
       model: this.config.model,
       messages: options.messages,
-      max_tokens: effectiveMaxTokens(this.config, options),
-      temperature: options.temperature ?? this.config.temperature,
-      // 必须显式关闭。deepseek-v4.1-flash 默认会把大部分 token 烧在
-      // reasoning 上；thinking / reasoning.effort / enable_thinking 三种
-      // 写法只有这一种有效（见 VERIFIED-FACTS §2）
-      thinking: { type: 'disabled' },
+      ...(openAi ? { max_completion_tokens: maxTokens } : {
+        max_tokens: maxTokens,
+        temperature: options.temperature ?? this.config.temperature,
+        // 内网的 DeepSeek 默认开启思考，需显式关闭（VERIFIED-FACTS §2）。
+        thinking: { type: 'disabled' },
+      }),
       stream: false,
       ...(options.jsonMode ? { response_format: { type: 'json_object' } } : {}),
     };
@@ -418,7 +421,8 @@ export class LlmClient {
     }
 
     if (!response.ok) {
-      throw classifyHttpError(response.status, text);
+      const classifyError = openAi ? classifyOpenAiHttpError : classifyHttpError;
+      throw classifyError(response.status, text);
     }
 
     let parsed: RawResponse;
@@ -499,7 +503,8 @@ export async function listModels(config: RuntimeConfig, token: string): Promise<
       }
       throw new GatewayError('unknown', e.message, { retryable: false, cause: err });
     }
-    throw classifyHttpError(response.status, bodyText);
+    const classifyError = config.provider === 'openai' ? classifyOpenAiHttpError : classifyHttpError;
+    throw classifyError(response.status, bodyText);
   }
 
   let payload: { data?: { id?: string }[] };
@@ -518,6 +523,34 @@ export async function listModels(config: RuntimeConfig, token: string): Promise<
   }
 
   return (payload.data ?? []).map((m) => m.id ?? '').filter(Boolean);
+}
+
+/** 验证所选模型能生成 JSON。用固定提示，不读取工作区。 */
+export async function verifyOpenAiConnection(config: RuntimeConfig, key: string): Promise<void> {
+  const client = new LlmClient({ ...config, timeoutMs: 10_000, maxRetries: 0 }, key);
+  try {
+    const result = await client.complete({
+      messages: [{ role: 'user', content: 'Return only this JSON object: {"ok":true}' }],
+      jsonMode: true,
+      maxTokens: 128,
+    });
+    let response: unknown;
+    try {
+      response = JSON.parse(result.text);
+    } catch {
+      // 固定提示验证的是实际讲解需要的 JSON 输出。
+    }
+    if (typeof response !== 'object' || response === null || !('ok' in response) || response.ok !== true) {
+      const message = 'OpenAI 模型没有返回预期结果，请重试或更换模型。';
+      throw new GatewayError('bad-json', message, { retryable: false, userMessage: message });
+    }
+  } catch (error) {
+    if (error instanceof GatewayError && (error.kind === 'network' || error.kind === 'timeout')) {
+      const message = '无法连接 OpenAI，请检查网络后重试。';
+      throw new GatewayError(error.kind, message, { retryable: false, userMessage: message });
+    }
+    throw error;
+  }
 }
 
 /** 供日志使用：prompt 的 token 量级。 */

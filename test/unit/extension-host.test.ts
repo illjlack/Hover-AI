@@ -141,6 +141,7 @@ interface FakeContext {
   subscriptions: DisposableLike[];
   extensionUri: UriLike;
   globalStorageUri: UriLike;
+  globalState: { get<T>(key: string): T | undefined; update(key: string, value: unknown): Promise<void> };
   secrets: { get(key: string): Promise<string | undefined>; store(key: string, value: string): Promise<void> };
 }
 
@@ -172,6 +173,7 @@ function createFakeHost(): FakeHost {
   const commands = new Map<string, (...args: unknown[]) => unknown>();
   const config: Record<string, Record<string, unknown>> = {};
   const secrets = new Map<string, string>();
+  const globalState = new Map<string, unknown>();
   const configListeners: FakeHost['configListeners'] = [];
   const outputLines: string[] = [];
 
@@ -218,6 +220,15 @@ function createFakeHost(): FakeHost {
     }
     static joinPath(uri: UriLike, ...segments: string[]): Uri {
       return Uri.file(join(uri.fsPath, ...segments));
+    }
+  }
+
+  class TabInputTextDiff {
+    readonly original: UriLike;
+    readonly modified: UriLike;
+    constructor(original: UriLike, modified: UriLike) {
+      this.original = original;
+      this.modified = modified;
     }
   }
 
@@ -303,6 +314,7 @@ function createFakeHost(): FakeHost {
 
   const api: Record<string, unknown> = {
     Uri,
+    TabInputTextDiff,
     Position,
     Range,
     Selection,
@@ -310,11 +322,18 @@ function createFakeHost(): FakeHost {
     Hover,
     Disposable,
     StatusBarAlignment: { Left: 1, Right: 2 },
+    ProgressLocation: { Notification: 15 },
     TextEditorRevealType: { InCenter: 2 },
     workspace: {
       getConfiguration(section: string) {
-        const values = config[section] ?? {};
-        return { get: (key: string) => values[key] };
+        const values = config[section] ??= {};
+        return {
+          get: (key: string) => values[key],
+          inspect: (key: string) => ({ globalValue: values[key] }),
+          async update() {
+            throw new Error('此宿主拒绝写入编辑器用户设置');
+          },
+        };
       },
       onDidChangeConfiguration(cb: FakeHost['configListeners'][number]) {
         configListeners.push(cb);
@@ -346,6 +365,15 @@ function createFakeHost(): FakeHost {
       },
       showInformationMessage() {
         return Promise.resolve(undefined);
+      },
+      showErrorMessage(_message: string) {
+        return Promise.resolve(undefined);
+      },
+      showQuickPick(_choices: readonly unknown[]) {
+        return Promise.resolve(undefined);
+      },
+      withProgress(_options: unknown, run: () => Promise<unknown>) {
+        return run();
       },
       showInputBox() {
         return Promise.resolve(undefined);
@@ -404,6 +432,14 @@ function createFakeHost(): FakeHost {
         // 全局存储目录指到系统临时目录：`activate` 会在这里建 `logs/` 并写 JSONL，
         // 写到仓库里会污染工作区（任务约束：除 /tmp 外不许往项目目录外/内乱写）。
         globalStorageUri: Uri.file(join(tmpdir(), 'hover-ai-host-test')),
+        globalState: {
+          get<T>(key: string): T | undefined {
+            return globalState.get(key) as T | undefined;
+          },
+          async update(key: string, value: unknown) {
+            globalState.set(key, value);
+          },
+        },
         secrets: {
           async get(key: string) {
             return secrets.get(key);
@@ -423,6 +459,7 @@ function createFakeHost(): FakeHost {
       outputLines.length = 0;
       for (const key of Object.keys(config)) delete config[key];
       secrets.clear();
+      globalState.clear();
     },
   };
 }
@@ -587,12 +624,16 @@ interface FakeDocument {
  * `getWordRangeAtPosition` 的最小实现：在当前行上找包含 `character` 的位置的
  * 单词（用被测代码传入的同一个 `WORD_PATTERN`）。不实现跨行。
  */
-function createDemoDocument(api: Record<string, unknown>): FakeDocument {
+function createDemoDocument(
+  api: Record<string, unknown>,
+  filePath = join(REPO_ROOT, 'src', 'demo.cpp'),
+  source = DEMO_SOURCE,
+): FakeDocument {
   const Uri = api['Uri'] as { file(p: string): UriLike };
   const Range = api['Range'] as new (s: unknown, e: unknown) => unknown;
   const Position = api['Position'] as new (line: number, character: number) => { line: number; character: number };
-  const lines = DEMO_SOURCE.split('\n');
-  const uri = Uri.file(join(REPO_ROOT, 'src', 'demo.cpp'));
+  const lines = source.split('\n');
+  const uri = Uri.file(filePath);
 
   return {
     uri,
@@ -601,13 +642,13 @@ function createDemoDocument(api: Record<string, unknown>): FakeDocument {
     version: 7,
     lineCount: lines.length,
     getText(range) {
-      if (range === undefined) return DEMO_SOURCE;
+      if (range === undefined) return source;
       const start = range.start;
       const end = range.end;
       if (start.line === end.line) {
         return (lines[start.line] ?? '').slice(start.character, end.character);
       }
-      return DEMO_SOURCE;
+      return source;
     },
     getWordRangeAtPosition(position, pattern) {
       const line = lines[position.line] ?? '';
@@ -676,6 +717,153 @@ test('假宿主能加载 dist/extension.js，并拿到 activate / deactivate 两
   assert.equal(typeof ext.deactivate, 'function', 'deactivate 必须是函数');
 });
 
+test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对应文档和项目背景', async (t) => {
+  freshHost();
+  const folder = mkdtempSync(join(tmpdir(), 'hover-ai-projects-'));
+  const ext = await loadExtension();
+  t.after(() => { ext.deactivate(); rmSync(folder, { recursive: true, force: true }); });
+  const roots = [join(folder, 'plain'), join(folder, 'ohos')];
+  for (const root of roots) mkdirSync(root, { recursive: true });
+  const leftFile = join(roots[0] as string, 'counter.cpp');
+  const rightFile = join(roots[1] as string, 'counter.cpp');
+  const leftSource = 'namespace A { int run() { return 101; } } namespace B { int run() { return 202; } }';
+  const rightSource = 'int run() { return 303; }';
+  writeFileSync(leftFile, leftSource);
+  writeFileSync(rightFile, rightSource);
+  const left = createDemoDocument(HOST.api, leftFile, leftSource);
+  const right = createDemoDocument(HOST.api, rightFile, rightSource);
+  const workspace = HOST.api['workspace'] as {
+    textDocuments: FakeDocument[];
+    workspaceFolders?: { uri: UriLike }[];
+    getWorkspaceFolder(uri: UriLike): { uri: UriLike } | undefined;
+    getConfiguration(section: string, uri?: UriLike): { get(key: string): unknown };
+    onDidChangeTextDocument?(listener: (change: unknown) => void): DisposableLike;
+  };
+  const Uri = HOST.api['Uri'] as { file(path: string): UriLike };
+  const previousFolders = workspace.workspaceFolders;
+  workspace.workspaceFolders = roots.map((root) => ({ uri: Uri.file(root) }));
+  t.after(() => { workspace.workspaceFolders = previousFolders; });
+  let onDocumentChange: ((change: unknown) => void) | undefined;
+  workspace.onDidChangeTextDocument = (listener) => {
+    onDocumentChange = listener;
+    return { dispose() {} };
+  };
+  t.after(() => { delete workspace.onDidChangeTextDocument; });
+  t.mock.method(workspace, 'getWorkspaceFolder', (uri: UriLike) => {
+    const root = roots.find((dir) => uri.fsPath === dir || dirname(uri.fsPath) === dir);
+    return root === undefined ? undefined : { uri: Uri.file(root) };
+  });
+  const originalSettings = workspace.getConfiguration.bind(workspace);
+  t.mock.method(workspace, 'getConfiguration', (section: string, uri?: UriLike) => {
+    const settings = originalSettings(section, uri);
+    if (uri?.fsPath !== rightFile) return settings;
+    return { ...settings, get: (key: string) => key === 'projectProfile' ? 'openharmony' : settings.get(key) };
+  });
+  workspace.textDocuments.push(left, right);
+  t.after(() => { workspace.textDocuments.length = 0; });
+  HOST.secrets.set('hoverAi.token', 'general-fixture-key');
+  const active = HOST.createContext();
+  active.globalStorageUri = Uri.file(join(folder, 'storage'));
+  const requests: { system: string; user: string; marker: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    if (typeof init?.body !== 'string') return Response.json({ data: [] });
+    const { messages } = JSON.parse(init.body) as { messages: { content: string }[] };
+    const system = messages[0]?.content ?? '';
+    const user = messages[1]?.content ?? '';
+    const marker = /return (101|202|303|404);/.exec(user)?.[1] ?? 'missing';
+    requests.push({ system, user, marker });
+    const answer = { text: `解释标记${marker}`, what: `动作${marker}`, why: '来自当前文件', trap: '检查输入', note: '直接返回', terms: [] };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(answer) }, finish_reason: 'stop' }] });
+  });
+  await ext.activate(active);
+  await tick();
+  const panelRegistration = HOST.webviewRegistrations.at(-1);
+  assert.ok(panelRegistration);
+  let receive: ((raw: unknown) => void) | undefined;
+  let panelState: { needsRefresh?: boolean; layers?: Record<string, { text?: string }> } | undefined;
+  const view = {
+    visible: true,
+    show() {},
+    onDidDispose() { return { dispose() {} }; },
+    webview: {
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (uri: UriLike) => uri,
+      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
+      async postMessage(message: { type: string; payload?: typeof panelState }) {
+        if (message.type === 'state') panelState = message.payload;
+        return true;
+      },
+    },
+  };
+  panelRegistration.provider.resolveWebviewView(view, {}, createCancellationToken());
+  receive?.({ type: 'ready' });
+  const Position = HOST.api['Position'] as new (row: number, column: number) => unknown;
+  let hoverProvider = HOST.hoverRegistrations.at(-1)?.provider;
+  assert.ok(hoverProvider);
+  const hover = async (doc: FakeDocument, column: number) => {
+    const value = await hoverProvider?.provideHover(doc, new Position(0, column + 1), createCancellationToken());
+    const result = value as { contents: { value: string }[] } | undefined;
+    return result?.contents.map(({ value }) => value).join('\n') ?? '';
+  };
+  const first = await hover(left, leftSource.indexOf('run'));
+  const second = await hover(left, leftSource.lastIndexOf('run'));
+  const other = await hover(right, rightSource.indexOf('run'));
+  assert.match(first, /解释标记101/);
+  assert.match(second, /解释标记202/);
+  assert.match(other, /解释标记303/);
+  assert.ok(requests.some((req) => req.marker === '101' && !req.system.includes('OpenHarmony')));
+  assert.ok(requests.some((req) => req.marker === '303' && req.system.includes('OpenHarmony')));
+
+  const getLink = (text: string) => {
+    const encoded = /command:hoverAi\.explainDeeper\?([^\s)]+)/.exec(text)?.[1];
+    assert.ok(encoded, text);
+    return (JSON.parse(decodeURIComponent(encoded)) as unknown[])[0] as { documentUri: string };
+  };
+  const panelEntry = HOST.commands.get('hoverAi.explainDeeper');
+  assert.ok(panelEntry);
+  const panelRequestOffset = requests.length;
+  await panelEntry(getLink(other));
+  assert.ok(requests.slice(panelRequestOffset).some((req) => req.marker === '303' && req.system.includes('OpenHarmony')));
+  assert.match(panelState?.layers?.L2?.text ?? '', /动作303/);
+  assert.equal(getLink(other).documentUri, right.uri.toString());
+
+  await panelEntry(getLink(first));
+  assert.match(panelState?.layers?.L2?.text ?? '', /动作101/);
+  const newSource = leftSource.replace('101', '404');
+  writeFileSync(leftFile, newSource);
+  const edited = createDemoDocument(HOST.api, leftFile, newSource);
+  edited.version = left.version + 1;
+  workspace.textDocuments.splice(0, 1, edited);
+  onDocumentChange?.({ document: edited, contentChanges: [{}] });
+  assert.equal(panelState?.needsRefresh, true);
+  assert.equal(panelState?.layers?.L2?.text, undefined);
+  const beforeStaleLink = requests.filter((req) => req.user.includes('为什么这样写')).length;
+  await panelEntry(getLink(first));
+  assert.equal(panelState?.needsRefresh, true);
+  assert.equal(requests.filter((req) => req.user.includes('为什么这样写')).length, beforeStaleLink);
+  const afterEdit = await hover(edited, newSource.indexOf('run'));
+  assert.match(afterEdit, /解释标记404/);
+  await panelEntry(getLink(afterEdit));
+  assert.notEqual(panelState?.needsRefresh, true);
+  assert.match(panelState?.layers?.L2?.text ?? '', /动作404/);
+  assert.match(await hover(right, rightSource.indexOf('run')), /解释标记303/);
+  await tick(50);
+
+  ext.deactivate();
+  const reloaded = HOST.createContext();
+  reloaded.globalStorageUri = active.globalStorageUri;
+  // 编辑器重开时，版本号可能重置，持久缓存仍按真实内容匹配。
+  edited.version = left.version;
+  await ext.activate(reloaded);
+  await tick();
+  hoverProvider = HOST.hoverRegistrations.at(-1)?.provider;
+  assert.ok(hoverProvider);
+  const beforeCache = requests.length;
+  assert.match(await hover(edited, newSource.indexOf('run')), /解释标记404/);
+  assert.match(await hover(right, rightSource.indexOf('run')), /解释标记303/);
+  assert.equal(requests.length, beforeCache, '两个工作区应各自命中持久缓存');
+});
+
 test('activate：不抛异常，且在合理时间内 resolve（正文同步段为主）', async (t) => {
   const restoreFetch = installFetchTrap();
   t.after(restoreFetch);
@@ -717,6 +905,604 @@ test('activate 后：package.json contributes.commands 的每一条命令都被�
   assert.deepEqual(missing, [], `package.json 声明但未注册的命令：${missing.join(', ')}`);
   assert.deepEqual(extra, [], `注册了但 package.json 未声明的命令：${extra.join(', ')}`);
   assert.equal(declared.length, registered.length, '两边的命令条数必须一致');
+});
+
+test('配置 AI 连接：用户设置不可写时沿用已保存的 Key，重载后仍用所选连接', async (t) => {
+  freshHost();
+  const gatewayUrl = 'http://gateway.test';
+  const openAiUrl = 'https://api.openai.com';
+  const gatewayKey = 'internal-test-token';
+  const gptKey = 'openai-fixture-key';
+  HOST.config['hoverAi'] = { baseUrl: gatewayUrl, model: 'internal-test-model' };
+  HOST.secrets.set('hoverAi.token', gatewayKey);
+
+  let selection = 0;
+  let quotaAvailable = false;
+  let pastedKey = gptKey;
+  const errors: string[] = [];
+  const window = HOST.api['window'] as {
+    showQuickPick(choices: readonly unknown[]): Promise<unknown>;
+    showInputBox(): Promise<unknown>;
+    showErrorMessage(message: string): Promise<unknown>;
+  };
+  t.mock.method(window, 'showQuickPick', async (choices: readonly unknown[]) => choices[selection]);
+  const input = t.mock.method(window, 'showInputBox', async () => pastedKey);
+  t.mock.method(window, 'showErrorMessage', async (message: string) => { errors.push(message); });
+  const requests: { url: string; key: string | null; body?: Record<string, unknown> }[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = new Headers(init?.headers).get('Authorization');
+    if (typeof init?.body !== 'string') {
+      requests.push({ url: input, key });
+      return Response.json({ data: [{ id: 'gpt-4.1-mini' }] });
+    }
+    const body = JSON.parse(init.body) as Record<string, unknown>;
+    requests.push({ url: input, key, body });
+    if (!quotaAvailable) {
+      return Response.json({ error: { code: 'insufficient_quota', message: gptKey } }, { status: 429 });
+    }
+    const messages = body['messages'] as { content: string }[];
+    const content = messages[0]?.content.startsWith('Return only this JSON object')
+      ? { ok: true }
+      : { text: '记录一行日志', terms: [] };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] });
+  });
+
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  const context = HOST.createContext();
+  const data = mkdtempSync(join(tmpdir(), 'hover-ai-openai-host-'));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  context.globalStorageUri = (HOST.api['Uri'] as { file(path: string): UriLike }).file(data);
+  await ext.activate(context);
+  await tick();
+
+  const configure = HOST.commands.get('hoverAi.configureConnection');
+  assert.ok(configure);
+  await configure();
+  assert.match(errors[0] ?? '', /额度不足/);
+  assert.ok(!errors[0]?.includes(gptKey));
+  assert.equal(HOST.config['hoverAi']?.['provider'], undefined);
+  assert.equal(context.globalState.get('hoverAi.connectionProvider'), undefined);
+  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), undefined);
+
+  quotaAvailable = true;
+  // 模拟旧版验证成功、已保存 Key，但写入用户设置时失败。
+  HOST.secrets.set('hoverAi.openaiApiKey', gptKey);
+  pastedKey = '';
+  const inputCount = input.mock.callCount();
+  await configure();
+  assert.equal(input.mock.callCount(), inputCount + 1);
+  assert.equal(context.globalState.get('hoverAi.connectionProvider'), 'openai');
+  assert.equal(HOST.config['hoverAi']?.['provider'], undefined);
+  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), gptKey);
+  await tick();
+
+  const document = createDemoDocument(HOST.api);
+  (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
+  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
+  const contentProvider = HOST.hoverRegistrations[1]?.provider;
+  assert.ok(contentProvider);
+  const countBeforeHover = requests.length;
+  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
+  await tick(50);
+  assert.ok(requests.slice(countBeforeHover).some((request) => request.body !== undefined));
+
+  ext.deactivate();
+  const reloaded = HOST.createContext();
+  reloaded.globalStorageUri = context.globalStorageUri;
+  await ext.activate(reloaded);
+  await tick();
+  assert.equal(requests.at(-1)?.url, `${openAiUrl}/v1/models`);
+
+  selection = 1;
+  const configureAfterReload = HOST.commands.get('hoverAi.configureConnection');
+  assert.ok(configureAfterReload);
+  await configureAfterReload();
+  await tick();
+  assert.equal(reloaded.globalState.get('hoverAi.connectionProvider'), 'gateway');
+  assert.equal(HOST.secrets.get('hoverAi.token'), gatewayKey);
+  assert.equal(HOST.config['hoverAi']?.['model'], 'internal-test-model');
+  assert.equal(requests.at(-1)?.url, `${gatewayUrl}/v1/models`);
+
+  HOST.secrets.delete('hoverAi.openaiApiKey');
+  selection = 0;
+  pastedKey = gptKey;
+  await configureAfterReload();
+  await tick();
+  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), gptKey);
+  assert.equal(reloaded.globalState.get('hoverAi.connectionProvider'), 'openai');
+
+  for (const request of requests) {
+    if (request.url.startsWith(openAiUrl)) {
+      assert.equal(request.key, `Bearer ${gptKey}`);
+      if (request.body !== undefined) {
+        assert.equal(request.body['model'], 'gpt-4.1-mini');
+        assert.equal(typeof request.body['max_completion_tokens'], 'number');
+        assert.ok(!('thinking' in request.body) && !('max_tokens' in request.body));
+      }
+    } else {
+      assert.ok(request.url.startsWith(gatewayUrl));
+      assert.equal(request.key, `Bearer ${gatewayKey}`);
+    }
+  }
+});
+
+test('选择 OpenAI 模型：从已保存 Key 加载列表，验证后切换，手动设置仍可覆盖', async (t) => {
+  freshHost();
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  const context = HOST.createContext();
+  const key = 'fixture-openai-key';
+  HOST.secrets.set('hoverAi.openaiApiKey', key);
+  await context.globalState.update('hoverAi.connectionProvider', 'openai');
+  HOST.config['hoverAi'] = { openAiModel: 'gpt-4.1-mini' };
+
+  let selection: string | undefined;
+  const optionsSeen: { label: string; description?: string }[][] = [];
+  const errors: string[] = [];
+  const window = HOST.api['window'] as {
+    showQuickPick(items: readonly unknown[]): Promise<unknown>;
+    showInputBox(): Promise<unknown>;
+    showErrorMessage(message: string): Promise<unknown>;
+  };
+  const inputBox = t.mock.method(window, 'showInputBox', async () => undefined);
+  t.mock.method(window, 'showQuickPick', async (items: { label: string; description?: string }[]) => {
+    optionsSeen.push(items);
+    return items.find((item) => item.label === selection);
+  });
+  t.mock.method(window, 'showErrorMessage', async (message: string) => { errors.push(message); });
+  const testedModels: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    assert.ok(input.startsWith('https://api.openai.com/v1/'));
+    assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${key}`);
+    if (input.endsWith('/models')) {
+      return Response.json({ data: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-not-allowed', 'gpt-realtime-test', 'gpt-image-test', 'embedding-test', 'gpt-4.1'].map((id) => ({ id })) });
+    }
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: { content: string }[] };
+    testedModels.push(body.model);
+    if (body.model === 'gpt-not-allowed') {
+      return Response.json({ error: { code: 'model_not_found', message: 'unavailable' } }, { status: 404 });
+    }
+    const content = body.messages.some((message) => message.content.includes('Return only this JSON object'))
+      ? { ok: true } : { text: '新版模型讲解', what: '新版模型讲解', why: '用于验证', terms: [] };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] });
+  });
+
+  await ext.activate(context);
+  await tick();
+  const choose = HOST.commands.get('hoverAi.selectOpenAiModel');
+  assert.ok(choose);
+  await choose();
+  assert.deepEqual(testedModels, [], '取消选择不发起生成请求');
+  const options = optionsSeen[0] ?? [];
+  assert.equal(options[0]?.label, 'gpt-4.1-mini');
+  assert.equal(options[0]?.description, '当前 OpenAI 模型');
+  assert.deepEqual(options.map((item) => item.label).sort(), ['gpt-4.1', 'gpt-4.1-mini', 'gpt-not-allowed']);
+
+  selection = 'gpt-not-allowed';
+  await choose();
+  assert.equal(context.globalState.get('hoverAi.openAiModelSelection'), undefined);
+  assert.match(errors.at(-1) ?? '', /无权调用/);
+
+  selection = 'gpt-4.1';
+  await choose();
+  await tick();
+  assert.deepEqual(context.globalState.get('hoverAi.openAiModelSelection'), {
+    model: 'gpt-4.1', userSetting: 'gpt-4.1-mini',
+  });
+  assert.equal(inputBox.mock.callCount(), 0);
+
+  const document = createDemoDocument(HOST.api);
+  const workspace = HOST.api['workspace'] as { textDocuments: unknown[] };
+  workspace.textDocuments.push(document);
+  t.after(() => { workspace.textDocuments.length = 0; });
+  const Position = HOST.api['Position'] as new (row: number, column: number) => unknown;
+  const contentProvider = HOST.hoverRegistrations.at(-1)?.provider;
+  assert.ok(contentProvider);
+  const callCount = testedModels.length;
+  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
+  assert.equal(testedModels[callCount], 'gpt-4.1');
+
+  ext.deactivate();
+  await ext.activate(HOST.createContext());
+  await tick();
+  selection = undefined;
+  await HOST.commands.get('hoverAi.selectOpenAiModel')?.();
+  assert.equal(optionsSeen.at(-1)?.[0]?.label, 'gpt-4.1');
+
+  HOST.config['hoverAi']['openAiModel'] = 'gpt-manual';
+  HOST.configListeners.at(-1)?.({ affectsConfiguration: (key: string) => key === 'hoverAi' || key === 'hoverAi.openAiModel' });
+  await tick();
+  assert.equal(context.globalState.get('hoverAi.openAiModelSelection'), undefined);
+});
+
+test('启用 AI 改动说明保留已有项目指令，并升级旧版 C/C++ 说明规则', async (t) => {
+  freshHost();
+  const root = mkdtempSync(join(tmpdir(), 'hover-ai-enable-notes-'));
+  const extensionDir = join(root, 'extension');
+  const repo = join(root, 'repo');
+  mkdirSync(join(extensionDir, 'dist', 'vendor'), { recursive: true });
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  writeFileSync(join(extensionDir, 'dist', 'diff-notes.js'), 'fixture helper\n');
+  writeFileSync(join(extensionDir, 'dist', 'vendor', 'diff-LICENSE'), 'fixture license\n');
+  writeFileSync(join(repo, 'AGENTS.md'), '# Existing rules\nPreserve this section.\n');
+  const window = HOST.api['window'] as { activeTextEditor: unknown };
+  window.activeTextEditor = { document: createDemoDocument(HOST.api, join(repo, 'sample.cpp')) };
+  const ext = await loadExtension();
+  t.after(() => {
+    ext.deactivate();
+    window.activeTextEditor = undefined;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const context = HOST.createContext();
+  const Uri = HOST.api['Uri'] as { file(path: string): UriLike };
+  context.extensionUri = Uri.file(extensionDir);
+  await ext.activate(context);
+  const enable = HOST.commands.get('hoverAi.enableCodexDiffNotes');
+  assert.ok(enable);
+  await enable();
+  const agentFile = join(repo, 'AGENTS.md');
+  const initial = readFileSync(agentFile, 'utf8');
+  assert.match(initial, /完成文本源码改动和验证后/);
+  writeFileSync(agentFile, initial.replace('完成文本源码改动和验证后', '完成 C/C++ 代码改动和验证后') + '\n# Repository footer\n');
+  await enable();
+  const rules = readFileSync(agentFile, 'utf8');
+  assert.match(rules, /^# Existing rules\nPreserve this section\./);
+  assert.equal((rules.match(/<!-- hover-ai:diff-notes-v1 -->/g) ?? []).length, 1);
+  assert.match(rules, /node \.hover-ai\/diff-notes\.js list/);
+  assert.match(rules, /完成文本源码改动和验证后/);
+  assert.match(rules, /# Repository footer/);
+  assert.equal(readFileSync(join(repo, '.hover-ai', 'diff-notes.js'), 'utf8'), 'fixture helper\n');
+  assert.match(readFileSync(join(repo, '.hover-ai', '.gitignore'), 'utf8'), /\/diff-notes\.json/);
+});
+
+test('打开 Diff 自动挂载已有说明，切换比较时丢开旧说明，只解释明确点选的未匹配块', async (t) => {
+  freshHost();
+  const directory = mkdtempSync(join(tmpdir(), 'hover-ai-notes-review-'));
+  mkdirSync(join(directory, '.git'));
+  mkdirSync(join(directory, '.hover-ai'));
+  const { identifyDiffBlocks } = await import('../../src/core/diff-notes.ts');
+  const base = '// beginning\n\nint limit() {\n  return 1;\n}\n';
+  const changed = base.replace('return 1', 'return 3');
+  const shifted = '// independent\n' + changed;
+  const identified = identifyDiffBlocks('limit.cpp', base, changed);
+  const confirmed = identified.blocks[0];
+  assert.ok(confirmed);
+  const pyBase = '# beginning\n\ndef limit():\n    return 1\n';
+  const pyChanged = pyBase.replace('return 1', 'return 3');
+  const pyDiff = identifyDiffBlocks('limit.py', pyBase, pyChanged);
+  const pyConfirmed = pyDiff.blocks[0];
+  assert.ok(pyConfirmed);
+  writeFileSync(join(directory, '.hover-ai', 'diff-notes.json'), JSON.stringify({
+    version: 1,
+    files: [
+      { file: 'limit.cpp', baseHash: identified.baseHash, target: 'worktree', notes: [{
+        id: confirmed.id, what: '预写说明', why: '临时故障恢复', behavior: '一次到三次', impact: '延迟增加',
+      }] },
+      { file: 'limit.py', baseHash: pyDiff.baseHash, target: 'worktree', notes: [{
+        id: pyConfirmed.id, what: '调整默认上限', why: '允许重试', behavior: '一次到三次', impact: '执行时长增加',
+      }] },
+    ],
+  }));
+
+  const location = join(directory, 'limit.cpp');
+  const working = createDemoDocument(HOST.api, location, shifted);
+  function gitDoc(ref: string, content: string, filename = location): FakeDocument {
+    const document = createDemoDocument(HOST.api, filename, content);
+    const query = JSON.stringify({ path: filename, ref });
+    return {
+      ...document,
+      uri: {
+        ...document.uri, scheme: 'git', path: filename + '.git', fsPath: filename + '.git',
+        query, toString: () => `git:${filename}?${query}`,
+      } as UriLike,
+    };
+  }
+  const head = gitDoc('HEAD', base);
+  const stage = gitDoc('~', changed);
+  const otherBase = gitDoc('another-ref', base.replace('// beginning', '// another baseline'));
+  const pyPath = join(directory, 'limit.py');
+  const pyHead = gitDoc('HEAD', pyBase, pyPath);
+  const pyWorking = createDemoDocument(HOST.api, pyPath, '# independent Python comment\n' + pyChanged);
+  pyHead.languageId = 'python';
+  pyWorking.languageId = 'python';
+  const TabInput = HOST.api['TabInputTextDiff'] as new (original: UriLike, modified: UriLike) => unknown;
+  let changedTab: (() => void) | undefined;
+  const window = HOST.api['window'] as { tabGroups?: unknown; activeTextEditor: unknown };
+  const group = { activeTab: { label: 'limit.cpp (Working Tree)', input: new TabInput(head.uri, working.uri) } };
+  window.tabGroups = {
+    activeTabGroup: group,
+    onDidChangeTabs(cb: () => void) { changedTab = cb; return { dispose() {} }; },
+  };
+  window.activeTextEditor = { document: working, selection: { active: { line: 4, character: 0 } } };
+  t.after(() => {
+    delete window.tabGroups;
+    window.activeTextEditor = undefined;
+  });
+  const workspace = HOST.api['workspace'] as { openTextDocument(uri: UriLike): Promise<unknown> };
+  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => {
+    const match = [head, stage, working, otherBase, pyHead, pyWorking].find((document) => document.uri === uri);
+    assert.ok(match);
+    return match;
+  });
+  HOST.secrets.set('hoverAi.token', 'fixture-review');
+  const modelCalls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const request = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+    modelCalls.push(request.messages[1]?.content ?? '');
+    return Response.json({ choices: [{ message: { content: '{"what":"按需解释","behavior":"加了注释","impact":"没有行为变更"}' }, finish_reason: 'stop' }] });
+  });
+  const ext = await loadExtension();
+  t.after(() => { ext.deactivate(); rmSync(directory, { recursive: true, force: true }); });
+  await ext.activate(HOST.createContext());
+  const registration = HOST.webviewRegistrations.at(-1);
+  assert.ok(registration);
+  let receive: ((raw: unknown) => void) | undefined;
+  type Review = { blocks: { id: string; status: string; newStart: number; source?: string }[] };
+  let review: Review | undefined;
+  registration.provider.resolveWebviewView({
+    visible: true,
+    show() {},
+    onDidDispose() { return { dispose() {} }; },
+    webview: {
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (uri: UriLike) => uri,
+      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
+      async postMessage(message: { type: string; payload?: { diffReview?: Review } }) {
+        if (message.type === 'state') review = message.payload?.diffReview;
+        return true;
+      },
+    },
+  }, {}, createCancellationToken());
+  receive?.({ type: 'ready' });
+
+  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
+  assert.equal(modelCalls.length, 0);
+  assert.equal(review?.blocks.find((block) => block.id === confirmed.id)?.source, 'saved');
+  assert.equal(review?.blocks.find((block) => block.id === confirmed.id)?.newStart, confirmed.newStart + 1);
+  const missing = review?.blocks.find((block) => block.status === 'unmatched');
+  assert.ok(missing);
+  receive?.({ type: 'explain-diff-block', id: confirmed.id });
+  await tick();
+  assert.equal(modelCalls.length, 0);
+  receive?.({ type: 'explain-diff-block', id: missing.id });
+  for (let i = 0; review?.blocks.find((block) => block.id === missing.id)?.source !== 'generated' && i < 35; ++i) await tick(20);
+  assert.equal(modelCalls.length, 1);
+  assert.match(modelCalls[0] ?? '', /independent/);
+  assert.doesNotMatch(modelCalls[0] ?? '', /return 3/);
+
+  group.activeTab = { label: 'limit.cpp (Index)', input: new TabInput(head.uri, stage.uri) };
+  changedTab?.();
+  assert.equal(review, undefined, '切换时同步移除旧说明');
+  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
+  assert.deepEqual((review as Review | undefined)?.blocks.map((block) => block.status), ['unmatched']);
+  group.activeTab = { label: 'limit.cpp (Another Revision)', input: new TabInput(otherBase.uri, working.uri) };
+  changedTab?.();
+  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
+  assert.ok((review as Review | undefined)?.blocks.length);
+  assert.ok((review as Review | undefined)?.blocks.every((block) => block.status === 'unmatched'));
+  assert.equal(modelCalls.length, 1);
+
+  group.activeTab = { label: 'limit.py (Working Tree)', input: new TabInput(pyHead.uri, pyWorking.uri) };
+  changedTab?.();
+  for (let i = 0; review === undefined && i < 35; ++i) await tick(20);
+  const pythonReview = review as Review | undefined;
+  assert.equal(pythonReview?.blocks.find((block) => block.id === pyConfirmed.id)?.source, 'saved');
+  assert.equal(modelCalls.length, 1, '读取 Python 的已有说明同样不调用模型');
+  const pyMissing = pythonReview?.blocks.find((block) => block.status === 'unmatched');
+  assert.ok(pyMissing);
+  receive?.({ type: 'explain-diff-block', id: pyMissing.id });
+  for (let i = 0; modelCalls.length < 2 && i < 35; ++i) await tick(20);
+  assert.equal(modelCalls.length, 2);
+  assert.equal(JSON.parse(modelCalls[1] ?? '{}').language, 'python');
+});
+
+test('解释选区和差异：命令把不同的材料传给模型，并显示到侧栏', async (t) => {
+  freshHost();
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  const gap = Array.from({ length: 13 }, (_, index) => `// gap ${index}\n`).join('');
+  const code = (retry: number, verbose: number) => `bool run() {\n  int retry = ${retry};\n  while (retry--) tryAgain();\n}\n${gap}int verbose = ${verbose};\n`;
+  const before = createDemoDocument(HOST.api, '/fixtures/before.cpp', code(1, 0));
+  const after = createDemoDocument(HOST.api, '/fixtures/after.cpp', code(3, 1));
+  const baseGetText = after.getText.bind(after);
+  const selected = '  int retry = 3;\n  while (retry--) tryAgain();\n';
+  after.getText = (range) => range === undefined ? baseGetText() : selected;
+  const TextDiffInput = HOST.api['TabInputTextDiff'] as new (original: UriLike, modified: UriLike) => unknown;
+  const window = HOST.api['window'] as {
+    activeTextEditor: unknown;
+    tabGroups?: { activeTabGroup: { activeTab?: { input: unknown } } };
+  };
+  window.activeTextEditor = {
+    document: after,
+    selection: { isEmpty: false, start: { line: 1, character: 0 }, end: { line: 3, character: 0 } },
+  };
+  window.tabGroups = { activeTabGroup: {} };
+  t.after(() => {
+    delete window.tabGroups;
+    window.activeTextEditor = undefined;
+  });
+  const workspace = HOST.api['workspace'] as { openTextDocument(uri: UriLike): Promise<unknown> };
+  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => uri === before.uri ? before : after);
+  HOST.secrets.set('hoverAi.token', 'fixture-analysis');
+  const prompts: { kind: string; material: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer fixture-analysis');
+    const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+    const input = JSON.parse(body.messages[1]?.content ?? '{}') as { kind: string; material: string };
+    prompts.push(input);
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({
+        what: input.kind === 'selection' ? '解释重试循环' : '重试次数发生变化',
+        behavior: '执行过程', impact: '影响',
+      }) }, finish_reason: 'stop' }],
+    });
+  });
+
+  await ext.activate(HOST.createContext());
+  const registration = HOST.webviewRegistrations.at(-1);
+  assert.ok(registration);
+  let receive: ((raw: unknown) => void) | undefined;
+  let result: { kind: string; status: string; sections?: { what: string } } | undefined;
+  registration.provider.resolveWebviewView({
+    visible: true,
+    show() {},
+    onDidDispose() { return { dispose() {} }; },
+    webview: {
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (uri: UriLike) => uri,
+      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
+      async postMessage(message: { type: string; payload?: { codeAnalysis?: typeof result } }) {
+        if (message.type === 'state') result = message.payload?.codeAnalysis;
+        return true;
+      },
+    },
+  }, {}, createCancellationToken());
+  receive?.({ type: 'ready' });
+  const select = HOST.commands.get('hoverAi.explainSelection');
+  const diff = HOST.commands.get('hoverAi.explainDiff');
+  assert.ok(select && diff);
+  await select();
+  assert.equal(prompts[0]?.material, selected);
+  assert.equal(result?.sections?.what, '解释重试循环');
+
+  window.tabGroups.activeTabGroup.activeTab = { input: new TextDiffInput(before.uri, after.uri) };
+  await diff();
+  assert.match(prompts[1]?.material ?? '', /-  int retry = 1;/);
+  assert.match(prompts[1]?.material ?? '', /\+  int retry = 3;/);
+  assert.doesNotMatch(prompts[1]?.material ?? '', /verbose/);
+  assert.equal(result?.sections?.what, '重试次数发生变化');
+});
+
+test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的同名函数', async (t) => {
+  freshHost();
+  t.after(installFetchTrap());
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  const source = 'bool Application::init() { auto reference = &draw; return draw(); }';
+  const target = createDemoDocument(HOST.api, '/study/04/application/application.cpp', source);
+  const caller = createDemoDocument(HOST.api, '/study/04/main.cpp');
+  const other = createDemoDocument(HOST.api, '/study/05/main.cpp');
+  const declaration = createDemoDocument(HOST.api, '/study/04/application/renderer.hpp', 'bool draw();');
+  const definition = createDemoDocument(HOST.api, '/study/04/application/renderer.cpp', 'bool draw() { return true; }');
+  const unrelatedDefinition = createDemoDocument(HOST.api, '/study/05/application/renderer.cpp', 'bool draw() { return false; }');
+  const Uri = HOST.api['Uri'] as { file(path: string): UriLike };
+  const workspace = HOST.api['workspace'] as {
+    textDocuments: FakeDocument[];
+    getWorkspaceFolder(uri: UriLike): { uri: UriLike } | undefined;
+    openTextDocument(uri: UriLike): Promise<unknown>;
+    fs: { readFile?: (uri: UriLike) => Promise<Buffer> };
+  };
+  workspace.textDocuments.push(target);
+  t.after(() => { workspace.textDocuments.length = 0; });
+  t.mock.method(workspace, 'getWorkspaceFolder', () => ({ uri: Uri.file('/study') }));
+  workspace.fs.readFile = async (uri) => {
+    const file = uri.fsPath.replace(/\\/g, '/');
+    if (file.endsWith('/04/application/CMakeLists.txt')) return Buffer.from('add_library(app application.cpp)');
+    if (file.endsWith('/04/CMakeLists.txt')) return Buffer.from('project(opengl_study_04)');
+    throw new Error('no CMake file');
+  };
+  t.after(() => { delete workspace.fs.readFile; });
+  const window = HOST.api['window'] as { activeTextEditor: unknown; showTextDocument(...args: unknown[]): Promise<unknown> };
+  window.activeTextEditor = { document: target, selection: { active: { line: 0, character: source.indexOf('init') + 1 } } };
+  t.after(() => { window.activeTextEditor = undefined; });
+  function rangeAt(line: number, character: number) {
+    const range = {
+      start: { line, character }, end: { line, character: character + 4 },
+      isEqual: (otherRange: unknown) => otherRange === range,
+    };
+    return range;
+  }
+  const calledRange = rangeAt(336, 16);
+  const outgoingRange = rangeAt(0, source.lastIndexOf('draw'));
+  const referenceRange = rangeAt(0, source.indexOf('draw'));
+  const nameRange = rangeAt(0, 5);
+  const commands = HOST.api['commands'] as { executeCommand(id: string, ...args: unknown[]): Promise<unknown> };
+  t.mock.method(commands, 'executeCommand', async (id: string, ...args: unknown[]) => {
+    if (id === 'vscode.prepareCallHierarchy') {
+      assert.equal(args[0], target.uri);
+      const character = (args[1] as { character: number }).character;
+      if (character === source.lastIndexOf('draw')) {
+        return [{ name: 'draw', uri: declaration.uri, selectionRange: nameRange }];
+      }
+      assert.equal(character, source.indexOf('init'));
+      return [{ uri: target.uri, range: { contains: () => true } }];
+    }
+    if (id === 'vscode.provideIncomingCalls') return [
+      { from: { name: 'main', uri: other.uri }, fromRanges: [{ start: { line: 341, character: 16 } }] },
+      { from: { name: 'main', uri: caller.uri }, fromRanges: [calledRange, calledRange] },
+    ];
+    if (id === 'vscode.provideOutgoingCalls') return [
+      { to: { name: 'draw', uri: unrelatedDefinition.uri, selectionRange: nameRange }, fromRanges: [outgoingRange] },
+      { to: { name: 'draw', uri: declaration.uri, selectionRange: nameRange }, fromRanges: [outgoingRange, referenceRange, rangeAt(5, 16)] },
+    ];
+    if (id === 'vscode.executeDefinitionProvider') {
+      assert.equal(args[0], target.uri);
+      assert.equal(args[1], outgoingRange.start);
+      return [
+        { uri: unrelatedDefinition.uri, range: nameRange },
+        { uri: declaration.uri, range: nameRange },
+        { targetUri: definition.uri, targetRange: rangeAt(0, 0), targetSelectionRange: nameRange },
+      ];
+    }
+    return undefined;
+  });
+  const open = t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => {
+    const document = [caller, target, declaration, definition].find((doc) => doc.uri === uri);
+    assert.ok(document, `打开了非 04 章文档：${uri.toString()}`);
+    return { ...document, validateRange: (range: unknown) => range };
+  });
+  const navigation: { file: UriLike; selection: unknown }[] = [];
+  t.mock.method(window, 'showTextDocument', async (doc: FakeDocument, options: { selection: unknown }) => {
+    navigation.push({ file: doc.uri, selection: options.selection });
+    return { revealRange: () => {} };
+  });
+  await ext.activate(HOST.createContext());
+  const registration = HOST.webviewRegistrations.at(-1);
+  assert.ok(registration);
+  let receive: ((raw: unknown) => void) | undefined;
+  type Result = { kind: string; groups: { sites: { id: string; label: string }[]; definitionId?: string }[] };
+  let panelState: { incomingCalls?: Result; outgoingCalls?: Result } | undefined;
+  registration.provider.resolveWebviewView({
+    visible: true,
+    show() {},
+    onDidDispose() { return { dispose() {} }; },
+    webview: {
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (uri: UriLike) => uri,
+      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
+      async postMessage(message: { type: string; payload?: typeof panelState }) {
+        if (message.type === 'state') panelState = message.payload;
+        return true;
+      },
+    },
+  }, {}, createCancellationToken());
+  receive?.({ type: 'ready' });
+  const showRelations = HOST.commands.get('hoverAi.showRelations');
+  assert.ok(showRelations);
+  await showRelations();
+  const sites = panelState?.incomingCalls?.groups.flatMap((group) => group.sites) ?? [];
+  assert.deepEqual(sites.map((site) => site.label), ['04/main.cpp:337']);
+  const openCount = open.mock.callCount();
+  receive?.({ type: 'jump-to-call', id: 'not-issued-by-host' });
+  assert.equal(open.mock.callCount(), openCount);
+  receive?.({ type: 'jump-to-call', id: sites[0]?.id });
+  await tick();
+  const [callee, duplicate] = panelState?.outgoingCalls?.groups ?? [];
+  assert.equal(duplicate, undefined, '05 章同名函数不得出现在被调函数列表');
+  assert.deepEqual(callee?.sites.map((site) => site.label), ['04/application/application.cpp:1']);
+  receive?.({ type: 'jump-to-call', id: callee?.sites[0]?.id });
+  await tick();
+  receive?.({ type: 'jump-to-call', id: callee?.definitionId });
+  await tick(100);
+  assert.deepEqual(navigation, [
+    { file: caller.uri, selection: calledRange },
+    { file: target.uri, selection: outgoingRange },
+    { file: definition.uri, selection: nameRange },
+  ]);
+  assert.deepEqual(fetchCalls, [], '查调用者无需发模型请求');
 });
 
 test('hoverAi.enabled === false：不注册 HoverProvider、不注册 WebviewViewProvider（03 §6 C-7 / 裁定 A）', async (t) => {
@@ -820,7 +1606,7 @@ test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover �
   // 无令牌时 decide() 应落到 offline，文案是 03 §6.1 的那句引导。
   assert.ok(text.includes('log_write'), `Hover 标题必须含光标处符号名，实际：${text}`);
   assert.ok(
-    text.includes('尚未配置网关令牌'),
+    text.includes('尚未配置 AI 连接'),
     `Hover 必须给出离线引导文案（未走网络但也不是空白），实际：${text}`,
   );
 

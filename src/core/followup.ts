@@ -56,7 +56,7 @@ import type { CompleteOptions, CompletionResult } from './llm/client.ts';
 import { GatewayError } from './llm/errors.ts';
 import { parseLayerOutput } from './llm/schema.ts';
 import type { Logger, LogLevel } from './log.ts';
-import { P0_PREFIX_TEXT, PROJECT_BRIEF_TEXT } from './prompt/explain.ts';
+import { buildExplainSystem } from './prompt/project-profile.ts';
 import {
   FOLLOWUP_ANSWER_CHAR_LIMIT,
   buildFollowupPrompt,
@@ -186,7 +186,7 @@ export interface FollowupDeps {
  * 参考是文档 `01` §2.5 的理想形态，当前实现面没有对应入口，留待 prompt 层
  * 扩展，不在执行器里绕开它自己的签名。
  */
-const DEFAULT_SYSTEM_PREFIX = `${P0_PREFIX_TEXT}\n\n${PROJECT_BRIEF_TEXT}`;
+const DEFAULT_SYSTEM_PREFIX = buildExplainSystem();
 
 /**
  * 追问 prompt 的版本号。

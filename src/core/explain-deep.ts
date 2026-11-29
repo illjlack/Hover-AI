@@ -47,6 +47,7 @@ import type { TagIndex } from './index/ctags.ts';
 import type { SyntaxHandle } from './parse/treesitter.ts';
 import { PROMPT_VERSIONS } from './prompt/version.ts';
 import { buildDeepPrompt } from './prompt/deep.ts';
+import type { ProjectProfile } from './prompt/project-profile.ts';
 import type { PrevLayers } from './prompt/deep.ts';
 import { callersStatusOf, mergeCallers, MAX_CALL_EDGES, SAME_FILE_SCOPE_NOTE } from './index/calls.ts';
 import type { CrossFileCallLookup } from './index/cross-file-lookup.ts';
@@ -192,6 +193,7 @@ export interface ExplainDeepDeps {
   config: RuntimeConfig;
   logger: Logger;
   glossary: GlossaryEntry[];
+  projectProfile?: ProjectProfile;
   /** 预留给将来 L2/L3 真正落库时算键；本文件目前不读（见文件头「刻意不做的一件事」）。 */
   versions: { glossary: number; projectCtx: number };
   /** 读者已经看过的 L0/L1；`buildDeepPrompt` 用它删模板里对应行 */
@@ -239,6 +241,7 @@ export async function explainDeep(
     detail: DEEP_DETAIL,
     syntax: deps.syntax,
     word: ref.word,
+    ...(ref.documentUri !== undefined ? { character: ref.character } : {}),
     ...(deps.tagIndex !== undefined ? { index: { tagIndex: deps.tagIndex } } : {}),
   });
 
@@ -273,7 +276,7 @@ export async function explainDeep(
     glossaryMaterialOf(ctx),
     new Set<string>(),
   );
-  const prompt = buildDeepPrompt(opts.layer, ctx, glossaryBlock, deps.prev);
+  const prompt = buildDeepPrompt(opts.layer, ctx, glossaryBlock, deps.prev, deps.projectProfile);
 
   // ── 4. dryRun：只回 prompt，不碰网关 ──────────────────────────────────
   if (opts.dryRun === true) {

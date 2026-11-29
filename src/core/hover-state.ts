@@ -385,9 +385,13 @@ export function createAnchorLru(capacity = 16): AnchorLru {
   };
 }
 
-/** 进程内镜像的键（M3 没有 content_key，用「路径 + 符号名」近似符号身份）。 */
+/** 同一个文档、源码快照、符号位置及解释配置才能复用。 */
 export function memoryKeyOf(ref: SymbolRef): string {
-  return `${ref.relPath}#${ref.word ?? ''}`;
+  return JSON.stringify([
+    ref.documentUri ?? ref.relPath,
+    ref.documentRevision ?? ref.documentVersion,
+    ref.line, ref.character, ref.word, ref.cacheScope ?? '',
+  ]);
 }
 
 /**
@@ -516,6 +520,10 @@ export interface HoverLinkSymbol {
   relPath: string;
   line: number;
   name: string;
+  documentUri?: string;
+  documentRevision?: string;
+  documentVersion?: number;
+  character?: number;
   /** 符号种类（`core/types.ts` 的 `SymbolKind`）；老格式链接没有这个字段。 */
   kind?: SymbolKind;
   /** 定义点签名（已剥块注释的原文）；老格式链接没有这个字段。 */
@@ -562,12 +570,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 值：缺省就不写字段，链接里不会出现 `kind: undefined` 这类占位。
  */
 export function hoverLinkSymbolOf(
-  ref: Pick<SymbolRef, 'relPath' | 'line' | 'word'>,
+  ref: Pick<SymbolRef, 'relPath' | 'line' | 'word' | 'documentUri' | 'documentRevision'> &
+    Partial<Pick<SymbolRef, 'character' | 'documentVersion'>>,
   extra: { kind?: SymbolKind; signature?: string | null } = {},
 ): HoverLinkSymbol | null {
   const name = ref.word ?? '';
   if (name === '') return null;
   const identity: HoverLinkSymbol = { relPath: ref.relPath, line: ref.line, name };
+  if (ref.documentUri !== undefined) {
+    identity.documentUri = ref.documentUri;
+    if (ref.documentRevision !== undefined) identity.documentRevision = ref.documentRevision;
+    if (ref.documentVersion !== undefined) identity.documentVersion = ref.documentVersion;
+    if (ref.character !== undefined) identity.character = ref.character;
+  }
   if (extra.kind !== undefined) identity.kind = extra.kind;
   if (typeof extra.signature === 'string' && extra.signature.trim() !== '') {
     identity.signature = extra.signature;
@@ -598,6 +613,17 @@ export function parseHoverLinkSymbol(args: readonly unknown[]): HoverLinkSymbol 
   if (typeof line !== 'number' || !Number.isInteger(line) || line < 1) return null;
 
   const parsed: HoverLinkSymbol = { relPath, line, name };
+  const uri = first['documentUri'];
+  if (uri !== undefined) {
+    if (typeof uri !== 'string' || uri.length === 0) return null;
+    parsed.documentUri = uri;
+    const revision = first['documentRevision'];
+    if (typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision)) parsed.documentRevision = revision;
+    const character = first['character'];
+    if (typeof character === 'number' && Number.isSafeInteger(character) && character >= 0) parsed.character = character;
+    const version = first['documentVersion'];
+    if (typeof version === 'number' && Number.isSafeInteger(version) && version >= 0) parsed.documentVersion = version;
+  }
   const kind = first['kind'];
   if (isSymbolKind(kind)) parsed.kind = kind;
   const signature = first['signature'];
@@ -624,12 +650,14 @@ export function parseHoverLinkSymbol(args: readonly unknown[]): HoverLinkSymbol 
  * 渲染层本来就按链接条数自适应（`linkLineCount` / `wrapsLinkLine`：≥3 条且窄窗口
  * 时折 2 行，压缩态回到 1 行），四条不需要改渲染预算。
  */
+const CALL_RELATIONS_LINK = { label: '查看调用关系', command: 'hoverAi.showRelations' } as const;
+
 const CONTENT_LINK_SPECS = [
   // 标签用「讲解面板」而不是「打开讲解面板」：四条并排在 500px 悬停框里（`hover.ts`
   // 的 `HOVER_MAX_WIDTH_PX`），省掉「打开」两个字能让链接行更不挤，而含义不变。
   { label: '讲解面板', command: 'hoverAi.openPanel' },
   { label: '深入解释', command: 'hoverAi.explainDeeper' },
-  { label: '查看调用关系', command: 'hoverAi.showRelations' },
+  CALL_RELATIONS_LINK,
   { label: '问一个问题', command: 'hoverAi.askAbout' },
 ] as const;
 
@@ -644,7 +672,7 @@ const CONTENT_LINK_SPECS = [
  * （`presetInputOf`），不传的话面板只能退到「基于名字」的一条规则。
  */
 export function contentLinks(
-  ref: Pick<SymbolRef, 'relPath' | 'line' | 'word'>,
+  ref: Parameters<typeof hoverLinkSymbolOf>[0],
   extra: { kind?: SymbolKind; signature?: string | null } = {},
 ): readonly RenderLink[] {
   const identity = hoverLinkSymbolOf(ref, extra);
@@ -656,9 +684,15 @@ export function contentLinks(
   }));
 }
 
+function localCallLinks(ref: SymbolRef): readonly RenderLink[] {
+  if (ref.languageId !== 'cpp' && ref.languageId !== 'c') return [];
+  const symbol = hoverLinkSymbolOf(ref);
+  return symbol === null ? [] : [{ ...CALL_RELATIONS_LINK, args: [symbol] }];
+}
+
 /** 未配置令牌 / 鉴权失败时的设置链接（`03` §6.1）。 */
 export const SET_TOKEN_LINKS: readonly RenderLink[] = [
-  { label: '设置令牌', command: 'hoverAi.setToken', args: [] },
+  { label: '配置 AI 连接', command: 'hoverAi.configureConnection', args: [] },
 ];
 
 /** 超时短块的重试链接（U8）。 */
@@ -794,7 +828,7 @@ export function timeoutViewModel(ref: SymbolRef): HoverViewModel {
     l0: timeoutMessage(ref.word ?? '', ref.relPath, ref.line),
     l1: null,
     footnotes: [],
-    links: [...RETRY_LINKS],
+    links: [...RETRY_LINKS, ...localCallLinks(ref)],
     truncated: false,
     kind: 'offline',
   });
@@ -813,9 +847,9 @@ export function offlineViewModel(
 ): HoverViewModel {
   const notice =
     reason === 'no-token'
-      ? 'Hover AI 尚未配置网关令牌，需要一次设置才能显示解释。'
+      ? 'Hover AI 尚未配置 AI 连接。配置后即可悬停看讲解。'
       : reason === 'auth-error'
-        ? '网关鉴权失败，请检查并重新设置令牌。'
+        ? 'AI 连接鉴权失败，请检查 Key 或令牌。'
         : 'AI 解释暂不可用，当前为离线模式（只显示缓存内容）。';
   const hasCached = cached !== null && cached.l0 !== null;
   // 有缓存时连同它的 kind / signature 一起带给面板：这两项与内容同源，一起带才自洽。
@@ -831,7 +865,7 @@ export function offlineViewModel(
     links:
       reason === 'offline'
         ? [...contentLinks(ref, extra)]
-        : [...SET_TOKEN_LINKS, ...(hasCached ? contentLinks(ref, extra) : [])],
+        : [...SET_TOKEN_LINKS, ...(hasCached ? contentLinks(ref, extra) : localCallLinks(ref))],
     truncated: false,
     kind: 'offline',
     // 与 kind / signature 同一口径：有缓存内容就带上它的术语，没有缓存就不带。

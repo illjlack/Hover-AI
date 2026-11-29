@@ -134,7 +134,10 @@ test('启动：panel.js 在 panel.ts 生成的 HTML 上执行完毕，搭出骨�
     'tools',
     'body',
     'sections',
-    'chat',
+    'callers',
+    'callees',
+    'chat-title',
+    'send',
     'stop',
     'elapsed',
     'slow',
@@ -153,6 +156,81 @@ test('启动：panel.js 在 panel.ts 生成的 HTML 上执行完毕，搭出骨�
     [{ type: 'ready' }],
     `启动后应当只发一条 ready；实际：${JSON.stringify(h.env.posted)}`,
   );
+});
+
+test('调用者卡片：按调用点显示，点击只发送当前调用点的 ID', async () => {
+  const h = await startPanel();
+  await h.pushState({
+    symbol: sym(),
+    incomingCalls: { kind: 'ready', groups: [{ name: 'main', sites: [
+      { id: 'site-1', label: '04/main.cpp:337', column: 17 },
+      { id: 'site-2', label: '04/main.cpp:338', column: 12 },
+    ] }] },
+  });
+  const calls = h.byId('callers');
+  assert.match(calls.textContent, /谁调用了它/);
+  assert.match(calls.textContent, /main/);
+  assert.deepEqual(buttonLabels(calls), ['刷新', '04/main.cpp:337:17', '04/main.cpp:338:12']);
+  calls.querySelector('.panel-call-site')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'site-1' });
+});
+
+test('被调函数的调用点与定义分别发送不同的定位 ID', async () => {
+  const h = await startPanel();
+  await h.pushState({
+    symbol: sym(),
+    outgoingCalls: { kind: 'ready', groups: [{ name: 'Application::init', definitionId: 'definition', sites: [
+      { id: 'site', label: '04/main.cpp:337', column: 17 },
+    ] }] },
+  });
+  const section = h.byId('callees');
+  assert.match(section.textContent, /它调用谁/);
+  assert.deepEqual(buttonLabels(section), ['跳到定义', '04/main.cpp:337:17']);
+  section.querySelector('.panel-definition-link')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition' });
+  section.querySelector('.panel-caller-sites')?.querySelector('.panel-call-site')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'site' });
+});
+
+test('选区和差异结果在侧栏分别显示相应的标题和内容', async () => {
+  const h = await startPanel();
+  const sections = { what: '调整重试次数', behavior: '由一次变为三次', impact: '失败返回可能更晚' };
+  await h.pushState({ symbol: sym(), codeAnalysis: { kind: 'diff', subtitle: 'run.cpp · 1 处改动', status: 'ready', sections } });
+  assert.equal(h.byId('title').textContent, '解释当前差异');
+  assert.equal(h.byId('sections').hidden, true);
+  assert.equal(h.byId('composer').hidden, true);
+  assert.match(h.byId('code-analysis').textContent, /改动前后.*由一次变为三次/);
+  h.byId('tools').children[0]?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'close-code-analysis' });
+  await h.pushState({ symbol: sym(), codeAnalysis: { kind: 'selection', subtitle: 'run.cpp:7–10', status: 'ready', sections } });
+  assert.equal(h.byId('title').textContent, '解释选中代码');
+  assert.match(h.byId('code-analysis').textContent, /执行过程/);
+});
+
+test('逐块说明显示预写内容，只给未匹配的块提供按需解释按钮', async () => {
+  const h = await startPanel();
+  await h.pushState({
+    diffReview: {
+      file: 'sample.cpp',
+      activeId: 'second',
+      blocks: [
+        {
+          id: 'first', oldStart: 3, oldLines: 1, newStart: 5, newLines: 1,
+          status: 'ready', source: 'saved', why: '覆盖瞬时错误',
+          sections: { what: '增加重试次数', behavior: '一次到三次', impact: '检查超时' },
+        },
+        { id: 'second', oldStart: 20, oldLines: 0, newStart: 23, newLines: 1, status: 'unmatched' },
+      ],
+    },
+  });
+  const review = h.byId('diff-review');
+  assert.match(review.textContent, /已有改动说明/);
+  assert.match(review.textContent, /覆盖瞬时错误/);
+  assert.equal(buttonLabels(review).filter((label) => label === '解释此块').length, 1);
+  const highlighted = review.querySelector('.panel-diff-active');
+  assert.ok(highlighted);
+  highlighted.children.at(-1)?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'explain-diff-block', id: 'second' });
 });
 
 test('启动：默认状态（与 initialState 同形）下四个分区都在、标题正确、全部是骨架', async () => {
@@ -278,13 +356,13 @@ test('层状态 unsupported：显示置灰文案，不出现「重试」按钮',
 /* 三、请求在进行中：停止按钮、慢速提示、输入禁用                       */
 /* ------------------------------------------------------------------ */
 
-test('忙碌：停止按钮出现、输入禁用；在线长推送 >3000ms 时出现慢速提示；带内容后停止消失', async () => {
+test('忙碌：可以输入草稿、停止替代发送，超过 3000ms 显示慢速提示', async () => {
   const h = await startPanel();
   await h.pushState({ symbol: sym(), busy: true, busyElapsedMs: 0 });
 
   assert.equal(h.byId('stop').hidden, false, '请求进行中「停止」按钮必须可见');
-  assert.equal(h.byId('input').disabled, true, '忙碌时输入框必须禁用');
-  assert.equal(h.byId('chat').getAttribute('data-busy'), 'true');
+  assert.equal(h.byId('input').disabled, false, '忙碌时可以输入草稿');
+  assert.equal(h.byId('send').hidden, true);
 
   // 只推进计时的推送（signature 相同）走 updateElapsed 快路径——验证这条路径也真的更新 DOM。
   await h.panel.post({
@@ -313,6 +391,7 @@ test('忙碌：停止按钮出现、输入禁用；在线长推送 >3000ms 时�
     } as PanelState['layers'],
   });
   assert.equal(h.byId('stop').hidden, true, '请求结束后「停止」按钮必须消失');
+  assert.equal(h.byId('send').hidden, false);
   assert.equal(h.byId('slow').hidden, true, '请求结束后慢速提示必须消失');
   assert.equal(h.byId('input').disabled, false, '请求结束后输入框必须恢复');
 
@@ -320,6 +399,22 @@ test('忙碌：停止按钮出现、输入禁用；在线长推送 >3000ms 时�
   await h.pushState({ symbol: sym(), busy: true, busyElapsedMs: 0 });
   h.byId('stop').click();
   assert.deepEqual(h.env.posted.at(-1), { type: 'stop' });
+});
+
+test('源码已改动：显示重新选择提示，隐藏旧讲解并停止接收追问', async () => {
+  const h = await startPanel();
+  const layers = {
+    L0: { kind: 'content', text: '修改前的讲解', truncated: false },
+    L1: { kind: 'skeleton' },
+    L2: { kind: 'skeleton' },
+    L3: { kind: 'skeleton' },
+  } as PanelState['layers'];
+  await h.pushState({ symbol: sym(), layers });
+  assert.match(h.byId('sections').textContent, /修改前的讲解/);
+  await h.pushState({ symbol: sym(), layers, needsRefresh: true });
+  assert.doesNotMatch(h.byId('sections').textContent, /修改前的讲解/);
+  assert.match(h.byId('sections').textContent, /重新悬停/);
+  assert.equal(h.byId('input').disabled, true);
 });
 
 /* ------------------------------------------------------------------ */

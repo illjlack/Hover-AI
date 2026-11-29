@@ -855,7 +855,7 @@ export async function runEval(deps: RunEvalDeps, options: RunEvalOptions): Promi
       material,
       new Set<string>(),
     );
-    const prompt = buildExplainPrompt(options.layer, ctx, glossaryBlock);
+    const prompt = buildExplainPrompt(options.layer, ctx, glossaryBlock, 'openharmony');
 
     const bodyRange = { startLine: raw.startLine, endLine: raw.endLine };
     const symbol = {

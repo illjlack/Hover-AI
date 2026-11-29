@@ -24,7 +24,7 @@ body {
 }
 
 body {
-  overflow-x: hidden;
+  overflow: hidden;
 }
 
 .panel-root {
@@ -33,12 +33,10 @@ body {
   height: 100%;
 }
 
-/* ---------------- 头部（sticky，03 §4.3 要点 1） ---------------- */
+/* ---------------- 头部 ---------------- */
 
 .panel-header {
-  position: sticky;
-  top: 0;
-  z-index: 10;
+  flex: 0 0 auto;
   padding: 10px 12px 8px;
   background: var(--vscode-sideBar-background, var(--vscode-editor-background));
   border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
@@ -96,13 +94,100 @@ body {
 /* ---------------- 主体 ---------------- */
 
 .panel-body {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px 12px 12px;
 }
 
 .panel-section {
   margin-bottom: 12px;
+}
+
+.panel-callers {
+  padding: 4px 0 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+}
+
+.panel-callers-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-callers-status {
+  margin: 4px 0 0;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-callers-groups,
+.panel-caller-sites {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.panel-caller {
+  margin-top: 8px;
+}
+
+.panel-caller-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-caller-name {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.panel-definition-link {
+  flex: 0 0 auto;
+}
+
+.panel-call-site {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  cursor: pointer;
+}
+
+.panel-call-site:hover {
+  text-decoration: underline;
+}
+
+.panel-call-site:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+}
+
+.panel-diff-block {
+  margin: 6px 0 14px;
+  padding: 4px 0 10px 8px;
+  border-left: 2px solid var(--vscode-panel-border, var(--vscode-widget-border));
+  overflow-wrap: anywhere;
+}
+
+.panel-diff-active {
+  border-left-color: var(--vscode-focusBorder);
+}
+
+.panel-diff-block .panel-section-title {
+  margin-top: 8px;
+}
+
+.panel-diff-source {
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+  font-size: 0.9em;
 }
 
 .panel-section-title {
@@ -238,28 +323,43 @@ body {
   font-weight: 600;
 }
 
-/* 标题与「停止」按钮同一行：按钮只占右侧，不把「追问」标题挤成两行。 */
-.panel-chat-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+/* 输入区与正文分别布局，展开解释或追加对话时输入框保持可见。 */
+.panel-composer {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 8px 12px 10px;
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
 }
 
-.panel-chat-head .panel-chat-title {
-  margin-bottom: 0;
+.panel-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.panel-send,
+.panel-stop {
+  flex: 0 0 auto;
+  min-height: 2.25em;
+  white-space: nowrap;
+}
+
+.panel-send {
+  background: var(--vscode-button-background, var(--vscode-button-secondaryBackground));
+  color: var(--vscode-button-foreground, var(--vscode-button-secondaryForeground));
+}
+
+.panel-send:hover:enabled {
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
 }
 
 /* 「停止」按钮：沿用 `.panel-button` 的外观，只补语义色与显隐。
    显隐由 `panel.js` 切换 `hidden`（忙闲状态每 500ms 推一次，不重建节点）。 */
 .panel-stop {
-  flex: 0 0 auto;
-  white-space: nowrap;
   color: var(--vscode-errorForeground, var(--vscode-button-secondaryForeground, var(--vscode-foreground)));
 }
 
-/* `.panel-chat-head` 是 flex，`hidden` 的 `display:none` 会被 flex item 规则覆盖，
-   必须显式还原，否则不忙碌时按钮照样占位（与 `.panel-archived[hidden]` 同一坑）。 */
 .panel-stop[hidden] {
   display: none;
 }
@@ -283,13 +383,15 @@ body {
 
 .panel-input {
   box-sizing: border-box;
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 2.6em;
-  max-height: 12em;
+  max-height: min(12em, 40vh);
   resize: vertical;
   padding: 6px 8px;
   font-family: inherit;
   font-size: inherit;
+  line-height: 1.35;
   color: var(--vscode-input-foreground);
   background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent);
@@ -372,11 +474,13 @@ body {
   word-break: break-word;
 }
 
-/* ---------------- 底部错误条 ---------------- */
+/* ---------------- 输入区错误提示 ---------------- */
 
 .panel-footer {
-  flex: 0 0 auto;
-  padding: 6px 12px;
+  max-height: min(5em, 18vh);
+  overflow-y: auto;
+  margin-bottom: 6px;
+  padding: 4px 6px;
   background: var(--vscode-inputValidation-errorBackground);
   border-top: 1px solid var(--vscode-inputValidation-errorBorder, transparent);
   color: var(--vscode-inputValidation-errorForeground, var(--vscode-foreground));
@@ -387,7 +491,8 @@ body {
 
 @media (max-width: 319px) {
   .panel-header,
-  .panel-body {
+  .panel-body,
+  .panel-composer {
     padding-left: 8px;
     padding-right: 8px;
   }
@@ -410,5 +515,19 @@ body {
 
   .panel-section-title {
     font-size: 0.95em;
+  }
+}
+
+@media (max-height: 220px) {
+  .panel-header {
+    max-height: 40%;
+    overflow-y: auto;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .panel-composer {
+    padding-top: 4px;
+    padding-bottom: 4px;
   }
 }

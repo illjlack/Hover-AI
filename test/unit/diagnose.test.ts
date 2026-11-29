@@ -105,7 +105,7 @@ test('网关不可达：结论点名 baseUrl，action 提示核对地址与网�
   const gatewayLine = lineOf(report.lines, '网关');
   assert.equal(gatewayLine.ok, 'fail');
   assert.ok(gatewayLine.action !== undefined);
-  assert.ok(gatewayLine.action.includes('http://gateway.example.invalid'));
+  assert.match(gatewayLine.action, /http:\/\/gateway\.example\.invalid/);
 });
 
 test('令牌读到了但探测报 no-token：结论是「不能用」，说明 authMode 可能不一致', () => {

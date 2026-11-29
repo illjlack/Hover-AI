@@ -528,10 +528,10 @@ test('纯函数：同样输入给同样输出（两次渲染深相等）', () =>
 /* 4. 命令链接与参数编码                                                */
 /* ------------------------------------------------------------------ */
 
-test('ALLOWED_COMMANDS：恰好 6 条，全是 hoverAi.*，不含 vscode.* / workbench.* / editor.*', () => {
-  assert.equal(ALLOWED_COMMANDS.length, 6);
+test('ALLOWED_COMMANDS：只放行指定的 Hover AI 命令', () => {
   assert.deepEqual([...ALLOWED_COMMANDS].sort(), [
     'hoverAi.askAbout',
+    'hoverAi.configureConnection',
     'hoverAi.explainDeeper',
     'hoverAi.openPanel',
     'hoverAi.retryThis',

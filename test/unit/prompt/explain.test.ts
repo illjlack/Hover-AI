@@ -16,10 +16,9 @@ import { createHash } from 'node:crypto';
 
 import {
   buildExplainPrompt,
-  P0_PREFIX_TEXT,
-  PROJECT_BRIEF_TEXT,
   TEMPLATES,
 } from '../../../src/core/prompt/explain.ts';
+import { P0_PREFIX_TEXT, PROJECT_BRIEF_TEXT } from '../../../src/core/prompt/project-profile.ts';
 import { countChineseChars } from '../../../src/core/llm/tokens.ts';
 import type { SymbolContext } from '../../../src/core/types.ts';
 
@@ -255,7 +254,7 @@ test('system: 含 P0 的输出纪律特征串', () => {
 test('system: P0 在项目简报之前（顺序）', () => {
   // 顺序错了前缀缓存也会命中（内容一样只是位置不同），但 P0 的"纪律优先于背景"
   // 这层语义就没了。两边都断言位置，防的是"拼反了"。
-  const { system } = buildExplainPrompt('L1', makeCtx(), '（本次无）');
+  const { system } = buildExplainPrompt('L1', makeCtx(), '（本次无）', 'openharmony');
   const p0At = system.indexOf('【输出纪律（违反任意一条，输出即判为失败）】');
   const briefAt = system.indexOf('【项目背景（稳定事实，不必质疑）】');
   assert.ok(p0At >= 0, 'system 缺 P0');
@@ -265,8 +264,14 @@ test('system: P0 在项目简报之前（顺序）', () => {
 
 test('system: 两段之间恰好一个空行', () => {
   // 多一个空行会让每次请求多 1 个字符；前后缀缓存吃的是逐字前缀，稳定性比美观重要。
-  const { system } = buildExplainPrompt('L0', makeCtx(), '（本次无）');
+  const { system } = buildExplainPrompt('L0', makeCtx(), '（本次无）', 'openharmony');
   assert.equal(system, `${P0_PREFIX_TEXT}\n\n${PROJECT_BRIEF_TEXT}`);
+});
+
+test('system: 默认按通用项目解释，不附 OpenHarmony 项目假设', () => {
+  const { system } = buildExplainPrompt('L0', makeCtx(), '');
+  assert.match(system, /根据提供的源代码/);
+  assert.doesNotMatch(system, /OpenHarmony|Rosen|GN 构建/);
 });
 
 test('system: 项目简报里没有残留的 {{}} 占位符', () => {

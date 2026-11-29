@@ -218,10 +218,10 @@ test('S2：timeoutMessage 只含「正在生成」类合规措辞，不含「正
   assert.doesNotMatch(msg, /Loading/i);
 });
 
-test('S2：timeoutViewModel 用 kind=offline 与 retryThis 链接', () => {
+test('S2：悬停超时后还能重试或继续查 C++ 调用关系', () => {
   const vm = timeoutViewModel(ref);
   assert.equal(vm.kind, 'offline');
-  assert.deepEqual(vm.links.map((l) => l.command), ['hoverAi.retryThis']);
+  assert.deepEqual(vm.links.map((l) => l.command), ['hoverAi.retryThis', 'hoverAi.showRelations']);
   assert.match(vm.l0 ?? '', /rs_main_thread\.cpp:268/);
 });
 
@@ -375,8 +375,13 @@ test('anchorKey LRU：重写同一 key 不被当成最旧淘汰', () => {
   assert.equal(lru.get('2'), undefined);
 });
 
-test('memoryKeyOf：路径 + 符号名', () => {
-  assert.equal(memoryKeyOf(ref), 'render_service/core/rs_main_thread.cpp#ConsumeFrozenSurfaceBuffers');
+test('memoryKeyOf：区分同名位置、源码版本、文件 URI 和解释配置', () => {
+  const original = memoryKeyOf(ref);
+  assert.notEqual(memoryKeyOf({ ...ref, line: ref.line + 1 }), original);
+  assert.notEqual(memoryKeyOf({ ...ref, character: ref.character + 1 }), original);
+  assert.notEqual(memoryKeyOf({ ...ref, documentVersion: ref.documentVersion + 1 }), original);
+  assert.notEqual(memoryKeyOf({ ...ref, documentUri: 'file:///other/main.cpp' }), original);
+  assert.notEqual(memoryKeyOf({ ...ref, cacheScope: 'openharmony' }), original);
 });
 
 /* ------------------------------------------------------------------ */
@@ -471,7 +476,7 @@ test('编排：超时 → 自包含短块（kind=offline），带符号名与位
   assert.equal(out.vm.kind, 'offline');
   assert.match(out.vm.l0 ?? '', /ConsumeFrozenSurfaceBuffers/);
   assert.match(out.vm.l0 ?? '', /rs_main_thread\.cpp:268/);
-  assert.deepEqual(out.vm.links.map((l) => l.command), ['hoverAi.retryThis']);
+  assert.deepEqual(out.vm.links.map((l) => l.command), ['hoverAi.retryThis', 'hoverAi.showRelations']);
 });
 
 test('编排：网关异常 → 降级为离线提示块，不抛栈', async () => {
@@ -530,7 +535,7 @@ test('编排：额度用完 → 额度卡片（可读提示 + 打开面板链接
   assert.equal(called, 0, '额度用完绝不能打网关');
 });
 
-test('编排：无令牌 → 未配置令牌块 + setToken 链接，不发起请求', async () => {
+test('编排：无令牌 → 未配置 AI 连接块和配置链接，不发起请求', async () => {
   let called = 0;
   const deps = makeDeps({
     hasToken: () => false,
@@ -542,8 +547,8 @@ test('编排：无令牌 → 未配置令牌块 + setToken 链接，不发起请
   const out = await resolveContentHover(ref, deps, new AbortController().signal);
   assert.ok(out !== null);
   assert.equal(out.vm.kind, 'offline');
-  assert.match(out.vm.l0 ?? '', /尚未配置网关令牌/);
-  assert.deepEqual(out.vm.links.map((l) => l.command), ['hoverAi.setToken']);
+  assert.match(out.vm.l0 ?? '', /尚未配置 AI 连接/);
+  assert.deepEqual(out.vm.links.map((l) => l.command), ['hoverAi.configureConnection', 'hoverAi.showRelations']);
   assert.equal(called, 0);
 });
 

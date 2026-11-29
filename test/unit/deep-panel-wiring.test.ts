@@ -418,12 +418,12 @@ test('createDeepLayerRequester：读不到源码 → failed（message 非空，�
   assert.equal(called, false, '读不到源码时不应调用 explainDeep');
 });
 
-test('createDeepLayerRequester：没有令牌 → failed 且提示去设置令牌', async () => {
+test('createDeepLayerRequester：没有令牌 → failed 且提示配置 AI 连接', async () => {
   const { createDeepLayerRequester } = await adaptersPromise;
   const { deps } = makeDeps({ getToken: async () => null });
   const state = await createDeepLayerRequester(deps as never)(makeSymbol(), 'L3', new AbortController().signal);
   assert.equal(state.kind, 'failed');
-  if (state.kind === 'failed') assert.match(state.message, /令牌/);
+  if (state.kind === 'failed') assert.match(state.message, /配置 AI 连接/);
 });
 
 test('createDeepLayerRequester：syntax 初始化失败 → failed，不冒泡、不 skeleton', async () => {

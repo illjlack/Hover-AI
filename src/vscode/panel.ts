@@ -20,6 +20,8 @@
 import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
+import type { CodeAnalysisInput, CodeAnalysisSections } from '../core/code-analysis.ts';
+import type { CallLocation, CallRelationships } from './call-hierarchy.ts';
 
 import {
   appendTurn,
@@ -36,6 +38,7 @@ import {
   type ChatTurn,
   type LayerState,
   type PanelInboundMessage,
+  type PanelDiffReview,
   type PanelLayer,
   type PanelOutboundMessage,
   type PanelState,
@@ -63,6 +66,12 @@ export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
  * 愿意等；hover 是鼠标悬停，必须快。改这里不影响 hover，反过来也一样。
  */
 const DEFAULT_PANEL_TIMEOUT_MS = 8000;
+const CODE_ANALYSIS_TIMEOUT_MS = 20_000;
+
+interface DiffReviewHandlers {
+  explain(id: string, signal: AbortSignal): Promise<CodeAnalysisSections>;
+  reveal(id: string): Promise<void>;
+}
 
 /** 请求在途时刷新已用时长的间隔（只用于 8s 进度提示，不是超时判定）。 */
 const ELAPSED_TICK_MS = 500;
@@ -114,6 +123,8 @@ export interface PanelDeps {
   ) => Promise<string>;
   /** 定位到符号（`showTextDocument` + `revealRange(InCenter)`，03 §4.5） */
   locate: (symbol: PanelSymbol) => Promise<void>;
+  findCalls?: (symbol: PanelSymbol, signal: AbortSignal) => Promise<CallRelationships>;
+  revealCall?: (location: CallLocation, signal: AbortSignal) => Promise<void>;
   /** 写剪贴板 */
   copy: (text: string) => Promise<void>;
   /**
@@ -198,6 +209,13 @@ export class PanelController {
 
   /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
   private state: PanelState = initialState();
+  private diffReviewHandlers?: DiffReviewHandlers;
+  private diffRequests = new Map<string, AbortController>();
+  private codeAnalysisRequest?: AbortController;
+  private codeAnalysisSourceUris: readonly string[] = [];
+  private callRequest?: AbortController;
+  private callNavigation?: AbortController;
+  private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
   /** 已解析的 view；`undefined` 表示 webview 尚未创建或已 dispose。 */
   private view: vscode.WebviewView | undefined;
@@ -337,6 +355,7 @@ export class PanelController {
     opts: {
       preserveFocus: boolean;
       autoLayer?: PanelLayer;
+      showCallRelationships?: boolean;
       /** 预置问题（`core/prompt/presets.ts` 的 `generatePresets` 结果，≤3 条）。 */
       presets?: readonly string[];
       /** 展开后把焦点放进输入框（`askAbout` 用；其它入口不抢焦点）。 */
@@ -344,16 +363,26 @@ export class PanelController {
     }
   ): Promise<void> {
     if (this.disposed) return;
+    this.clearDiffReview(false);
+    this.resetCodeAnalysis();
 
-    const previousSymbolId = this.state.symbol === null ? null : this.state.symbol.symbolId;
+    const previousSymbol = this.state.symbol;
+    const previousSymbolId = previousSymbol?.symbolId ?? null;
+    const revisionChanged = previousSymbolId === symbol.symbolId && (
+      this.state.needsRefresh || previousSymbol?.documentRevision !== symbol.documentRevision
+    );
     this.state = switchSymbol(this.state, symbol);
+    if (revisionChanged) {
+      this.state = { ...this.state, needsRefresh: false, layers: initialState().layers };
+    }
     // 缺陷 1：切符号必须 abort 旧符号的全部在途请求。
     //
     // 仅在 `symbolId` 真的变化时才做：`switchSymbol` 对同一 `symbolId` 只更新元数据
     // （`panel-model.ts:161`），此时旧请求的结论对新状态仍然有效，abort 掉会让
     // 「悬停同一符号不同行」这种常见操作平白多一次重请求。唯一判据是
     // `PanelSymbol.symbolId`——任务要求里唯一可靠的符号身份，不做别的推断。
-    if (previousSymbolId !== symbol.symbolId) {
+    if (previousSymbolId !== symbol.symbolId || revisionChanged) {
+      this.resetCalls();
       const aborted = this.abortSymbolRequests(previousSymbolId);
       if (aborted > 0) {
         this.deps.log('panel.symbolSwitched.abort', { from: previousSymbolId, aborted });
@@ -383,12 +412,7 @@ export class PanelController {
     // 从未解析过 view 时用 `<viewId>.focus` 触发 VS Code 解析 provider；解析是同步的，
     // 但 ready 握手仍是异步的，所以后续数据走 pendingState。
     if (this.view === undefined) {
-      try {
-        await vscode.commands.executeCommand(`${this.viewType}.focus`);
-      } catch (err) {
-        // 该命令在 VS Code 1.96 可用；万一不可用只记日志，不打扰用户。
-        this.deps.log('panel.focusCommandFailed', { error: errorText(err) });
-      }
+      await this.focusView();
     }
 
     this.reveal(opts.preserveFocus);
@@ -404,6 +428,218 @@ export class PanelController {
     if (opts.autoLayer !== undefined) {
       await this.requestLayer(opts.autoLayer);
     }
+    if (opts.showCallRelationships === true && this.state.symbol === symbol) await this.loadCalls();
+  }
+
+  async showCodeAnalysis(
+    input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'>,
+    sourceUris: readonly string[],
+    explain: (signal: AbortSignal) => Promise<CodeAnalysisSections>,
+  ): Promise<void> {
+    if (this.disposed) return;
+    this.clearDiffReview(false);
+    this.resetCodeAnalysis();
+    this.resetCalls();
+    this.abortSymbolRequests(this.state.symbol?.symbolId ?? null);
+    this.pendingFocusInput = false;
+    const controller = new AbortController();
+    this.codeAnalysisRequest = controller;
+    this.codeAnalysisSourceUris = sourceUris;
+    this.state = { ...this.state, codeAnalysis: { ...input, status: 'loading' } };
+    if (this.view === undefined) await this.focusView();
+    if (this.codeAnalysisRequest !== controller) return;
+    this.reveal(false);
+    this.pushState();
+    try {
+      const sections = await this.withTimeout(explain(controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      if (this.codeAnalysisRequest === controller) {
+        this.state = { ...this.state, codeAnalysis: { ...input, status: 'ready', sections } };
+      }
+    } catch (err) {
+      if (this.codeAnalysisRequest === controller) {
+        this.state = { ...this.state, codeAnalysis: { ...input, status: 'failed', message: this.failureMessage(err) } };
+      }
+    } finally {
+      if (this.codeAnalysisRequest === controller) {
+        this.codeAnalysisRequest = undefined;
+        this.pushState();
+      }
+    }
+  }
+
+  async showDiffReview(
+    review: PanelDiffReview,
+    handlers: DiffReviewHandlers,
+  ): Promise<void> {
+    if (this.disposed) return;
+    this.clearDiffReview(false);
+    this.resetCodeAnalysis();
+    this.resetCalls();
+    this.abortSymbolRequests(this.state.symbol?.symbolId ?? null);
+    this.pendingFocusInput = false;
+    this.diffReviewHandlers = handlers;
+    this.state = { ...this.state, diffReview: review };
+    if (this.view === undefined) await this.focusView();
+    if (this.diffReviewHandlers !== handlers) return;
+    this.reveal(true);
+    this.pushState();
+  }
+
+  clearDiffReview(push = true): void {
+    for (const task of this.diffRequests.values()) task.abort();
+    this.diffRequests.clear();
+    this.diffReviewHandlers = undefined;
+    if (this.state.diffReview === undefined) return;
+    this.state = { ...this.state, diffReview: undefined };
+    if (push) this.pushState();
+  }
+
+  focusDiffBlock(id: string | undefined): void {
+    const review = this.state.diffReview;
+    if (review === undefined || review.activeId === id) return;
+    this.state = { ...this.state, diffReview: { ...review, activeId: id } };
+    this.pushState();
+  }
+
+  private async explainDiffBlock(id: string): Promise<void> {
+    const initial = this.state.diffReview?.blocks.find((block) => block.id === id);
+    const handlers = this.diffReviewHandlers;
+    if (handlers === undefined || initial === undefined || (initial.status !== 'unmatched' && initial.status !== 'failed')) return;
+
+    const controller = new AbortController();
+    const update = (block: PanelDiffReview['blocks'][number]) => {
+      const review = this.state.diffReview;
+      if (review === undefined || this.diffRequests.get(id) !== controller) return;
+      this.state = { ...this.state, diffReview: { ...review, blocks: review.blocks.map((entry) => entry.id === id ? block : entry) } };
+      this.pushState();
+    };
+    this.diffRequests.set(id, controller);
+    update({ ...initial, status: 'loading' });
+    try {
+      const sections = await this.withTimeout(handlers.explain(id, controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      update({ ...initial, status: 'ready', source: 'generated', sections });
+    } catch (err) {
+      update({ ...initial, status: 'failed', message: this.failureMessage(err) });
+    } finally {
+      if (this.diffRequests.get(id) === controller) this.diffRequests.delete(id);
+    }
+  }
+
+  private async jumpToDiffBlock(id: string): Promise<void> {
+    if (!this.state.diffReview?.blocks.some((block) => block.id === id)) return;
+    try {
+      await this.diffReviewHandlers?.reveal(id);
+    } catch (err) {
+      this.notifyUser(`定位改动失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  private async focusView(): Promise<void> {
+    try {
+      await vscode.commands.executeCommand(`${this.viewType}.focus`);
+    } catch (err) {
+      this.deps.log('panel.focusCommandFailed', { error: errorText(err) });
+    }
+  }
+
+  private resetCodeAnalysis(): void {
+    this.codeAnalysisRequest?.abort();
+    this.codeAnalysisRequest = undefined;
+    this.codeAnalysisSourceUris = [];
+    if (this.state.codeAnalysis !== undefined) this.state = { ...this.state, codeAnalysis: undefined };
+  }
+
+  invalidateCodeAnalysis(documentUri: string): void {
+    if (!this.codeAnalysisSourceUris.includes(documentUri)) return;
+    this.endCodeAnalysis('源码已变更，请重新解释选区或差异。');
+  }
+
+  private endCodeAnalysis(message: string): void {
+    const review = this.state.codeAnalysis;
+    if (review === undefined) return;
+    this.resetCodeAnalysis();
+    this.state = { ...this.state, codeAnalysis: { kind: review.kind, subtitle: review.subtitle, status: 'failed', message } };
+    this.pushState();
+  }
+
+  private resetCalls(): void {
+    this.callRequest?.abort();
+    this.callRequest = undefined;
+    this.callNavigation?.abort();
+    this.callNavigation = undefined;
+    this.callLocations = new Map();
+    if (this.state.incomingCalls !== undefined || this.state.outgoingCalls !== undefined) {
+      this.state = { ...this.state, incomingCalls: undefined, outgoingCalls: undefined };
+    }
+  }
+
+  /** The webview holds only opaque IDs. Paths and ranges stay in the extension host. */
+  private async loadCalls(): Promise<void> {
+    const { symbol, needsRefresh } = this.state;
+    if (symbol === null || this.disposed || needsRefresh || this.state.codeAnalysis !== undefined || this.deps.findCalls === undefined) return;
+    this.resetCalls();
+    const controller = new AbortController();
+    this.callRequest = controller;
+    this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' } };
+    this.pushState();
+    try {
+      const result = await this.withTimeout(this.deps.findCalls(symbol, controller.signal), controller);
+      if (this.callRequest !== controller) return;
+      this.callLocations = result.locations;
+      this.state = { ...this.state, incomingCalls: result.incoming, outgoingCalls: result.outgoing };
+      this.deps.log('panel.calls.loaded', { count: this.callLocations.size });
+    } catch (err) {
+      if (this.callRequest !== controller) return;
+      this.deps.log('panel.calls.failed', { error: errorText(err) });
+      const message = { kind: 'message', message: '调用关系查询失败或超时，请等待 C++ 索引后刷新。' } as const;
+      this.state = { ...this.state, incomingCalls: message, outgoingCalls: message };
+    } finally {
+      if (this.callRequest === controller) {
+        this.callRequest = undefined;
+        this.pushState();
+      }
+    }
+  }
+
+  private async jumpToCall(id: string): Promise<void> {
+    const location = this.callLocations.get(id);
+    if (location === undefined || this.deps.revealCall === undefined) return;
+    this.callNavigation?.abort();
+    const controller = new AbortController();
+    this.callNavigation = controller;
+    try {
+      await this.withTimeout(this.deps.revealCall(location, controller.signal), controller);
+      if (this.callNavigation === controller) this.deps.log('panel.calls.jump', { kind: location.definition ? 'definition' : 'site' });
+    } catch (err) {
+      if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
+    } finally {
+      if (this.callNavigation === controller) this.callNavigation = undefined;
+    }
+  }
+
+  invalidateCallLocations(documentUri: string): void {
+    if (![...this.callLocations.values()].some(({ uri, definition }) =>
+      uri.toString() === documentUri || definition?.target.uri.toString() === documentUri)) return;
+    this.resetCalls();
+    const message = { kind: 'message', message: '调用文件已变更，请刷新调用关系。' } as const;
+    this.state = { ...this.state, incomingCalls: message, outgoingCalls: message };
+    this.pushState();
+  }
+
+  /** 答案绑定到请求时的源码，编辑后要求用户重新选中符号。 */
+  invalidateExplanation(documentUri?: string): void {
+    const symbol = this.state.symbol;
+    if (symbol === null || (documentUri !== undefined && symbol.documentUri !== documentUri)) return;
+    if (this.state.needsRefresh && (documentUri === undefined || symbol.bodyHash === null)) return;
+    this.abortSymbolRequests(symbol.symbolId);
+    if (documentUri !== undefined) this.resetCalls();
+    this.state = {
+      ...this.state,
+      symbol: documentUri === undefined ? symbol : { ...symbol, bodyHash: null },
+      layers: initialState().layers,
+      needsRefresh: true,
+    };
+    this.pushState();
   }
 
   /** `hoverAi.retryThis` / 面板「重试」：重新请求某层。 */
@@ -436,6 +672,9 @@ export class PanelController {
     if (this.disposed) return;
     this.disposed = true;
 
+    this.clearDiffReview(false);
+    this.resetCodeAnalysis();
+    this.resetCalls();
     this.abortAll();
     this.stopElapsedTimer();
     this.disposeViewListeners();
@@ -475,6 +714,20 @@ export class PanelController {
 
   /** 消息分发。异步动作一律 `void` 调用，避免未处理的 rejection。 */
   private dispatch(message: PanelInboundMessage): void {
+    if (this.state.diffReview !== undefined && message.type !== 'ready') {
+      if (message.type === 'close-diff-review') this.clearDiffReview();
+      if (message.type === 'jump-to-diff-block') void this.jumpToDiffBlock(message.id);
+      if (message.type === 'explain-diff-block') void this.explainDiffBlock(message.id);
+      return;
+    }
+    if (this.state.codeAnalysis !== undefined && message.type !== 'ready') {
+      if (message.type === 'close-code-analysis') {
+        this.resetCodeAnalysis();
+        this.pushState();
+      }
+      if (message.type === 'stop') this.endCodeAnalysis('已停止解释。');
+      return;
+    }
     switch (message.type) {
       case 'ready':
         this.onReady();
@@ -488,6 +741,12 @@ export class PanelController {
       case 'locate':
         void this.locate();
         return;
+      case 'refresh-calls':
+        void this.loadCalls();
+        return;
+      case 'jump-to-call':
+        void this.jumpToCall(message.id);
+        return;
       case 'copy':
         void this.copyAll();
         return;
@@ -496,6 +755,11 @@ export class PanelController {
         return;
       case 'stop':
         this.stopAll();
+        return;
+      case 'close-code-analysis':
+      case 'close-diff-review':
+      case 'jump-to-diff-block':
+      case 'explain-diff-block':
         return;
       case 'expand-archived':
         this.expandArchived(message.symbolId);
@@ -535,6 +799,7 @@ export class PanelController {
       return;
     }
     const previousSymbolId = this.state.symbol === null ? null : this.state.symbol.symbolId;
+    this.resetCalls();
     this.state = switchSymbol(this.state, entry.symbol);
     // 与 `showSymbol` 同一口径：展开归档也是一次切符号，旧符号的在途请求必须 abort，
     // 否则旧结果会在 `applyLayer` 处被符号校验拦下（内容不会错），但连接会白跑到底，
@@ -576,6 +841,7 @@ export class PanelController {
 
   /** 追问。带最近 2 轮上下文（03 §4.4 第 1556–1558 行）。 */
   private async ask(question: string): Promise<void> {
+    if (this.state.needsRefresh) return;
     const symbol = this.state.symbol;
     if (symbol === null) {
       this.deps.log('panel.ask.noSymbol', {});
@@ -588,7 +854,9 @@ export class PanelController {
 
     const controller = new AbortController();
     this.beginRequest(symbol.symbolId, 'followup', controller);
-    const history = recentTurnsForPrompt(this.state.turns);
+    const history = recentTurnsForPrompt(symbol.documentRevision === undefined
+      ? this.state.turns
+      : this.state.turns.filter((turn) => turn.bodyHash === symbol.bodyHash));
 
     try {
       const answer = await this.withTimeout(
@@ -599,7 +867,8 @@ export class PanelController {
       // 若直接 `appendTurn`，就会挂在**新符号**的对话里，比层内容串台更糟——
       // 用户会读到「关于 B 的一段 AI 回答」并且它来自对 A 的提问。追加前先比
       // `symbolId`，不匹配只记日志、丢弃（此时已 `abort`，这条路径只是兜底）。
-      if (this.state.symbol?.symbolId !== symbol.symbolId) {
+      if (this.state.symbol?.symbolId !== symbol.symbolId
+        || this.inFlight.get(channelKey(symbol.symbolId, 'followup'))?.controller !== controller) {
         this.deps.log('panel.followup.stale', { symbolId: symbol.symbolId });
         return;
       }
@@ -611,16 +880,19 @@ export class PanelController {
         bodyHash: symbol.bodyHash,
       });
     } catch (err) {
-      this.onRequestFailure(symbol.symbolId, 'followup', err);
+      if (this.inFlight.get(channelKey(symbol.symbolId, 'followup'))?.controller === controller) {
+        this.onRequestFailure(symbol.symbolId, 'followup', err);
+      }
     } finally {
       // 成功与否都走同一次 pushState，避免双推。
-      this.endRequest(symbol.symbolId, 'followup');
+      this.endRequest(symbol.symbolId, 'followup', controller);
       this.pushState();
     }
   }
 
   /** 重新请求某一层。 */
   private async requestLayer(layer: PanelLayer): Promise<void> {
+    if (this.state.needsRefresh || this.state.codeAnalysis !== undefined || this.state.diffReview !== undefined) return;
     const symbol = this.state.symbol;
     if (symbol === null) {
       this.deps.log('panel.layer.noSymbol', { layer });
@@ -654,11 +926,13 @@ export class PanelController {
       // **尽力而为**的——请求可能在 abort 到达前就已完成并入队 resolve，或者底层
       // 适配器并不检查 signal。没有这道校验，A 的 L0 文本会直接写进 B 的 `layers`，
       // 屏幕上就是「B 的标题 + A 的原文」，而且 `pushState` 之后无人能自愈。
-      this.applyLayer(symbol.symbolId, layer, result);
+      if (this.inFlight.get(key)?.controller === controller) this.applyLayer(symbol.symbolId, layer, result);
+      else this.deps.log('panel.layer.stale', { layer, symbolId: symbol.symbolId });
     } catch (err) {
-      this.onRequestFailure(symbol.symbolId, layer, err);
+      if (this.inFlight.get(key)?.controller === controller) this.onRequestFailure(symbol.symbolId, layer, err);
+      else this.deps.log('panel.request.stale', { key: layer, symbolId: symbol.symbolId });
     } finally {
-      this.endRequest(symbol.symbolId, layer);
+      this.endRequest(symbol.symbolId, layer, controller);
       this.pushState();
     }
   }
@@ -828,7 +1102,7 @@ export class PanelController {
    * 注意这里是 `panelTimeoutMs`（默认 8000），**不是** hover 的
    * `hardTimeoutMs=2500`；05 §M5 U14 明确两个数不能混。
    */
-  private async withTimeout<T>(promise: Promise<T>, controller: AbortController): Promise<T> {
+  private async withTimeout<T>(promise: Promise<T>, controller: AbortController, timeoutMs = this.timeoutMs): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     /**
      * 超时这一跳是否已经触发。**不能靠 `instanceof PanelTimeoutError` 判**：
@@ -847,14 +1121,14 @@ export class PanelController {
       timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
-        reject(new PanelTimeoutError(this.timeoutMs));
-      }, this.timeoutMs);
+        reject(new PanelTimeoutError(timeoutMs));
+      }, timeoutMs);
     });
     try {
       return await Promise.race([promise, timeout]);
     } catch (err) {
       // 以「本次是否超时」为准改写异常，保证用户看到的永远是超时文案。
-      if (timedOut) throw new PanelTimeoutError(this.timeoutMs);
+      if (timedOut) throw new PanelTimeoutError(timeoutMs);
       throw err;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
@@ -878,8 +1152,11 @@ export class PanelController {
   }
 
   /** 结束一条在途请求；全部结束后关忙闲计时并归零。 */
-  private endRequest(symbolId: string, channel: RequestChannel): void {
-    this.inFlight.delete(channelKey(symbolId, channel));
+  private endRequest(symbolId: string, channel: RequestChannel, controller: AbortController): void {
+    const key = channelKey(symbolId, channel);
+    const current = this.inFlight.get(key);
+    if (current !== undefined && current.controller !== controller) return;
+    this.inFlight.delete(key);
     if (this.inFlight.size > 0) return;
     this.stopElapsedTimer();
     this.busyStartedAt = undefined;

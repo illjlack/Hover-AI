@@ -119,10 +119,9 @@ test('hoverAi.diagnose：钩子未注入时写状态栏人话，不静默、不�
   assert.match(String(statuses[0]?.detail), /诊断/, '反馈里要说清楚是诊断没接上');
 });
 
-test('命令总表：11 条有 factory（M3 5 条 + M5 6 条），M4/M6b 的 7 条走桩', async () => {
+test('命令总表：符号讲解之外也注册选区和差异讲解', async () => {
   const { deps } = makeDeps({ withHook: false });
   const { registerCommands } = await commandsPromise;
   const disposables = registerCommands(deps as never);
-  // 18 条全部注册——不注册会让 VS Code 报 command not found。
-  assert.equal(disposables.length, 18, '18 条命令必须全部注册');
+  assert.equal(disposables.length, 23, '23 条命令必须全部注册');
 });

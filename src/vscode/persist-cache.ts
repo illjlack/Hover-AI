@@ -35,6 +35,7 @@ import type {
   SymbolRegistrar,
 } from '../core/cache/content-store.ts';
 import { langFromPath } from '../core/cache/key.ts';
+import { memoryKeyOf } from '../core/hover-state.ts';
 import {
   deleteExpired, evictIfOverSize, getFileByRelPath, migrate, openDatabase, upsertFile, upsertSymbol,
 } from '../core/cache/sqlite.ts';
@@ -63,6 +64,7 @@ import type { SymbolKind, SymbolRef } from '../core/types.ts';
  * 同口径）；调用方负责在 `codeBody === null` 时不构造画像（那时 key 本身不成立）。
  */
 export interface HoverContentProfile {
+  explanationIdentity?: string;
   relPath: string;
   name: string;
   /** 含自身的限定名；全局符号为 null（与 `explain.ts` 的 `qualName` 同口径）。 */
@@ -397,6 +399,7 @@ function toLookupInput(profile: HoverContentProfile, layer: 0 | 1): ContentLooku
     body: profile.body,
     glossaryVersion: profile.glossaryVersion,
     projectCtxVersion: profile.projectCtxVersion,
+    explanationIdentity: profile.explanationIdentity,
   };
 }
 
@@ -674,7 +677,8 @@ export interface ProfileBuilderOptions {
   syntax(): Promise<SyntaxHandle | null>;
   /** 取源码（生产为 `adapters.ts` 的 `resolveDocumentText`）。 */
   source(ref: SymbolRef): Promise<string | null>;
-  glossary: readonly GlossaryEntry[];
+  glossary: readonly GlossaryEntry[] | ((ref: SymbolRef) => readonly GlossaryEntry[]);
+  tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined;
   /**
    * tags 索引，**可选**。必须与 `explain()` 路径拿到的 `tagIndex` 是同一个句柄：
    * 它决定 `callers`/`callees` 两段 prompt，画像抽取与 `explain()` 抽取必须一致，
@@ -698,13 +702,7 @@ export interface ProfileBuilderOptions {
  * 无用的侧路缓存。
  */
 export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileOf {
-  let versions: { glossary: number; projectCtx: number } | null = null;
-  const versionsOf = (): { glossary: number; projectCtx: number } => {
-    // 与 `adapters.ts` 的 `glossaryDeps` 同口径：版本号由术语表内容派生，进程内不变，
-    // 算一次即可（`PROJECT_CTX_VERSION` 是常量）。
-    versions ??= { glossary: glossaryVersion([...opts.glossary]), projectCtx: PROJECT_CTX_VERSION };
-    return versions;
-  };
+  const glossaryVersions = new WeakMap<readonly GlossaryEntry[], number>();
 
   return async (ref: SymbolRef, detail: 'brief' | 'full'): Promise<HoverProfileResult> => {
     const lang = langFromPath(ref.relPath);
@@ -714,6 +712,7 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
     if (source === null) return { profile: null, pre: null };
     const syntax = await opts.syntax();
     if (syntax === null) return { profile: null, pre: null };
+    const tagIndex = opts.tagIndexFor?.(ref) ?? opts.tagIndex;
 
     let ctx;
     try {
@@ -725,7 +724,8 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
         detail,
         syntax,
         word: ref.word,
-        ...(opts.tagIndex !== undefined ? { index: { tagIndex: opts.tagIndex } } : {}),
+        ...(ref.documentUri !== undefined ? { character: ref.character } : {}),
+        ...(tagIndex !== undefined ? { index: { tagIndex } } : {}),
       });
     } catch (err) {
       // 抽取异常在 `extract()` 里就是网关路径的失败点；这里只记录，按「无画像」处理，
@@ -739,7 +739,9 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
     }
     if (ctx === null || ctx.codeBody === null) return { profile: null, pre: null };
 
-    const { glossary: glossaryV, projectCtx } = versionsOf();
+    const glossary = typeof opts.glossary === 'function' ? opts.glossary(ref) : opts.glossary;
+    const glossaryV = glossaryVersions.get(glossary) ?? glossaryVersion([...glossary]);
+    glossaryVersions.set(glossary, glossaryV);
     const profile: HoverContentProfile = {
       relPath: ctx.relPath,
       name: ctx.name,
@@ -751,12 +753,15 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
       kind: ctx.kind,
       line: ref.line,
       glossaryVersion: glossaryV,
-      projectCtxVersion: projectCtx,
+      projectCtxVersion: PROJECT_CTX_VERSION,
+      ...(ref.documentUri === undefined ? {} : {
+        explanationIdentity: memoryKeyOf(ref),
+      }),
     };
     // 画像与预抽取是同一次 `extractSymbol` 的两个用途；这里把同一份 ctx 一起带出，
     // 供缓存未命中时 `explain()` 复用。`tagIndexPath` 记录本次抽取所用索引的身份
     // （`opts.tagIndex` 缺省时为 null），供 `isReusableContext` 与 `explain()` 侧比对。
-    return { profile, pre: { ctx, tagIndexPath: opts.tagIndex?.tagsPath ?? null } };
+    return { profile, pre: { ctx, tagIndexPath: tagIndex?.tagsPath ?? null } };
   };
 }
 

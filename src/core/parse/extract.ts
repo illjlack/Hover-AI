@@ -1525,6 +1525,7 @@ export function extractSymbol(
     detail: 'brief' | 'full';
     syntax: SyntaxHandle;
     word?: string | null;
+    character?: number;
     /** 可选索引依赖；缺省时调用关系保持改造前的值（见类型说明）。 */
     index?: ExtractIndexDeps;
   },
@@ -1589,10 +1590,11 @@ function buildCppContext(
   opts: {
     detail: 'brief' | 'full';
     word?: string | null;
+    character?: number;
     index?: ExtractIndexDeps;
   },
 ): SymbolContext | null {
-  const raw = findSymbolAt(root, source, line);
+  const raw = findSymbolAt(root, source, line, opts.character);
   if (raw === null) return null;
 
   // `opts.word` 在 M1 不参与定位：悬停入口的语义是"光标所在的最内层具名符号"，

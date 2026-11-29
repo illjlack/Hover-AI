@@ -19,24 +19,54 @@
 
 import * as vscode from 'vscode';
 
-import { DEFAULT_CONFIG } from '../core/config.ts';
+import { DEFAULT_CONFIG, DEFAULT_OPENAI_MODEL, openAiRuntime } from '../core/config.ts';
+import type { ProjectProfile } from '../core/prompt/project-profile.ts';
 import type { ClampNotice, HoverSettings, RuntimeConfig } from '../core/config.ts';
 import type { LayerName } from '../core/llm/schema.ts';
 import { readHoverSettings, toRuntimeConfig } from './settings.ts';
 
 /** SecretStorage 里存放网关令牌的键。`hoverAi.setToken` 与网关探测共用。 */
 export const TOKEN_SECRET_KEY = 'hoverAi.token';
+export const OPENAI_SECRET_KEY = 'hoverAi.openaiApiKey';
+export const CONNECTION_STATE_KEY = 'hoverAi.connectionProvider';
+export const OPENAI_MODEL_STATE_KEY = 'hoverAi.openAiModelSelection';
+export type ConnectionProvider = 'gateway' | 'openai';
+
+export interface OpenAiModelSelection {
+  model: string;
+  userSetting: string;
+}
+
+export function projectProfileOf(uri?: vscode.Uri): ProjectProfile {
+  return vscode.workspace.getConfiguration('hoverAi', uri).get('projectProfile') === 'openharmony'
+    ? 'openharmony'
+    : 'general';
+}
+
+export function explanationScope(runtime: RuntimeConfig, profile: ProjectProfile): string {
+  return JSON.stringify([profile, runtime.provider ?? 'gateway', runtime.baseUrl, runtime.model]);
+}
+
+function readUserSetting(cfg: vscode.WorkspaceConfiguration, key: 'provider' | 'openAiModel'): unknown {
+  return typeof cfg.inspect === 'function' ? cfg.inspect(key)?.globalValue : cfg.get(key);
+}
+
+export function readOpenAiModel(cfg: vscode.WorkspaceConfiguration, selection?: OpenAiModelSelection): string {
+  const model = readUserSetting(cfg, 'openAiModel');
+  const userSetting = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_OPENAI_MODEL;
+  return selection?.userSetting === userSetting ? selection.model : userSetting;
+}
 
 /**
  * 一次读到的 `hoverAi.*` 全量快照。
  *
- * 22 个键与 `package.json` 的 `contributes.configuration.properties` 一一对应
- * （03 §7.3 的硬计数）：`HoverSettings` 的 18 个标量 + 下面显式列出的 4 个。
+ * 通用设置来自 `HoverSettings` 和下列字段。连接选择与 OpenAI 模型体现在 runtime。
  * 任何一个键改名都要三处一起改（`package.json`、这里、`core/config.ts` 的范围表）。
  *
  * `notices` 与 `runtime` 是读取的副产物，不是配置项本身。
  */
 export interface HoverAiConfigSnapshot extends HoverSettings {
+  openAiModel: string;
   /** 01 §2.0 的按层输出上限；object 型设置项，默认值见 `05 §2.2`。 */
   layerMaxTokens: Record<LayerName, number>;
   noteAutosaveDebounceMs: number;
@@ -167,7 +197,7 @@ function readExportDir(cfg: vscode.WorkspaceConfiguration, notices: ClampNotice[
  * `readHoverSettings` 只读「用户没设置就交 undefined」，默认值与 notice 语义都在 core；
  * 本函数负责把剩下 4 项补上，并把两份 notice 拼成一个可直接显示的字符串数组。
  */
-export function readVscodeConfig(): HoverAiConfigSnapshot {
+export function readVscodeConfig(provider?: ConnectionProvider, modelSelection?: OpenAiModelSelection): HoverAiConfigSnapshot {
   const cfg = vscode.workspace.getConfiguration('hoverAi');
 
   const { settings, notices } = readHoverSettings(cfg);
@@ -175,9 +205,18 @@ export function readVscodeConfig(): HoverAiConfigSnapshot {
   const noteAutosaveDebounceMs = readNumber(cfg, 'noteAutosaveDebounceMs', 800, notices);
   const noteMaxChars = readNumber(cfg, 'noteMaxChars', 20_000, notices);
   const noteExportDir = readExportDir(cfg, notices);
+  const gatewayRuntime = { ...toRuntimeConfig(settings), layerMaxTokens };
+  const openAiModel = readOpenAiModel(cfg, modelSelection);
+  const runtime = (provider ?? readUserSetting(cfg, 'provider')) === 'openai'
+    ? openAiRuntime(gatewayRuntime, openAiModel)
+    : gatewayRuntime;
 
   return {
     ...settings,
+    openAiModel,
+    baseUrl: runtime.baseUrl,
+    model: runtime.model,
+    authMode: runtime.provider === 'openai' ? 'secretStorage' : settings.authMode,
     layerMaxTokens,
     noteAutosaveDebounceMs,
     noteMaxChars,
@@ -186,6 +225,6 @@ export function readVscodeConfig(): HoverAiConfigSnapshot {
     noticeDetails: notices,
     // `toRuntimeConfig` 只映射四项；layerMaxTokens 走用户覆盖值，其余字段保持
     // DEFAULT_CONFIG（timeoutMs 是传输层 20s，悬停的 2.5s 上限由 hardTimeoutMs 管）。
-    runtime: { ...toRuntimeConfig(settings), layerMaxTokens },
+    runtime,
   };
 }

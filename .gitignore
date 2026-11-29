@@ -53,3 +53,7 @@ token
 *.token
 *.secret
 config.json
+
+# 本地凭据文件
+api-key.txt
+*.pem

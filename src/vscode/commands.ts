@@ -1,9 +1,8 @@
 /**
- * 18 条命令的注册（03 §3.4 的「命令总表」；05 §2.2 的 `contributes.commands`）。
+ * 扩展命令的注册（`package.json` 的 `contributes.commands`）。
  *
  * M3 的现实：**18 条必须全部 `registerCommand`**（03 §3.4 的原话）。
- * 当前实装 11 条：M3 的 5 条（`explainSymbol` / `setToken` / `clearCache` / `showLog` /
- * `retryThis`）与 M5 的 6 条（5 条面板命令 + `diagnose`）。
+ * 当前实装 13 条，包括连接配置、OpenAI 模型选择、悬停、诊断与面板操作。
  * 未实装的 7 条（M4 的 `cacheStats` / `warmFile` / `warmFolder` / `rebuildIndex`，
  * M6b 的 `editNote` / `searchNotes` / `exportNotes`）。**不能静默什么都不做**——用户从命令面板
  * 点下去，必须看到「这条命令存在，但还没到提供它的里程碑」。所以统一走
@@ -21,15 +20,20 @@ import * as vscode from 'vscode';
 
 import { bodyHash, langFromPath } from '../core/cache/key.ts';
 import { describeAnchor, isBlankToken } from '../core/command-text.ts';
+import type { CodeAnalysisKind } from '../core/code-analysis.ts';
+import { openAiRuntime } from '../core/config.ts';
 import { parseHoverLinkSymbol } from '../core/hover-state.ts';
 import type { HoverLinkSymbol } from '../core/hover-state.ts';
+import { listModels, verifyOpenAiConnection } from '../core/llm/client.ts';
+import { GatewayError } from '../core/llm/errors.ts';
 import type { Logger } from '../core/log.ts';
 import { layerStateForUnsupported, panelSymbolOfRef } from '../core/panel-model.ts';
 import type { PanelSymbol } from '../core/panel-model.ts';
-import { buildAnchor, panelSymbolOf, relativePathOf, WORD_PATTERN } from './adapters.ts';
+import { buildAnchor, documentRevisionOf, findOpenDocument, panelSymbolOf, relativePathOf, WORD_PATTERN } from './adapters.ts';
 import type { AnchorInDocument } from './adapters.ts';
-import { TOKEN_SECRET_KEY } from './config.ts';
-import type { HoverAiConfigSnapshot } from './config.ts';
+import { OPENAI_SECRET_KEY, readOpenAiModel, TOKEN_SECRET_KEY } from './config.ts';
+import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './config.ts';
+import { readHoverSettings } from './settings.ts';
 import type { StatusBar } from './statusbar.ts';
 
 /** 命令的处理函数。VS Code 的回调对参数没有类型约束，这里统一收敛成 unknown[]。 */
@@ -51,6 +55,10 @@ export interface CommandDeps {
    * 用户在设置里改了值再点命令，不会拿到激活那一刻的旧快照。
    */
   getConfig(): HoverAiConfigSnapshot;
+  selectConnection(provider: ConnectionProvider): Promise<void>;
+  selectOpenAiModel(selection: OpenAiModelSelection, validatedKey: string): Promise<void>;
+  analyzeCode(kind: CodeAnalysisKind): Promise<void>;
+  enableDiffNotes(): Promise<void>;
   logger: Logger;
   /**
    * 状态栏。03 §3.4 要求「命令面板入口必须给反馈」（例如 `retryThis` 在没有可重试
@@ -188,6 +196,11 @@ export function notYetAvailable(title: string, milestone: Milestone): CommandHan
  */
 type M3CommandId =
   | 'hoverAi.explainSymbol'
+  | 'hoverAi.explainSelection'
+  | 'hoverAi.explainDiff'
+  | 'hoverAi.enableCodexDiffNotes'
+  | 'hoverAi.selectOpenAiModel'
+  | 'hoverAi.configureConnection'
   | 'hoverAi.setToken'
   | 'hoverAi.clearCache'
   | 'hoverAi.showLog'
@@ -351,19 +364,6 @@ function languageIdOf(document: vscode.TextDocument | null, relPath: string): st
  * 在已打开的文档里按 `relPath` 找一个 `TextDocument`（用于悬停链接路径算 bodyHash）。
  * 找不到 / `workspace.textDocuments` 不可用时返回 `null`。
  */
-function findOpenDocument(relPath: string): vscode.TextDocument | null {
-  try {
-    const documents = vscode.workspace.textDocuments;
-    if (!Array.isArray(documents)) return null;
-    for (const document of documents) {
-      if (relativePathOf(document.uri) === relPath) return document;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function cursorAnchorDetailed(): DetailedAnchorResult {
   const editor = vscode.window.activeTextEditor;
   if (editor === undefined) return { kind: 'no-editor' };
@@ -380,7 +380,7 @@ function cursorAnchorDetailed(): DetailedAnchorResult {
   // 不改变 `symbolId`（身份只看路径与名字，03 §4.4）。
   const symbol: PanelSymbol = {
     ...base,
-    bodyHash: bodyHashAtLine(document, position.line),
+    bodyHash: built.ref.documentRevision ?? bodyHashAtLine(document, position.line),
     languageId: languageIdOf(document, built.ref.relPath),
   };
 
@@ -403,7 +403,180 @@ function cursorAnchorDetailed(): DetailedAnchorResult {
  *   超时都在那条路径上）。命令只负责「定位锚点 + 触发一次 hover」，不造第二套口径，
  *   也就不会为同一次解释付两遍钱。
  */
+function promptGatewayToken(): Thenable<string | undefined> {
+  return vscode.window.showInputBox({
+    password: true,
+    title: 'Hover AI 网关令牌',
+    prompt: '令牌保存在编辑器的加密存储（SecretStorage）里。',
+    ignoreFocusOut: true,
+    placeHolder: '粘贴令牌后回车',
+  });
+}
+
 const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHandler>> = {
+  'hoverAi.explainSelection': (deps) => () => deps.analyzeCode('selection'),
+  'hoverAi.explainDiff': (deps) => () => deps.analyzeCode('diff'),
+  'hoverAi.enableCodexDiffNotes': (deps) => {
+    let installing = false;
+    return async () => {
+      if (installing) return;
+      installing = true;
+      try {
+        await deps.enableDiffNotes();
+      } finally {
+        installing = false;
+      }
+    };
+  },
+  'hoverAi.configureConnection': (deps) => {
+    let configuring = false;
+    return async () => {
+      if (configuring) return;
+      configuring = true;
+      let stage = 'read';
+      let failureMessage = '无法读取已保存的 AI 连接，请重试。';
+      try {
+        const choice = await vscode.window.showQuickPick([
+          { label: 'OpenAI 官方（GPT）', description: '只需 OpenAI API Key', provider: 'openai' },
+          { label: '内网网关', description: '使用现有的网关、模型和令牌来源', provider: 'gateway' },
+        ] as const, { title: 'Hover AI · 配置 AI 连接' });
+        if (choice === undefined) return;
+
+        const settings = vscode.workspace.getConfiguration('hoverAi');
+        const previous = deps.getConfig().runtime;
+        if (choice.provider === 'openai') {
+          const savedKey = await deps.secrets.get(OPENAI_SECRET_KEY);
+          const input = await vscode.window.showInputBox({
+            title: 'OpenAI API Key',
+            prompt: '按回车测试连接。启用后，讲解使用的代码片段将发送到 OpenAI。',
+            placeHolder: savedKey ? '按回车使用已保存的 Key，也可以粘贴新 Key' : '粘贴 OpenAI API Key',
+            password: true,
+            ignoreFocusOut: true,
+          });
+          if (input === undefined) return;
+          const key = input.trim() || savedKey;
+          if (!key) return;
+
+          try {
+            const runtime = openAiRuntime(previous, deps.getConfig().openAiModel);
+            await vscode.window.withProgress(
+              { location: vscode.ProgressLocation.Notification, title: 'Hover AI · 正在验证 OpenAI 连接' },
+              () => verifyOpenAiConnection(runtime, key),
+            );
+          } catch (error) {
+            const message = error instanceof GatewayError
+              ? error.toUserMessage()
+              : '无法验证 OpenAI 连接，请检查网络后重试。';
+            void vscode.window.showErrorMessage(`Hover AI · ${message}`);
+            return;
+          }
+          stage = 'write-key';
+          failureMessage = '无法保存 OpenAI API Key，请重试。';
+          if (key !== savedKey) await deps.secrets.store(OPENAI_SECRET_KEY, key);
+          stage = 'select-provider';
+          failureMessage = 'OpenAI API Key 已保存，但未能启用 OpenAI。重新配置时按回车可使用已保存的 Key。';
+          await deps.selectConnection('openai');
+          void vscode.window.showInformationMessage('Hover AI · OpenAI 已连接，可以悬停讲解。');
+          return;
+        }
+
+        if (readHoverSettings(settings).settings.authMode === 'secretStorage') {
+          const savedToken = await deps.secrets.get(TOKEN_SECRET_KEY);
+          const openAiKey = await deps.secrets.get(OPENAI_SECRET_KEY);
+          // 旧版只有一个输入框，用户可能把 OpenAI Key 粘贴到了内网令牌槽位。
+          if (!savedToken || savedToken === openAiKey) {
+            const token = await promptGatewayToken();
+            if (token === undefined || isBlankToken(token)) return;
+            if (token.trim() === openAiKey) {
+              void vscode.window.showErrorMessage('Hover AI · 内网网关需要它自己的令牌。');
+              return;
+            }
+            stage = 'write-key';
+            failureMessage = '无法保存内网令牌，请重试。';
+            await deps.secrets.store(TOKEN_SECRET_KEY, token.trim());
+          }
+        }
+        stage = 'select-provider';
+        failureMessage = '无法切换到内网网关，请重试。';
+        await deps.selectConnection('gateway');
+        void vscode.window.showInformationMessage('Hover AI · 已选择内网网关。');
+      } catch {
+        deps.logger.warn('command.configureConnection.failed', { stage });
+        void vscode.window.showErrorMessage(`Hover AI · ${failureMessage}`);
+      } finally {
+        configuring = false;
+      }
+    };
+  },
+  'hoverAi.selectOpenAiModel': (deps) => {
+    let choosing = false;
+    return async () => {
+      if (choosing) return;
+      choosing = true;
+      let action = '读取模型列表';
+      try {
+        const key = await deps.secrets.get(OPENAI_SECRET_KEY);
+        if (!key) {
+          void vscode.window.showInformationMessage('Hover AI · 请先运行「配置 AI 连接」保存 OpenAI API Key。');
+          return;
+        }
+        const current = deps.getConfig();
+        const runtime = openAiRuntime(current.runtime, current.openAiModel);
+        const models = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: 'Hover AI · 正在获取 OpenAI 模型' },
+          () => listModels({ ...runtime, timeoutMs: 10_000 }, key),
+        );
+        // The model endpoint supplies IDs, not Chat Completions/JSON-mode capability metadata.
+        const ids = [...new Set(models)].filter((id) =>
+          /^(?:ft:)?gpt-/i.test(id)
+          && !/[-.:](?:audio|realtime|transcribe|tts|image|search)(?:[-.:]|$)/i.test(id),
+        );
+        const isCurrent = (id: string) => id === current.openAiModel;
+        ids.sort((a, b) => Number(isCurrent(b)) - Number(isCurrent(a)) || b.localeCompare(a, undefined, { numeric: true }));
+        if (ids.length === 0) {
+          void vscode.window.showInformationMessage('Hover AI · 这个 Key 的模型列表里没有候选 GPT 文本模型。');
+          return;
+        }
+
+        const choice = await vscode.window.showQuickPick(ids.map((id) => ({
+          label: id, description: isCurrent(id) ? '当前 OpenAI 模型' : undefined,
+        })), {
+          title: 'Hover AI · 选择 OpenAI 模型',
+          placeHolder: '输入型号筛选。选中后会发一条短请求验证。',
+          ignoreFocusOut: true,
+        });
+        if (choice === undefined) return;
+
+        action = '验证所选模型';
+        const userSetting = readOpenAiModel(vscode.workspace.getConfiguration('hoverAi'));
+        await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: `Hover AI · 正在验证 ${choice.label}` },
+          () => verifyOpenAiConnection(openAiRuntime(runtime, choice.label), key),
+        );
+        action = '保存模型选择';
+        await deps.selectOpenAiModel({ model: choice.label, userSetting }, key);
+        const effective = deps.getConfig();
+        if (effective.openAiModel !== choice.label) {
+          void vscode.window.showInformationMessage('Hover AI · 用户模型设置刚刚更新，请重新选择。');
+          return;
+        }
+        const message = effective.runtime.provider === 'openai'
+          ? `已切换到 ${choice.label}。`
+          : `已保存 ${choice.label}，启用 OpenAI 连接时生效。`;
+        void vscode.window.showInformationMessage(`Hover AI · ${message}`);
+      } catch (error) {
+        let message = '请检查网络或用户设置后重试。';
+        if (error instanceof GatewayError) {
+          message = action === '读取模型列表' && error.status === 403
+            ? '当前 Key 没有列出模型的权限。仍可在高级设置中填写模型 ID。'
+            : error.toUserMessage();
+        }
+        void vscode.window.showErrorMessage(`Hover AI · ${action}失败。${message}`);
+      } finally {
+        choosing = false;
+      }
+    };
+  },
   /**
    * 命令面板 / Ctrl+Alt+H：解释光标处符号。
    *
@@ -475,13 +648,7 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
    * 令牌本体不出现在日志、输出通道或任何错误消息里（`code` 只记事件名与空字段）。
    */
   'hoverAi.setToken': (deps) => async () => {
-    const input = await vscode.window.showInputBox({
-      password: true,
-      title: 'Hover AI 网关令牌',
-      prompt: '令牌只保存在 VS Code 的加密存储（SecretStorage）里，不会写入配置文件。',
-      ignoreFocusOut: true,
-      placeHolder: '粘贴令牌后回车',
-    });
+    const input = await promptGatewayToken();
 
     // 两段判定缺一不可：第一段让 TS 把类型收窄成 string，第二段挡住纯空白输入。
     if (input === undefined || isBlankToken(input)) return;
@@ -629,12 +796,14 @@ type M5CommandId =
  * `null`，面板不会据此误标「代码已变更」，也绝不拿别的文件/别的行去凑。
  * `languageId` 用于 L3 置灰判定：优先取已打开文档的 `languageId`，否则按扩展名推。
  */
-function panelSymbolFromLink(link: HoverLinkSymbol): PanelSymbol {
-  const document = findOpenDocument(link.relPath);
-  const bodyHashValue = document === null ? null : bodyHashAtLine(document, link.line - 1, link.signature);
+function panelSymbolFromLink(link: HoverLinkSymbol): PanelSymbol | null {
+  const document = findOpenDocument(link) ?? null;
+  if (document !== null && link.documentRevision !== undefined
+    && documentRevisionOf(document) !== link.documentRevision) return null;
+  const bodyHashValue = link.documentRevision
+    ?? (document === null ? null : bodyHashAtLine(document, link.line - 1, link.signature));
   return panelSymbolOfRef({
-    relPath: link.relPath,
-    line: link.line,
+    ...link,
     word: link.name,
     kind: link.kind,
     signature: link.signature,
@@ -693,6 +862,10 @@ function m5Handler(
     const fromLink = parseHoverLinkSymbol(args);
     if (fromLink !== null) {
       const symbol = panelSymbolFromLink(fromLink);
+      if (symbol === null) {
+        deps.statusBar.set('offline', '代码已变更，请重新悬停并打开讲解。');
+        return;
+      }
       if (rejectUnsupported(symbol)) return;
       deps.logger.info(`command.${hook}`, {
         relPath: symbol.relPath,
@@ -760,14 +933,19 @@ const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHa
 };
 
 /**
- * 18 条的完整清单，顺序与 03 §3.4 的命令总表一致。
+ * 命令清单，包括 03 §3.4 的原有命令和连接配置入口。
  * id 与 title 必须与 `package.json` 的 `contributes.commands` 逐字相同
  * （`test/unit/extension-manifest.test.ts` 锁的是 `package.json` 那一侧）。
  */
 const COMMAND_SPECS: readonly CommandSpec[] = [
   { id: 'hoverAi.explainSymbol', title: '解释当前符号', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSymbol'] },
+  { id: 'hoverAi.explainSelection', title: '解释选中代码', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSelection'] },
+  { id: 'hoverAi.explainDiff', title: '解释当前差异', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainDiff'] },
+  { id: 'hoverAi.enableCodexDiffNotes', title: '启用 AI 改动说明', milestone: 'M3', factory: M3_HANDLERS['hoverAi.enableCodexDiffNotes'] },
   { id: 'hoverAi.openPanel', title: '打开讲解面板', milestone: 'M5', factory: M5_HANDLERS['hoverAi.openPanel'] },
   { id: 'hoverAi.setToken', title: '设置网关令牌', milestone: 'M3', factory: M3_HANDLERS['hoverAi.setToken'] },
+  { id: 'hoverAi.configureConnection', title: '配置 AI 连接', milestone: 'M3', factory: M3_HANDLERS['hoverAi.configureConnection'] },
+  { id: 'hoverAi.selectOpenAiModel', title: '选择 OpenAI 模型', milestone: 'M3', factory: M3_HANDLERS['hoverAi.selectOpenAiModel'] },
   { id: 'hoverAi.clearCache', title: '清空缓存', milestone: 'M3', factory: M3_HANDLERS['hoverAi.clearCache'] },
   { id: 'hoverAi.cacheStats', title: '缓存统计', milestone: 'M4' },
   { id: 'hoverAi.showLog', title: '显示日志', milestone: 'M3', factory: M3_HANDLERS['hoverAi.showLog'] },
@@ -786,7 +964,7 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
 ];
 
 /**
- * 注册全部 18 条命令，返回可被 `context.subscriptions.push(...)` 消费的 Disposable 数组。
+ * 注册全部命令，返回可被 `context.subscriptions.push(...)` 消费的 Disposable 数组。
  *
  * 漏写一条 M3 命令会在 `M3_HANDLERS` 的 `Record<M3CommandId, …>` 上直接报类型错误，
  * 不会退化成运行期的「未实现提示」——注册流程本身没有分支需要断言。

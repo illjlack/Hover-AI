@@ -149,7 +149,7 @@ export interface ParsedArgs {
 }
 
 /** 帮助文本。导出供单测断言示例可用性（示例里的符号名必须是能找到的写法）。 */
-export const USAGE = `hover-ai —— 悬停即解释 OpenHarmony 源码（M1 命令行版）
+export const USAGE = `hover-ai —— C/C++ 源码讲解
 
 用法：
   hover-ai explain <file>:<line>[:col]
@@ -187,6 +187,7 @@ models 专属选项：
 
 环境变量与凭据：
   ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN，或 ~/.config/hover-ai/config.json（权限 600）
+  HOVER_AI_PROJECT_PROFILE=openharmony 可选，启用 OpenHarmony 图形栈背景。
   （index build 不需要任何凭据：它不访问网关）
 
 退出码：
@@ -1575,7 +1576,8 @@ export async function main(argv: string[]): Promise<number> {
     // 5. 术语表：M1 允许空表（契约 §4.2），缺失时 loadGlossary 返回 []。
     //    术语块由编排层（T10 的 explain）按 `buildGlossaryBlock` 选中并注入；
     //    这里只负责加载数据源与两个版本号（content_key 的第 9/10 段）。
-    const glossary = loadGlossary(path.join(workspace, 'data', 'glossary.json'));
+    const projectProfile = process.env['HOVER_AI_PROJECT_PROFILE'] === 'openharmony' ? 'openharmony' : 'general';
+    const glossary = projectProfile === 'openharmony' ? loadGlossary(path.join(workspace, 'data', 'glossary.json')) : [];
     const versions = {
       glossary: glossaryVersion(glossary),
       projectCtx: PROJECT_CTX_VERSION,
@@ -1615,7 +1617,7 @@ export async function main(argv: string[]): Promise<number> {
     const result = await explain(
       ref,
       source,
-      { syntax, client, config, logger, glossary, versions },
+      { syntax, client, config, logger, glossary, versions, projectProfile, explanationIdentity: projectProfile },
       {
         layer: parsed.layer,
         // 01 §2.6：L0 用 brief 档，L1 用 full 档。

@@ -43,11 +43,16 @@
  * 整体序列化（单测用哨兵字段钉住这一点）。
  */
 
+import type { ProjectProfile } from './prompt/project-profile.ts';
+
 export interface DiagnoseInput {
   /** 令牌是否存在（不传令牌本身，只传布尔 + 来源标签）。 */
   token: { has: boolean; source: 'secretStorage' | 'configFile' | 'env' | 'none' };
   /** 网关探测结果，沿用 extension.ts 已有的四种结论。 */
   gateway: 'reachable' | 'no-token' | 'auth-error' | 'unreachable';
+  provider?: 'openai';
+  projectProfile?: ProjectProfile;
+  connectionDetail?: string;
   /** 当前生效的配置快照里真正影响行为的项。 */
   config: {
     baseUrl: string;
@@ -194,7 +199,10 @@ function headlineOf(input: DiagnoseInput): string {
   }
 
   // 3. 没有令牌：03 §6.4 的硬闸，请求不会发出。
-  if (!token.has) return '不能用：未配置令牌';
+  if (!token.has) return input.provider === 'openai' ? '不能用：未配置 OpenAI API Key' : '不能用：未配置令牌';
+  if (input.provider === 'openai' && input.connectionDetail !== undefined) {
+    return `不能用：${input.connectionDetail}`;
+  }
 
   // 4. 令牌读到了，探测却说没有：authMode 指错了通道。单列一条，
   //    否则「令牌行说已配置、结论说未配置」会自相矛盾。
@@ -217,7 +225,7 @@ function headlineOf(input: DiagnoseInput): string {
   // 8. 符号索引不可用：悬停仍能工作（tree-sitter + 网关），但本地符号信息弱。
   //    措辞区分「没找到」与「找到了打不开」：两者的处理方向不同，一句笼统的
   //    「符号索引未找到」会把后者误导成「去重新生成索引」。
-  if (!env.codeindexTagsFound) {
+  if (!env.codeindexTagsFound && input.projectProfile !== 'general') {
     const detail = env.codeindexDetail;
     if (detail !== undefined && detail.openFailures !== undefined && detail.openFailures.length > 0) {
       return '可用但受限：网关可达，但符号索引文件打不开';
@@ -286,6 +294,11 @@ function enabledLine(input: DiagnoseInput): DiagnoseLine {
  */
 function tokenLine(input: DiagnoseInput): DiagnoseLine {
   const { token, config } = input;
+  if (input.provider === 'openai') {
+    return token.has
+      ? okLine('OpenAI API Key', '已保存在编辑器的加密存储')
+      : problemLine('fail', 'OpenAI API Key', '未配置', '运行「Hover AI: 配置 AI 连接」填写 API Key');
+  }
   if (token.has) {
     return okLine('网关令牌', `已配置，来源：${TOKEN_SOURCE_LABEL[token.source]}`);
   }
@@ -323,6 +336,16 @@ function tokenLine(input: DiagnoseInput): DiagnoseLine {
 function gatewayLine(input: DiagnoseInput): DiagnoseLine {
   const { gateway, config } = input;
   const baseUrl = config.baseUrl;
+  if (input.provider === 'openai') {
+    return gateway === 'reachable'
+      ? okLine('OpenAI 连接', `可达（模型 ${config.model}）`)
+      : problemLine(
+        'fail',
+        'OpenAI 连接',
+        input.connectionDetail ?? (input.token.has ? '连接尚未就绪' : '等待配置 API Key'),
+        '运行「Hover AI: 配置 AI 连接」测试连接',
+      );
+  }
 
   switch (gateway) {
     case 'reachable':
@@ -355,6 +378,13 @@ function gatewayLine(input: DiagnoseInput): DiagnoseLine {
 /** 生效配置行。写清楚三个决定「请求发去哪、用什么模型、令牌从哪来」的项。 */
 function configLine(input: DiagnoseInput): DiagnoseLine {
   const { baseUrl, model, authMode, enabledLanguages } = input.config;
+  if (input.provider === 'openai') {
+    return infoLine(
+      '生效配置',
+      `OpenAI 官方（${baseUrl}），模型 ${model}，语言 ${listLanguages(enabledLanguages)}`,
+      '如需更改模型，打开设置搜索 hoverAi.openAiModel',
+    );
+  }
   return infoLine(
     '生效配置',
     `baseUrl=${baseUrl}；model=${model}；authMode=${authMode}；enabledLanguages=${listLanguages(enabledLanguages)}`,
@@ -413,6 +443,13 @@ function languageLine(input: DiagnoseInput): DiagnoseLine {
  * 诊断报告「在第几层命中」，用户就能自己判断是不是找错了子系统。
  */
 function indexLine(input: DiagnoseInput): DiagnoseLine {
+  if (input.projectProfile === 'general') {
+    return infoLine(
+      '项目背景',
+      '通用 C/C++，使用当前源码和本文件中的调用关系。',
+      'OpenHarmony 图形栈项目可在工作区设置 hoverAi.projectProfile 为 openharmony。',
+    );
+  }
   const detail = input.env.codeindexDetail;
 
   if (input.env.codeindexTagsFound) {

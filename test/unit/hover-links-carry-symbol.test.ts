@@ -386,17 +386,17 @@ test('命令层：无 kind 的老链接 → 副标题仍是中性的「符号 ·
   assert.equal(harness.opened[0]?.kind, undefined);
 });
 
-test('空 args 的兼容性：setToken 链接的 URI 与改动前逐字一致（不带 `?`）', async () => {
+test('空 args：配置连接链接的 URI 不带 `?`', async () => {
   const { offlineViewModel } = await corePromise;
   const { renderHoverModel } = await renderPromise;
-  // 未配置令牌且无缓存：只有「设置令牌」一条链接，它不带符号身份。
+  // 配置入口没有符号参数，本地调用关系入口仍应携带符号身份。
   const vm = offlineViewModel(CARD_REF, 'no-token', null);
-  assert.deepEqual(vm.links.map((link) => link.command), ['hoverAi.setToken']);
+  assert.deepEqual(vm.links.map((link) => link.command), ['hoverAi.configureConnection', 'hoverAi.showRelations']);
   const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
-  const block = blocks.find((b) => b.includes('](command:hoverAi.setToken'));
+  const block = blocks.find((b) => b.includes('](command:hoverAi.configureConnection'));
   assert.ok(block !== undefined, '离线块里应有设置令牌链接');
-  assert.equal(block, '[设置令牌](command:hoverAi.setToken)');
-  assert.ok(!block.includes('?'), '空 args 的链接不能出现 `?`');
+  assert.ok(block.includes('[配置 AI 连接](command:hoverAi.configureConnection)'));
+  assert.ok(!block.includes('command:hoverAi.configureConnection?'), '配置命令不得携带参数');
 });
 
 /* ------------------------------------------------------------------ */

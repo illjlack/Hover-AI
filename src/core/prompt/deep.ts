@@ -30,7 +30,8 @@
 
 import { countChineseChars } from '../llm/tokens.ts';
 import type { CallEdge, SymbolContext } from '../types.ts';
-import { P0_PREFIX_TEXT, PROJECT_BRIEF_TEXT } from './explain.ts';
+import { buildExplainSystem } from './project-profile.ts';
+import type { ProjectProfile } from './project-profile.ts';
 import type { PromptParts } from './explain.ts';
 
 /**
@@ -258,14 +259,6 @@ function dropTailLines(lines: string[], needed: number): number {
   return removed;
 }
 
-/** `system` 段：P0 + 空行 + 项目简报，与 `explain.ts` 的 `buildSystem()` 逐字相同。 */
-function buildSystem(): string {
-  // 不能 import explain.ts 的 buildSystem（未导出）。用两个已导出的逐字常量按同一
-  // 方式拼：explain.ts 内部是 `${P0_PREFIX.join('\n')}\n\n${PROJECT_BRIEF.join('\n')}`，
-  // 而 P0_PREFIX_TEXT / PROJECT_BRIEF_TEXT 就是这两次 join 的结果，故拼接后逐字相等。
-  return `${P0_PREFIX_TEXT}\n\n${PROJECT_BRIEF_TEXT}`;
-}
-
 /** 常量渲染（仅 L2）：`名字 = 值` 每行一条；空集合 → `（无）`。与 `explain.ts` 同口径。 */
 function renderConstants(ctx: SymbolContext): string {
   if (ctx.relatedConstants.length === 0) return NO_CONSTANTS;
@@ -457,6 +450,7 @@ export function buildDeepPrompt(
   ctx: SymbolContext,
   glossaryBlock: string,
   prev: PrevLayers,
+  profile?: ProjectProfile,
 ): PromptParts {
   const material: Material = {
     code: ctx.codeBody,
@@ -526,7 +520,7 @@ export function buildDeepPrompt(
     // （会切坏【输出】段的 JSON 骨架），理由同 `explain.ts`。
   }
 
-  return { system: buildSystem(), user, userChineseChars: countChineseChars(user), truncated };
+  return { system: buildExplainSystem(profile), user, userChineseChars: countChineseChars(user), truncated };
 }
 
 /** 仅供核查用：L2 / L3 模板的逐字文本（含未替换的占位符）。 */

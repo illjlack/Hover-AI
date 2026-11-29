@@ -220,7 +220,7 @@ function fakeDocument(opts: FakeDocOptions): Record<string, unknown> {
       start: { line: line0, character: 0 },
       end: { line: line0, character: word.length },
     }),
-    getText: () => word,
+    getText: (range?: unknown) => range === undefined ? lines.join('\n') : word,
   };
 }
 
@@ -288,7 +288,7 @@ async function makeHarness(): Promise<Harness> {
 
 const BODY_LINES = ['void Foo() {', '  int x = 1;', '}', '', 'int other;'];
 
-test('命令层（光标路径）：openPanel 的 bodyHash 等于近似函数体的哈希', async () => {
+test('命令层（光标路径）：openPanel 带完整源码指纹和 URI 符号身份', async () => {
   const harness = await makeHarness();
   const doc = fakeDocument({ lines: BODY_LINES, languageId: 'cpp', word: 'Foo', line0: 0 });
   harness.setEditor({ document: doc, selection: { active: { line: 0, character: 2 } } });
@@ -296,15 +296,13 @@ test('命令层（光标路径）：openPanel 的 bodyHash 等于近似函数体
   await harness.invoke('hoverAi.openPanel', []);
 
   assert.equal(harness.opened.length, 1);
-  const { bodyHash } = await keyPromise;
-  const expected = bodyHash('', 'void Foo() {\n  int x = 1;\n}');
-  assert.equal(harness.opened[0]?.bodyHash, expected, '光标路径应算出一个真实的 32 位 hex');
-  assert.match(String(harness.opened[0]?.bodyHash), /^[0-9a-f]{32}$/);
-  assert.equal(harness.opened[0]?.symbolId, 'src/foo.cpp||Foo');
+  const { createHash } = await import('node:crypto');
+  const expected = createHash('sha256').update(BODY_LINES.join('\n')).digest('hex');
+  assert.equal(harness.opened[0]?.bodyHash, expected);
+  assert.equal(harness.opened[0]?.symbolId, JSON.stringify(['file:///src/foo.cpp', 1, 0, 'Foo']));
 });
 
 test('命令层：函数体改一个 token → bodyHash 变，但 symbolId 不变（主键稳定）', async () => {
-  const { bodyHash } = await keyPromise;
 
   const harnessA = await makeHarness();
   harnessA.setEditor({
@@ -329,7 +327,6 @@ test('命令层：函数体改一个 token → bodyHash 变，但 symbolId 不�
   // 有一侧显式为 null 就说明没真的算出来，上面的 notEqual 会「假通过」。
   assert.notEqual(before.bodyHash, null);
   assert.notEqual(after.bodyHash, null);
-  assert.equal(before.bodyHash, bodyHash('', 'void Foo() {\n  int x = 1;\n}'));
 });
 
 test('命令层（链接路径）：文件已打开时按链接定义行算 bodyHash', async () => {
@@ -384,5 +381,5 @@ test('命令层：showRelations 在 C++ 上照常调钩子（L3 支持的不能�
   await harness.invoke('hoverAi.showRelations', []);
 
   assert.equal(harness.relations.length, 1, 'C++ 的 L3 必须正常进入请求');
-  assert.equal(harness.relations[0]?.symbolId, 'src/foo.cpp||Foo');
+  assert.equal(harness.relations[0]?.symbolId, JSON.stringify(['file:///src/foo.cpp', 1, 0, 'Foo']));
 });

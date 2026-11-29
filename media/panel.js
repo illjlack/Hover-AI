@@ -93,21 +93,28 @@
       '  <div class="panel-tools" id="tools"></div>' +
       '</header>' +
       '<main class="panel-body" id="body">' +
+      '  <section id="diff-review" hidden aria-label="逐块改动说明"></section>' +
+      '  <section id="code-analysis" hidden aria-live="polite"></section>' +
+      '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
+      '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
-      '  <section class="panel-chat" id="chat">' +
-      '    <div class="panel-chat-head">' +
-      '      <h2 class="panel-chat-title">追问</h2>' +
-      '      <button class="panel-button panel-stop" id="stop" type="button" hidden aria-label="停止正在进行的请求">停止</button>' +
-      '    </div>' +
-      '    <div class="panel-elapsed" id="elapsed" hidden></div>' +
-      '    <div class="panel-slow" id="slow" hidden></div>' +
-      '    <textarea class="panel-input" id="input" rows="2" placeholder="问一个问题…（Enter 发送，Shift+Enter 换行）"></textarea>' +
+      '  <section class="panel-chat" aria-labelledby="chat-title">' +
+      '    <h2 class="panel-chat-title" id="chat-title">追问</h2>' +
       '    <div class="panel-presets" id="presets"></div>' +
       '    <div class="panel-archived" id="archived" hidden></div>' +
       '    <div class="panel-turns" id="turns"></div>' +
       '  </section>' +
       '</main>' +
-      '<footer class="panel-footer" id="footer" hidden></footer>';
+      '<footer class="panel-composer" id="composer">' +
+      '  <div class="panel-footer" id="footer" role="alert" hidden></div>' +
+      '  <div class="panel-elapsed" id="elapsed" hidden></div>' +
+      '  <div class="panel-slow" id="slow" hidden></div>' +
+      '  <div class="panel-composer-row">' +
+      '    <textarea class="panel-input" id="input" rows="2" aria-label="向 Hover AI 提问" title="Enter 发送，Shift+Enter 换行" placeholder="先选择一个代码符号" disabled></textarea>' +
+      '    <button class="panel-button panel-send" id="send" type="button" disabled>发送</button>' +
+      '    <button class="panel-button panel-stop" id="stop" type="button" hidden aria-label="停止正在进行的请求">停止</button>' +
+      '  </div>' +
+      '</footer>';
   }
 
   /** 按 id 取元素。骨架一变这里就取不到，能立刻暴露。 */
@@ -119,7 +126,13 @@
       subtitle: root.querySelector('#subtitle'),
       tools: root.querySelector('#tools'),
       sections: root.querySelector('#sections'),
-      chat: root.querySelector('#chat'),
+      codeAnalysis: root.querySelector('#code-analysis'),
+      diffReview: root.querySelector('#diff-review'),
+      chat: root.querySelector('.panel-chat'),
+      composer: root.querySelector('#composer'),
+      callers: root.querySelector('#callers'),
+      callees: root.querySelector('#callees'),
+      send: root.querySelector('#send'),
       stop: root.querySelector('#stop'),
       elapsed: root.querySelector('#elapsed'),
       slow: root.querySelector('#slow'),
@@ -217,6 +230,11 @@
   function signatureOf(next) {
     return JSON.stringify({
       header: next.symbol,
+      needsRefresh: next.needsRefresh,
+      codeAnalysis: next.codeAnalysis,
+      diffReview: next.diffReview,
+      incomingCalls: next.incomingCalls,
+      outgoingCalls: next.outgoingCalls,
       layers: next.layers,
       turns: next.turns,
       // 归档区也是可见数据：切符号/展开归档时即使 turns 恰好没变也要重画。
@@ -249,19 +267,118 @@
     var scrollTop = preserveUi ? dom.body.scrollTop : 0;
 
     renderHeader(next);
-    renderSections(next);
-    renderChat(next);
+    var analyzing = Boolean(next.codeAnalysis);
+    var reviewing = Boolean(next.diffReview);
+    var specialMode = analyzing || reviewing;
+    renderCallSection(dom.callers, specialMode ? undefined : next.incomingCalls, '谁调用了它', true);
+    renderCallSection(dom.callees, specialMode ? undefined : next.outgoingCalls, '它调用谁', false);
+    dom.sections.hidden = specialMode;
+    dom.chat.hidden = specialMode;
+    dom.composer.hidden = specialMode;
+    renderCodeAnalysis(next.codeAnalysis);
+    renderDiffReview(next.diffReview);
+    if (!specialMode) {
+      renderSections(next);
+      renderChat(next);
+    }
     // 错误条只在**失败那一刻**出现，任何新的整页状态都应把它收掉：
     // 否则用户重试成功、或切到另一个符号之后，底部那条红字还挂着上一次的失败，
     // 看起来像新内容的结论（`error` 是独立消息，`state` 推送是它唯一的清除时机）。
     clearFooterError();
 
-    if (preserveUi) dom.body.scrollTop = scrollTop;
+    var arrivedAnswer = previous && previous.symbol && next.symbol
+      && previous.symbol.symbolId === next.symbol.symbolId && next.turns.length > previous.turns.length;
+    var callersOpened = next.incomingCalls && next.incomingCalls.kind === 'loading'
+      && !(previous && previous.incomingCalls && previous.incomingCalls.kind === 'loading');
+    dom.body.scrollTop = analyzing ? 0 : arrivedAnswer ? dom.body.scrollHeight : callersOpened ? 0 : scrollTop;
+    if (reviewing && next.diffReview.activeId && previous?.diffReview?.activeId !== next.diffReview.activeId) {
+      var activeBlock = dom.diffReview.querySelector('.panel-diff-active');
+      if (typeof activeBlock?.scrollIntoView === 'function') activeBlock.scrollIntoView({ block: 'nearest' });
+    }
     lastSignature = signatureOf(next);
+  }
+
+  function renderCallSection(section, result, title, canRefresh) {
+    section.hidden = !result;
+    section.textContent = '';
+    if (!result) return;
+    var header = el('div', 'panel-callers-head');
+    header.appendChild(el('h2', 'panel-section-title', title));
+    if (canRefresh && result.kind !== 'loading') {
+      var refresh = button('刷新');
+      refresh.addEventListener('click', function () {
+        vscode.postMessage({ type: 'refresh-calls' });
+      });
+      header.appendChild(refresh);
+    }
+    section.appendChild(header);
+    if (result.kind !== 'ready') {
+      section.appendChild(el('p', 'panel-callers-status',
+        result.kind === 'loading' ? '正在查询当前项目的 C++ 调用关系…' : result.message));
+      return;
+    }
+    var groups = el('ul', 'panel-callers-groups');
+    for (var group of result.groups) {
+      var entry = el('li', 'panel-caller');
+      var callerHeading = el('div', 'panel-caller-heading');
+      callerHeading.appendChild(el('div', 'panel-caller-name', group.name));
+      if (group.definitionId) {
+        var definition = button('跳到定义', 'panel-call-site panel-definition-link');
+        definition.setAttribute('aria-label', '跳到 ' + group.name + ' 的定义');
+        definition.addEventListener('click', jumpToCallSite(group.definitionId));
+        callerHeading.appendChild(definition);
+      }
+      entry.appendChild(callerHeading);
+      var sites = el('ul', 'panel-caller-sites');
+      for (var site of group.sites) {
+        var row = el('li');
+        var link = button(site.label + ':' + site.column, 'panel-call-site');
+        link.title = '跳到实际调用点';
+        link.addEventListener('click', jumpToCallSite(site.id));
+        row.appendChild(link);
+        sites.appendChild(row);
+      }
+      entry.appendChild(sites);
+      groups.appendChild(entry);
+    }
+    section.appendChild(groups);
+  }
+
+  function jumpToCallSite(id) {
+    return function () {
+      vscode.postMessage({ type: 'jump-to-call', id: id });
+    };
   }
 
   function renderHeader(next) {
     var symbol = next.symbol;
+    if (next.diffReview) {
+      dom.title.textContent = '逐块改动说明';
+      dom.subtitle.textContent = next.diffReview.file;
+      dom.tools.textContent = '';
+      var dismiss = button(symbol ? '返回符号讲解' : '关闭');
+      dismiss.addEventListener('click', function () { vscode.postMessage({ type: 'close-diff-review' }); });
+      dom.tools.appendChild(dismiss);
+      return;
+    }
+    if (next.codeAnalysis) {
+      dom.title.textContent = next.codeAnalysis.kind === 'diff' ? '解释当前差异' : '解释选中代码';
+      dom.subtitle.textContent = next.codeAnalysis.subtitle;
+      dom.tools.textContent = '';
+      var close = button(symbol ? '返回符号讲解' : '关闭');
+      close.addEventListener('click', function () {
+        vscode.postMessage({ type: 'close-code-analysis' });
+      });
+      dom.tools.appendChild(close);
+      if (next.codeAnalysis.status === 'loading') {
+        var stop = button('停止');
+        stop.addEventListener('click', function () {
+          vscode.postMessage({ type: 'stop' });
+        });
+        dom.tools.appendChild(stop);
+      }
+      return;
+    }
     dom.title.textContent = symbol ? symbol.name : '讲解';
     dom.subtitle.textContent = symbol ? symbol.subtitle : '';
 
@@ -276,6 +393,75 @@
         dom.tools.appendChild(b);
       })(TOOLS[i]);
     }
+  }
+
+  function renderCodeAnalysis(review) {
+    dom.codeAnalysis.hidden = !review;
+    dom.codeAnalysis.textContent = '';
+    if (!review) return;
+    if (review.status === 'loading') {
+      dom.codeAnalysis.appendChild(el('p', 'panel-callers-status', '正在解释…'));
+      return;
+    }
+    if (review.status === 'failed') {
+      dom.codeAnalysis.appendChild(el('p', 'panel-failed-text', review.message));
+      return;
+    }
+    var headings = review.kind === 'diff'
+      ? ['改了什么', '改动前后', '影响与验证']
+      : ['这段做什么', '执行过程', '输入、输出与边界'];
+    var sections = [review.sections.what, review.sections.behavior, review.sections.impact];
+    sections.forEach(function (text, index) {
+      var group = el('section', 'panel-section');
+      group.appendChild(el('h2', 'panel-section-title', headings[index]));
+      group.appendChild(el('div', 'panel-content', text));
+      dom.codeAnalysis.appendChild(group);
+    });
+  }
+
+  function renderDiffReview(review) {
+    dom.diffReview.hidden = !review;
+    dom.diffReview.textContent = '';
+    if (!review) return;
+    if (review.notice) dom.diffReview.appendChild(el('p', 'panel-callers-status', review.notice));
+    if (review.blocks.length === 0 && !review.notice) {
+      dom.diffReview.appendChild(el('p', 'panel-callers-status', '当前比较没有文本改动。'));
+    }
+    function lineLabel(start, count) {
+      if (count === 0) return '插入/删除点 ' + Math.max(1, start);
+      return count === 1 ? String(start) : start + '–' + (start + count - 1);
+    }
+    for (var block of review.blocks) {
+      var group = el('section', block.id === review.activeId ? 'panel-diff-block panel-diff-active' : 'panel-diff-block');
+      var jump = button('旧 ' + lineLabel(block.oldStart, block.oldLines) + ' / 新 ' + lineLabel(block.newStart, block.newLines), 'panel-call-site');
+      jump.title = '跳到此改动块';
+      jump.addEventListener('click', diffBlockAction('jump-to-diff-block', block.id));
+      group.appendChild(jump);
+      if (block.status === 'ready') {
+        group.appendChild(el('div', 'panel-diff-source', block.source === 'saved' ? '已有改动说明' : 'Hover AI 解释'));
+        var fields = [
+          ['改了什么', block.sections.what], ['为什么改', block.why],
+          ['改动前后', block.sections.behavior], ['影响与验证', block.sections.impact],
+        ];
+        for (var field of fields) {
+          if (!field[1]) continue;
+          group.appendChild(el('h3', 'panel-section-title', field[0]));
+          group.appendChild(el('div', 'panel-content', field[1]));
+        }
+      } else if (block.status === 'loading') {
+        group.appendChild(el('p', 'panel-callers-status', '正在解释该块…'));
+      } else {
+        group.appendChild(el('p', 'panel-callers-status', block.status === 'failed' ? block.message : '说明未匹配'));
+        var explain = button('解释此块');
+        explain.addEventListener('click', diffBlockAction('explain-diff-block', block.id));
+        group.appendChild(explain);
+      }
+      dom.diffReview.appendChild(group);
+    }
+  }
+
+  function diffBlockAction(type, id) {
+    return function () { vscode.postMessage({ type: type, id: id }); };
   }
 
   /**
@@ -313,6 +499,10 @@
    */
   function renderSections(next) {
     dom.sections.textContent = '';
+    if (next.needsRefresh) {
+      dom.sections.appendChild(el('p', 'panel-stale', '代码或讲解配置已变更。请重新悬停并打开讲解。'));
+      return;
+    }
     var narrow = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)').matches;
 
     for (var i = 0; i < LAYER_ORDER.length; i++) {
@@ -428,17 +618,16 @@
 
   /** 渲染追问区：忙闲、历史、预置问题。 */
   function renderChat(next) {
-    dom.input.disabled = next.busy;
-    dom.chat.setAttribute('data-busy', next.busy ? 'true' : 'false');
-    // 「停止」按钮只在忙碌时可见。用 `hidden` + CSS 类切换，不重建节点：
-    // `renderChat` 每次 state 推送都会跑，重建按钮会丢掉焦点与点击时序。
-    dom.stop.hidden = next.busy !== true;
+    dom.input.disabled = !next.symbol || next.needsRefresh === true;
+    dom.input.placeholder = dom.input.disabled ? '先选择一个代码符号' : '问这个符号…';
+    dom.send.hidden = next.busy === true;
+    updateSendButton();
     updateElapsed(next.busyElapsedMs, next.busy);
 
     var currentBodyHash = next.symbol ? next.symbol.bodyHash : null;
 
     dom.presets.textContent = '';
-    if (next.presets.length > 0 && !next.busy) {
+    if (next.presets.length > 0 && !next.busy && !next.needsRefresh) {
       dom.presets.appendChild(el('span', 'panel-presets-label', '推荐：'));
       for (var i = 0; i < next.presets.length; i++) {
         (function (question) {
@@ -546,17 +735,21 @@
   }
 
   /**
-   * 发送一个问题。空内容不发；忙碌时不发（与输入框 `disabled` 同一条规则）。
+   * 发送一个问题。加载时可以先写草稿，准备好后再发送。
    *
-   * 输入框回车与预置问题按钮都走这里：两条入口的挡空/挡忙规则必须同一份，
-   * 否则一个能发一个不能，用户会以为按钮坏了。
+   * 回车、发送按钮和预置问题共用相同规则。
    */
   function askQuestion(question) {
     var text = typeof question === 'string' ? question.trim() : '';
-    if (text === '') return;
-    if (state && state.busy) return;
+    if (text === '' || !state || !state.symbol || state.busy || state.needsRefresh) return;
     vscode.postMessage({ type: 'ask', question: text });
     dom.input.value = '';
+    updateSendButton();
+    dom.input.focus();
+  }
+
+  function updateSendButton() {
+    dom.send.disabled = !state || dom.input.disabled || state.busy || dom.input.value.trim() === '';
   }
 
   /** 发送当前输入。空内容不发。 */
@@ -612,6 +805,8 @@
   /* ---------------------------------------------------------------- */
 
   function bindInput() {
+    dom.input.addEventListener('input', updateSendButton);
+    dom.send.addEventListener('click', send);
     dom.input.addEventListener('keydown', function (event) {
       // Enter 发送、Shift+Enter 换行；输入法组字中的 Enter 不发送。
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {

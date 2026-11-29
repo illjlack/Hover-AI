@@ -10,6 +10,7 @@ import type { LayerName } from './llm/schema.ts';
 export interface RuntimeConfig {
   baseUrl: string;
   model: string;
+  provider?: 'openai';
   /**
    * 每层输出上限（按层注入，见 doc 01 §2.0）。数值的唯一来源是 doc 01 §2.0，
    * 这里必须与之一致：L0=66 / L1=158 / L2=388 / L3=710 / L4=365。
@@ -81,6 +82,12 @@ export const DEFAULT_CONFIG: Readonly<RuntimeConfig> = Object.freeze({
 export function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
   const defined = Object.entries(overrides).filter(([, value]) => value !== undefined);
   return { ...DEFAULT_CONFIG, ...Object.fromEntries(defined) };
+}
+
+export const DEFAULT_OPENAI_MODEL = 'gpt-4.1-mini';
+
+export function openAiRuntime(config: RuntimeConfig, model: string): RuntimeConfig {
+  return { ...config, provider: 'openai', baseUrl: 'https://api.openai.com', model };
 }
 
 /* ------------------------------------------------------------------ */

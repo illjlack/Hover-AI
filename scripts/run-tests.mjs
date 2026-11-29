@@ -89,7 +89,7 @@ if (files.length === 0) {
 
 files.sort();
 
-const nodeArgs = ['--test'];
+const nodeArgs = ['--test', '--test-reporter=tap'];
 if (wantCov) {
   // Node 22 内置阈值判定：低于阈值时 node 自身打印
   // `... does not meet threshold of N%` 并以非 0 退出（实测 v22.23.2，见下）。
