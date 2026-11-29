@@ -1,0 +1,53 @@
+# 排除源码与中间产物
+src/**
+test/**
+eval/**
+scripts/**
+docs/**
+**/*.ts
+**/*.map
+**/tsconfig*.json
+**/.git/**
+
+# 不打包 node_modules（运行时副本已在 dist/vendor/）
+node_modules/**
+
+# 排除无用文档
+CHANGELOG.md
+
+# 以下为 05 §3.4 规格未覆盖、但必须排除的项（指挥官裁定，2026-11-27）
+# vsce 不读 .gitignore，所以 .gitignore 里排除了的东西这里必须再写一遍。
+tmp/**
+release/**
+.claude/**
+coverage/**
+esbuild.mjs
+.gitignore
+
+# ── 凭据：绝不允许进分发包 ────────────────────────────────────────────────
+# 为什么单独列一段：`.gitignore` 管的是「会不会进 git 历史」，`.vscodeignore` 管的是
+# 「会不会进 .vsix」。**这是两个独立的泄露面**——一个文件可以既没进 git、又被 vsce
+# 打进包里分发出去。用户 2026-11-28 把网关令牌放在仓库根（`./key`，51 字节、无扩展名），
+# 而 vsix 是要分发的（至少会传到 Remote 主机），打进去就等于公开。
+#
+# 实测：0.3.3 包内 13 个文件，不含这些；但那是因为它们在 `.gitignore` 里、而 vsce
+# 的默认排除规则恰好也不含无扩展名文件——**这是巧合，不是契约**。一旦有人把令牌改名成
+# `api-key.txt` 或 `.env`，默认规则就放行了。下面的规则把它变成契约。
+#
+# 与 `.gitignore` 的凭据段保持同一份名单，改一处要改两处。
+key
+token
+*.key
+*.token
+*.secret
+config.json
+.env
+.env.*
+**/key
+**/token
+**/*.key
+**/*.token
+**/*.secret
+**/config.json
+**/.env
+**/.env.*

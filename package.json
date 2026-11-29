@@ -1,0 +1,277 @@
+{
+  "name": "hover-ai",
+  "displayName": "Hover AI 代码讲解",
+  "description": "悬停即解释 OpenHarmony 源码：本地符号 + 缓存 + 内部 LLM 网关三级回答",
+  "version": "0.3.15",
+  "publisher": "liushisheng",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "engines": {
+    "vscode": "^1.104.0",
+    "node": ">=22"
+  },
+  "categories": ["Programming Languages", "Education", "Other"],
+  "keywords": ["hover", "explain", "code", "cpp", "openharmony", "llm"],
+  "main": "./dist/extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": [
+    "onLanguage:cpp",
+    "onLanguage:c",
+    "onLanguage:arkts",
+    "onLanguage:typescript",
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "hoverAi.explainSymbol", "title": "解释当前符号", "category": "Hover AI" },
+      { "command": "hoverAi.openPanel", "title": "打开讲解面板", "category": "Hover AI" },
+      { "command": "hoverAi.setToken", "title": "设置网关令牌", "category": "Hover AI" },
+      { "command": "hoverAi.clearCache", "title": "清空缓存", "category": "Hover AI" },
+      { "command": "hoverAi.cacheStats", "title": "缓存统计", "category": "Hover AI" },
+      { "command": "hoverAi.showLog", "title": "显示日志", "category": "Hover AI" },
+      { "command": "hoverAi.diagnose", "title": "诊断环境与网关", "category": "Hover AI" },
+      { "command": "hoverAi.warmFile", "title": "预热当前文件", "category": "Hover AI" },
+      { "command": "hoverAi.warmFolder", "title": "预热目录…", "category": "Hover AI" },
+      { "command": "hoverAi.rebuildIndex", "title": "重建符号索引", "category": "Hover AI" },
+      { "command": "hoverAi.explainDeeper", "title": "深入解释", "category": "Hover AI" },
+      { "command": "hoverAi.showRelations", "title": "查看调用关系", "category": "Hover AI" },
+      { "command": "hoverAi.askAbout", "title": "问一个问题", "category": "Hover AI" },
+      { "command": "hoverAi.clearChat", "title": "清空本次对话", "category": "Hover AI" },
+      { "command": "hoverAi.retryThis", "title": "重试上一次解释", "category": "Hover AI" },
+      { "command": "hoverAi.editNote", "title": "编辑笔记", "category": "Hover AI" },
+      { "command": "hoverAi.searchNotes", "title": "搜索笔记", "category": "Hover AI" },
+      { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" }
+    ],
+    "keybindings": [
+      {
+        "command": "hoverAi.explainSymbol",
+        "key": "ctrl+alt+h",
+        "mac": "cmd+alt+h",
+        "when": "editorTextFocus && editorLangId =~ /^(cpp|c|arkts|typescript)$/"
+      }
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "hoverAi-panel-container",
+          "title": "Hover AI",
+          "icon": "media/panel.svg"
+        }
+      ]
+    },
+    "views": {
+      "hoverAi-panel-container": [
+        {
+          "type": "webview",
+          "id": "hoverAi-panel",
+          "name": "讲解",
+          "icon": "media/panel.svg",
+          "when": "config.hoverAi.enabled"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Hover AI",
+      "properties": {
+        "hoverAi.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用悬停 AI 解释。关闭后完全不注册悬停 provider，悬停行为与未安装本扩展时一致（03 §1.3 的 C-7）；重新勾上时无需重载窗口，扩展会补一次真注册。"
+        },
+        "hoverAi.enabledLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "cpp",
+            "c"
+          ],
+          "description": "启用悬停解释的语言 ID 列表。M3 只支持 cpp 与 c；M5 起可加 arkts、typescript。把自己不用的语言删掉，可避免在这些文件上多做一次解析与网关请求。"
+        },
+        "hoverAi.baseUrl": {
+          "type": "string",
+          "scope": "application",
+          "default": "http://gateway.example.invalid",
+          "description": "OpenAI 兼容网关地址（不带 /v1）。改错会导致所有解释变成「网关不可达」，此时只走本地缓存与离线提示，不会阻塞编辑器。**限定为 application 作用域**：.vscode/settings.json 之类的仓库内配置改不动它。原因见下一条。"
+        },
+        "hoverAi.model": {
+          "type": "string",
+          "default": "deepseek-v4.1-flash",
+          "description": "模型别名。换成别的模型不会作废内容缓存（内容键不含 model），也不会改变进程内镜像键——镜像键是 `relPath#符号名`（core/hover-state.ts 的 memoryKeyOf），与 model 无关。切换前请先跑评估集。"
+        },
+        "hoverAi.authMode": {
+          "type": "string",
+          "enum": [
+            "secretStorage",
+            "configFile",
+            "env"
+          ],
+          "scope": "application",
+          "default": "secretStorage",
+          "description": "令牌来源：secretStorage / configFile / env。扩展宿主默认不继承 shell 环境变量，改成 env 在本机多半会读不到令牌；拿不到令牌时状态栏会显示离线，并提示运行「设置网关令牌」。**限定为 application 作用域**，与 baseUrl 同理。"
+        },
+        "hoverAi.maxOutputTokens": {
+          "type": "number",
+          "default": 800,
+          "minimum": 100,
+          "maximum": 2000,
+          "description": "输出 token 的全局封顶（cap，只封顶不设定值）。实际注入 = min(该层 layerMaxTokens, 本值)；调小到低于某层会截断该层输出、导致 JSON 非法，调大只增加延迟不提高完整性。"
+        },
+        "hoverAi.layerMaxTokens": {
+          "type": "object",
+          "default": {
+            "L0": 66,
+            "L1": 158,
+            "L2": 388,
+            "L3": 710,
+            "L4": 365
+          },
+          "description": "按层注入的 max_tokens 覆盖表（L0–L4 五个键）。数值的权威在 01 §2.0，这里只做展示与覆盖：改小会让该层的 JSON 被截断而解析失败，改大只会增加生成延迟。"
+        },
+        "hoverAi.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "采样温度。调高会让同一符号的解释在两次悬停间措辞不一致、并让评估集回归结果漂移；调低到 0 最稳定，但解释会更刻板。"
+        },
+        "hoverAi.hoverDelayMs": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3000,
+          "description": "【暂未生效，预留项】计划中：插件层在 provideHover 里额外等待多久才发起计算（ms）。当前版本没有任何延迟逻辑实现——src/vscode/hover.ts 里没有 setTimeout，改这个值不会改变行为。触发时机目前完全由编辑器的 editor.hover.delay 控制。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.hardTimeoutMs": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 1000,
+          "maximum": 10000,
+          "description": "单次 L0 请求的硬超时（ms）。到点后卡片显示「正在生成（可能较慢）」短块并带重试链接，而不是一直空白；调大意味着用户要盯着空白等更久，调得过小则几乎每次都只能看到重试短块。"
+        },
+        "hoverAi.hoverMaxLines": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 30,
+          "description": "悬停卡片最大行数。0 表示按编辑器字号自动计算（03 §7.2 的公式，14px 约 10 行 / 18px 约 8 行）；正数表示显式上限，改小会提前砍掉 why 等字段、把更多内容推到侧边栏。"
+        },
+        "hoverAi.prefetchDelayMs": {
+          "type": "number",
+          "default": 500,
+          "minimum": 0,
+          "maximum": 5000,
+          "description": "【暂未生效，预留项】计划中：光标静止多久后预取 L0（ms），0 表示关闭预取。当前版本没有预取——src/core/prefetch.ts 的 Prefetcher 类在生产路径上没有任何构造点（全仓只有定义与单测），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.dailyCallLimit": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "每日网关调用上限（悬停 L0/L1、面板 L0–L3 与追问共用同一本账，按真实发往网关的请求计数）。达到上限后不再发起新请求，只允许命中已有缓存；悬停卡片与面板会提示「额度已用完」及重置时间。账本落在扩展 globalStorage 的 budget.json，重启 VS Code 不会清零。设为 0 表示禁止任何新请求（只能看缓存）。"
+        },
+        "hoverAi.monthlyCallLimit": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 0,
+          "maximum": 10000000,
+          "description": "每月网关调用上限（与每日上限共用同一本账，按真实发往网关的请求计数）。达到上限后本月剩余时间不再发起新请求，只允许命中已有缓存；悬停卡片与面板会提示「额度已用完」，下月 1 日 0 点自动重置。账本落在扩展 globalStorage 的 budget.json，重启 VS Code 不会清零。设为 0 表示禁止任何新请求（只能看缓存）。"
+        },
+        "hoverAi.warmupConcurrency": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 4,
+          "description": "【暂未生效，预留项】计划中：预热时同时最多几个在途请求，上限锁 4（实测网关 16 并发开始出现 500）。当前版本没有预热调度器——src/core/warm/scheduler.ts 的 WarmScheduler 在生产路径上没有构造点，改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.warmupIntervalMs": {
+          "type": "number",
+          "default": 1100,
+          "minimum": 100,
+          "maximum": 60000,
+          "description": "【暂未生效，预留项】计划中：预热发号间隔（令牌桶出队间隔，与并发数无关）。当前版本没有预热调度器——src/core/warm/scheduler.ts 的 WarmScheduler 在生产路径上没有构造点，改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.logLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "error",
+            "warn",
+            "info",
+            "debug"
+          ],
+          "default": "info",
+          "description": "日志级别：off/error/warn/info/debug。调到 debug 会记录每次请求的耗时与分项，日志文件增长明显变快；调到 off 后出问题时没有任何本地线索可查。"
+        },
+        "hoverAi.cacheTtlDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "缓存条目闲置天数：`layer_contents` 里 `used_at` 早于“现在减去本天数”的行会被删掉，下次悬停重新请求网关。按“最后被读到的时间”计（命中会续期），不按创建时间；被删的内容会重新生成，不影响正确性。改动在下一轮容量维护生效（最多再写 64 次持久缓存，约 32 次悬停；一次悬停最多写 2 层），无需重启。设为 1 表示只保留一天内被读过的内容。"
+        },
+        "hoverAi.cacheMaxMb": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 64,
+          "maximum": 2048,
+          "description": "cache.db 内容上限（MB）：`layer_contents` 的逻辑字节数（未压缩长度之和）超过本值时，按“最久未被读过”优先淘汰，直到回到上限内。只淘汰内容行，符号索引不受影响；被淘汰的内容会重新生成。改动在下一轮容量维护生效（最多再写 64 次持久缓存，约 32 次悬停；一次悬停最多写 2 层），无需重启。调小不会立即腾出磁盘空间，要等下一轮维护。"
+        },
+        "hoverAi.noteAutosaveDebounceMs": {
+          "type": "number",
+          "default": 800,
+          "minimum": 200,
+          "maximum": 10000,
+          "description": "【暂未生效，预留项】计划中：笔记自动保存的防抖时长（ms）。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 读取这几个值的代码，没有任何消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.noteMaxChars": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 1000,
+          "maximum": 200000,
+          "description": "【暂未生效，预留项】计划中：单条笔记的字符上限，超出时拒绝保存而不截断。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 读取这个值，没有消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        },
+        "hoverAi.noteExportDir": {
+          "type": "string",
+          "default": "",
+          "description": "【暂未生效，预留项】计划中：全库导出的默认目录，空字符串表示每次弹保存对话框。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 的 readExportDir 读取，没有消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+        }
+      }
+    }
+  },
+  "bin": {
+    "hover-ai": "./dist/cli.js"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
+    "build": "node esbuild.mjs",
+    "build:watch": "node esbuild.mjs --watch",
+    "test": "node scripts/run-tests.mjs",
+    "test:cov": "node scripts/run-tests.mjs --cov",
+    "test:integration": "node scripts/run-tests.mjs \"test/integration/**/*.test.ts\"",
+    "test:live": "HOVER_AI_LIVE=1 node scripts/run-tests.mjs test/integration/client.live.test.ts",
+    "verify:dist": "node scripts/verify-dist.mjs",
+    "check:release": "node scripts/check-release-freshness.mjs",
+    "check:secrets": "node scripts/check-vsix-secrets.mjs",
+    "lint:expect": "node scripts/lint-expect.mjs ${HOVER_AI_EVAL_REPORT:+--body-source=$HOVER_AI_EVAL_REPORT}",
+    "lint:glossary": "node scripts/lint-glossary.mjs",
+    "cli": "node dist/cli.js",
+    "explain": "node dist/cli.js explain",
+    "eval": "node dist/cli.js eval",
+    "probe:build": "node esbuild.mjs --probe",
+    "package": "bash scripts/package.sh",
+    "install:local": "bash scripts/install-local.sh"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.96.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "^0.24.0",
+    "tree-sitter-c": "0.24.1",
+    "tree-sitter-cpp": "0.23.4",
+    "tree-sitter-typescript": "0.23.2",
+    "typescript": "5.9.3",
+    "web-tree-sitter": "0.25.10"
+  }
+}

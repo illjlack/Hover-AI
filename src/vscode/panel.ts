@@ -1,0 +1,1133 @@
+/**
+ * 追问面板的扩展侧：`WebviewViewProvider` + 消息协议 + 请求编排。
+ *
+ * 设计出处（逐条在下方标行号）：
+ * - `docs/design/03-extension-arch.md` §4.1（第 1356–1447 行）：为什么选 `WebviewView`，
+ *   以及 `contributes` 的四条硬约束；
+ * - 同文档 §4.2（第 1448–1490 行）：状态传递、`ready` 握手、`show(preserveFocus)`；
+ * - 同文档 §4.3（第 1491–1535 行）：面板结构（头部 sticky / 工具行 / L0–L3 / 追问区）；
+ * - 同文档 §4.4（第 1536–1601 行）：多轮上下文、`archived`、`bodyHash` 只做标注；
+ * - 同文档 §4.5（第 1602–1614 行）：定位用 `showTextDocument` + `revealRange(InCenter)`；
+ * - `docs/design/05-engineering.md` §M5（第 261 行）：面板专用 8s 上限 U14。
+ *
+ * 本文件属于 `src/vscode/**`，允许 import vscode；状态机与消息解析全部在
+ * `src/core/panel-model.ts`（纯逻辑、可单测、不 import vscode）。
+ *
+ * **本文件不碰 `contributes`**（任务硬要求 9）。给后续接线者的约束已在
+ * {@link PANEL_VIEW_TYPE} 与 {@link PanelController.resolveWebviewView} 的注释里写明。
+ */
+
+import * as vscode from 'vscode';
+
+import { presetsForSymbol } from '../core/prompt/presets.ts';
+
+import {
+  appendTurn,
+  clearChat as clearChatModel,
+  initialState,
+  markStopped,
+  PANEL_NARROW_BREAKPOINT_PX,
+  parseInboundMessage,
+  recentTurnsForPrompt,
+  setLayer,
+  setPresets,
+  switchSymbol,
+  toRenderTree,
+  type ChatTurn,
+  type LayerState,
+  type PanelInboundMessage,
+  type PanelLayer,
+  type PanelOutboundMessage,
+  type PanelState,
+  type PanelSymbol,
+} from '../core/panel-model.ts';
+
+/**
+ * 视图 id。必须与 `package.json` 的 `contributes.views['hoverAi-panel-container'][0].id`
+ * **逐字符相等**，否则 `registerWebviewViewProvider` 静默不生效（03 §4.1 硬约束 3 的
+ * 同一类问题：对不上只会 `warn`）。
+ *
+ * 容器 id 必须是 `hoverAi-panel-container`（连字符，**不能带点**），依据 03 §4.1
+ * 硬约束 1：schema 的 `pattern` 是 `^[a-zA-Z0-9_-]+$`；用点连接会被静默拒绝，
+ * 且一条坏描述会让**整个** `viewsContainers` 数组被丢弃（硬约束 2）。
+ * 两处描述符都要给 `icon: media/panel.svg`（硬约束 4：schema 必需项）。
+ */
+export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
+
+/**
+ * 面板专用请求超时，默认 **8000ms**。
+ *
+ * **这个 8s 与 hover 的 `hardTimeoutMs=2500` 是两个不同的数，不许互相替代**
+ * （05 §M5 第 261 行的 U14 原文：「8s 是面板专用上限……不是 hover 的
+ * `hardTimeoutMs=2500`，两个不要混」）。理由是用户主动点击、正文 320/600 汉字，
+ * 愿意等；hover 是鼠标悬停，必须快。改这里不影响 hover，反过来也一样。
+ */
+const DEFAULT_PANEL_TIMEOUT_MS = 8000;
+
+/** 请求在途时刷新已用时长的间隔（只用于 8s 进度提示，不是超时判定）。 */
+const ELAPSED_TICK_MS = 500;
+
+/** 在途请求的通道：层请求按层号去重，追问单独一个键。 */
+type RequestChannel = PanelLayer | 'followup';
+
+/**
+ * 在途请求的表键 = **符号身份 + 通道**。
+ *
+ * 为什么不能只用通道当键：`inFlight.has(layer)` 的语义是「这个符号的这一层已经在请求」，
+ * 但键里不含符号时，它实际表达的是「**任意**符号的这一层已经在请求」——切符号后新符号
+ * 的同层请求会被上一符号的残留条目挡掉，而上一符号的请求又已经被 abort、永远不会
+ * `endRequest` 删掉这条键，于是这一层对新符号**永远发不出去**（派单缺陷 1 的极端情况）。
+ * 加上 `symbolId` 后，键与符号同生命周期：切符号只需 abort 并删掉旧符号的键，
+ * 新符号的同层请求天然是一个不同的键。
+ *
+ * 用 `\u0000` 作分隔：`symbolId` 由 `relPath + name` 派生（`adapters.ts` 的
+ * `panelSymbolOf`），不含 NUL，拼接不会与层号或 `followup` 撞键。
+ */
+function channelKey(symbolId: string, channel: RequestChannel): string {
+  return `${symbolId}\u0000${channel}`;
+}
+
+/** 一次在途请求的句柄。 */
+interface InFlight {
+  /** 发起请求时的符号身份。切符号时按它筛出要 abort 的条目，事后也用它判结果是否过期。 */
+  symbolId: string;
+  controller: AbortController;
+  startedAt: number;
+}
+
+/** 层标题（用于复制到剪贴板与日志；与 `panel-model.ts` 的 `SECTION_TITLE` 同口径）。 */
+const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = {
+  L0: '一句话',
+  L1: '在这里的角色',
+  L2: '为什么这么写',
+  L3: '关联与数据流',
+};
+
+export interface PanelDeps {
+  /** L2 / L3 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
+  requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
+  requestFollowup: (
+    symbol: PanelSymbol,
+    question: string,
+    history: readonly ChatTurn[],
+    signal: AbortSignal
+  ) => Promise<string>;
+  /** 定位到符号（`showTextDocument` + `revealRange(InCenter)`，03 §4.5） */
+  locate: (symbol: PanelSymbol) => Promise<void>;
+  /** 写剪贴板 */
+  copy: (text: string) => Promise<void>;
+  /**
+   * 给用户可见的轻量反馈（缺陷 3/4）。
+   *
+   * 为什么是注入而不是在 `panel.ts` 里直接 `vscode.window.showWarningMessage`：本文件
+   * 虽然允许 import vscode（`src/vscode/**` 无禁令），但 `PanelController` 的可测性来自
+   * 「除 HTML 渲染与视图操作外不触碰宿主」——本仓库的 `node --test` 没有 VS Code 宿主，
+   * 测试里把 `vscode` 解析成空模块桩（`test/unit/panel-wiring.test.ts` 的同一手法）。
+   * 直接调 `vscode.window.*` 会让「定位失败要提示」这条逻辑在测试里只能靠猴补丁验证。
+   * 注入一个窄接口后，测试直接收集调用即可，扩展侧仍由 `extension.ts` 实现成
+   * `vscode.window.*`——架构上「谁认识宿主，谁实现副作用」也更干净。
+   *
+   * 可选：旧调用方（与既有单测）不传时退化为只记日志，不抛错。
+   */
+  notify?: (message: string, level: 'info' | 'warning') => void;
+  /** 日志 */
+  log: (event: string, data?: Record<string, unknown>) => void;
+  /** 面板专用超时，默认 8000（05 §M5 的 U14，**不是** hardTimeoutMs） */
+  panelTimeoutMs?: number;
+  /**
+   * 扩展根目录，用于 `localResourceRoots` 与 `webview.asWebviewUri` 拼 `media/panel.*`。
+   *
+   * 不在派单接口里，但 `registerWebviewViewProvider` 的 provider 拿不到
+   * `ExtensionContext`，没有它无法安全限定资源根。接线时传 `context.extensionUri`；
+   * 不传时退回「`__dirname/../media`」（打包后 `dist/extension.js` 的上一级即扩展根）。
+   */
+  extensionUri?: vscode.Uri;
+}
+
+/** 超时哨兵：`Promise.race` 用它区分「真超时」与「请求本身失败」。 */
+class PanelTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`面板请求超时（${timeoutMs}ms）`);
+    this.name = 'PanelTimeoutError';
+  }
+}
+
+/** 把任意异常转成一句人话（不弹通知，只写日志与层状态）。 */
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 生成随机 nonce。CSP 的 `script-src 'nonce-…'` 只放行带这个 nonce 的脚本，
+ * 因此 nonce 必须**每次 resolve 都重新生成**，不能用固定串。
+ *
+ * 用 `crypto.randomUUID()`（Node 22 / webview 宿主均可用）去掉连字符；
+ * 不引第三方库。
+ */
+function makeNonce(): string {
+  return globalThis.crypto.randomUUID().replace(/-/g, '');
+}
+
+/**
+ * 面板控制器。
+ *
+ * 生命周期（03 §4.2 第 1 点）：`resolveWebviewView` 只初始化一次并保存 `view` 引用；
+ * `postMessage` 在 webview 尚未创建时**会静默失败**，所以数据先暂存在 `pendingState`，
+ * 等 webview 脚本加载完发来 `{type:'ready'}` 再统一 flush。
+ */
+export class PanelController {
+  /** 供 `contributes.views` 的 `hoverAi-panel` 用；`registerWebviewViewProvider` 需要它。 */
+  readonly viewType: typeof PANEL_VIEW_TYPE = PANEL_VIEW_TYPE;
+
+  /**
+   * 注册选项。接线方必须这样注册，否则 `retainContextWhenHidden`（03 §4.2 第 2 点）
+   * 不生效——它在 `WebviewOptions` 里没有，只能放在注册参数里：
+   *
+   * ```ts
+   * context.subscriptions.push(
+   *   vscode.window.registerWebviewViewProvider(panel.viewType, panel, panel.registrationOptions)
+   * );
+   * ```
+   */
+  readonly registrationOptions = {
+    webviewOptions: { retainContextWhenHidden: true },
+  } as const;
+
+  private readonly deps: PanelDeps;
+  private readonly timeoutMs: number;
+
+  /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
+  private state: PanelState = initialState();
+
+  /** 已解析的 view；`undefined` 表示 webview 尚未创建或已 dispose。 */
+  private view: vscode.WebviewView | undefined;
+  /** 只注册一次的 webview 级监听器（`onDidReceiveMessage` / `onDidDispose`）。 */
+  private viewDisposables: vscode.Disposable[] = [];
+  /** webview 是否已发过 `{type:'ready'}`（未 ready 前不发数据，03 §4.2 第 1 点）。 */
+  private ready = false;
+  /** ready 之前要补发的状态（`postMessage` 在 webview 未创建时静默失败）。 */
+  private pendingState: PanelState | undefined;
+
+  /**
+   * 在途请求：`dispose()` 必须全部 abort（任务硬要求 8）。
+   *
+   * 键是 {@link channelKey} 的「符号身份 + 通道」复合串，不是裸通道号：切符号时按
+   * `symbolId` 筛出旧符号的条目 abort 并从表里删掉（见 {@link abortSymbolRequests}），
+   * 让新符号的同层请求能重新发出（缺陷 1 的修法要求第 3 条）。
+   */
+  private readonly inFlight = new Map<string, InFlight>();
+  /** 忙闲计时器（仅用于进度提示）。 */
+  private elapsedTimer: ReturnType<typeof setInterval> | undefined;
+  /**
+   * 用户点过「停止」，且还有被 abort 的请求没走完 `finally`。
+   *
+   * 为什么需要它：`stopAll()` 里 `markStopped()` 把骨架层改成「已停止」是同步的，
+   * 但被 abort 的请求会在**之后的微任务**里以 `AbortError` 走 `onRequestFailure`，
+   * 把那层再写成 `failed('aborted')`。`endRequest` 在最后一条请求收尾时据此再跑一次
+   * `markStopped()`，把迟到的 `aborted` 归一成「已停止」。
+   */
+  private stopRequested = false;
+  /** 最早一条在途请求的开始时间，用作 `busyElapsedMs` 的基准。 */
+  private busyStartedAt: number | undefined;
+  /** ready 前要补发的「聚焦输入框」请求（`askAbout` 走 `show(false)` 且要用户输入）。 */
+  private pendingFocusInput = false;
+
+  private disposed = false;
+
+  constructor(deps: PanelDeps) {
+    this.deps = deps;
+    this.timeoutMs =
+      deps.panelTimeoutMs !== undefined && Number.isFinite(deps.panelTimeoutMs) && deps.panelTimeoutMs > 0
+        ? deps.panelTimeoutMs
+        : DEFAULT_PANEL_TIMEOUT_MS;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 一、WebviewViewProvider（03 §4.2 第 1/2 点）                       */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * `WebviewViewProvider` 的实现体。由 extension.ts 交给
+   * `registerWebviewViewProvider(viewType, provider, { webviewOptions: { retainContextWhenHidden: true } })`。
+   *
+   * 只做**一次**初始化（重复回调直接忽略，除非旧 view 已 dispose 需要重建）。
+   */
+  resolveWebviewView(
+    view: vscode.WebviewView,
+    _context: vscode.WebviewViewResolveContext,
+    _token: vscode.CancellationToken
+  ): void {
+    if (this.disposed) return;
+    // 03 §4.2 第 1 点：已解析且仍存活时不再重复初始化。
+    if (this.view !== undefined) return;
+
+    this.view = view;
+    this.ready = false;
+
+    const mediaUri = this.mediaUri();
+
+    // 03 §4.2 第 2 点：`retainContextWhenHidden` 必须开——面板里有多轮对话，
+    // 隐藏后重建会丢历史；代价是一个 iframe 的内存，对话不多可接受。
+    //
+    // 注意类型差异：`WebviewView.webview.options` 的 `WebviewOptions` **没有**
+    // `retainContextWhenHidden`，它只能通过注册时的
+    // `registerWebviewViewProvider(viewType, provider, { webviewOptions: { retainContextWhenHidden: true } })`
+    // 指定。所以这里只设 `enableScripts` 与资源根，保留上下文的开关由
+    // {@link registrationOptions} 交给接线方。
+    //
+    // `localResourceRoots` 限定到 `media/`，webview 读不到扩展其它文件。
+    view.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [mediaUri],
+    };
+
+    view.webview.html = this.renderHtml(view.webview, mediaUri);
+
+    this.viewDisposables.push(
+      view.webview.onDidReceiveMessage((raw: unknown) => this.onMessage(raw)),
+      view.onDidDispose(() => this.onViewDisposed(view))
+    );
+
+    // 缺陷 2：dispose 后重建时，把内存里还活着的状态重新排进 `pendingState`。
+    //
+    // 为什么不能只在 `onReady` 里「pendingState 为空就推当前 state」：`pendingState` 的
+    // 原语义是「ready 之前的最新一份状态快照」，而 `post()` 在 view 为 undefined 时也会
+    // 往这里写——如果 `onReady` 无条件兜底推 `this.state`，那么「旧 view 销毁前最后一次
+    // push 的快照」会被当成已消费、覆盖掉当前值，语义就变成了两份缓存的竞争。seed 放在
+    // `resolveWebviewView` 更准确：此刻新旧 view 交替已经结束，`this.state` 就是应当
+    // 显示的唯一真相（`onViewDisposed` 按 03 §4.4 故意保留 turns/archived）。
+    //
+    // 注意 `onViewDisposed` 里 `pendingState = undefined` 那一行**不删**：它清掉的是
+    // 「发往已死 view 的快照」，与这里的重新 seed 配合正好是「死了就丢、活了再给」。
+    // 若之后有任何 `showSymbol` 在 ready 前又改状态，`pushState()` 会覆盖这份 seed，
+    // 行为与首次 resolve 完全一致。
+    this.pendingState = this.state;
+
+    this.deps.log('panel.resolve', { viewType: this.viewType });
+  }
+
+  /** webview 被销毁：释放句柄与在途请求，**不清空状态与归档**（03 §4.4）。 */
+  private onViewDisposed(view: vscode.WebviewView): void {
+    if (this.view !== view) return;
+    this.view = undefined;
+    this.ready = false;
+    this.pendingState = undefined;
+    this.disposeViewListeners();
+    // 面板关闭后请求继续跑没有意义：abort 全部在途请求（与 dispose 同口径）。
+    this.abortAll();
+    this.deps.log('panel.viewDisposed', {});
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 二、对外方法                                                       */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 打开面板并展示某符号。
+   *
+   * `preserveFocus=true` 用于 `openPanel`（只「看」，保留编辑器焦点）；
+   * `false` 用于 `explainDeeper` / `showRelations` / `askAbout`（后面要读新内容或输入）。
+   * 依据 03 §4.2 第 3 点（第 1483–1487 行）。
+   *
+   * 折叠态处理（03 §4.2 流程图第 1461 行）：`view.visible === false`（被折叠）时
+   * 先 `show(true)` 展开，再 `show(preserveFocus)`。
+   */
+  async showSymbol(
+    symbol: PanelSymbol,
+    opts: {
+      preserveFocus: boolean;
+      autoLayer?: PanelLayer;
+      /** 预置问题（`core/prompt/presets.ts` 的 `generatePresets` 结果，≤3 条）。 */
+      presets?: readonly string[];
+      /** 展开后把焦点放进输入框（`askAbout` 用；其它入口不抢焦点）。 */
+      focusInput?: boolean;
+    }
+  ): Promise<void> {
+    if (this.disposed) return;
+
+    const previousSymbolId = this.state.symbol === null ? null : this.state.symbol.symbolId;
+    this.state = switchSymbol(this.state, symbol);
+    // 缺陷 1：切符号必须 abort 旧符号的全部在途请求。
+    //
+    // 仅在 `symbolId` 真的变化时才做：`switchSymbol` 对同一 `symbolId` 只更新元数据
+    // （`panel-model.ts:161`），此时旧请求的结论对新状态仍然有效，abort 掉会让
+    // 「悬停同一符号不同行」这种常见操作平白多一次重请求。唯一判据是
+    // `PanelSymbol.symbolId`——任务要求里唯一可靠的符号身份，不做别的推断。
+    if (previousSymbolId !== symbol.symbolId) {
+      const aborted = this.abortSymbolRequests(previousSymbolId);
+      if (aborted > 0) {
+        this.deps.log('panel.symbolSwitched.abort', { from: previousSymbolId, aborted });
+      }
+    }
+    if (opts.presets !== undefined) {
+      this.state = setPresets(this.state, opts.presets);
+    } else {
+      // 预置问题必须**每次切符号都重算**：`switchSymbol` 把 `presets` 重置成 `[]`
+      // （`panel-model.ts` 的实现），不在这里补就永远是空的——`generatePresets`
+      // 此前生产零调用方，面板上的「推荐：」一行因此从不出现。
+      //
+      // 输入只有 `name` 与（可能有的）`kind`：`trap`（来自 L1）、`callerCount`
+      // （跨文件索引，恒 null）、`returnType` / `paramNames`（要解析签名）此刻都拿
+      // 不到。`presetInputOf` 对缺字段一律填 `null`/空数组、不伪造，于是结果退化成
+      // 「基于名字和种类的通用问题」，而兜底那条永远存在——不会空一行。
+      //
+      // 调用方显式传 `opts.presets` 时以它为准（拿到 L1 trap 之后再算更贴切的一版）。
+      this.state = setPresets(this.state, presetsForSymbol(symbol));
+    }
+    this.deps.log('panel.showSymbol', {
+      symbolId: symbol.symbolId,
+      preserveFocus: opts.preserveFocus,
+      autoLayer: opts.autoLayer ?? null,
+    });
+
+    // 从未解析过 view 时用 `<viewId>.focus` 触发 VS Code 解析 provider；解析是同步的，
+    // 但 ready 握手仍是异步的，所以后续数据走 pendingState。
+    if (this.view === undefined) {
+      try {
+        await vscode.commands.executeCommand(`${this.viewType}.focus`);
+      } catch (err) {
+        // 该命令在 VS Code 1.96 可用；万一不可用只记日志，不打扰用户。
+        this.deps.log('panel.focusCommandFailed', { error: errorText(err) });
+      }
+    }
+
+    this.reveal(opts.preserveFocus);
+    if (opts.focusInput === true) {
+      if (this.ready) {
+        this.post({ type: 'focus-input', presets: [...this.state.presets] });
+      } else {
+        this.pendingFocusInput = true;
+      }
+    }
+    this.pushState();
+
+    if (opts.autoLayer !== undefined) {
+      await this.requestLayer(opts.autoLayer);
+    }
+  }
+
+  /** `hoverAi.retryThis` / 面板「重试」：重新请求某层。 */
+  async retry(layer: PanelLayer): Promise<void> {
+    if (this.disposed) return;
+    await this.requestLayer(layer);
+  }
+
+  /** `hoverAi.clearChat`：真删当前符号对话（面板关闭不算，03 §4.4 第 1597 行）。 */
+  clearChat(): void {
+    if (this.disposed) return;
+    this.state = clearChatModel(this.state);
+    this.pushState();
+    this.deps.log('panel.clearChat', {});
+  }
+
+  /** 扩展侧主动推一次 state（配置变更等）。 */
+  refresh(): void {
+    if (this.disposed) return;
+    this.pushState();
+  }
+
+  /**
+   * 释放：abort 全部在途请求、清掉状态与句柄，但**不清空 `archived`**——
+   * 归档会话是用户资产（03 §4.4 第 1587 / 1592–1593 行），扩展 reload 后若同一
+   * 事件循环再次 activate，不应由「dispose 清理」把它抹掉；真正的删除入口只有
+   * `hoverAi.clearChat`，且只删当前符号。
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    this.abortAll();
+    this.stopElapsedTimer();
+    this.disposeViewListeners();
+
+    const archived = this.state.archived;
+    this.state = initialState();
+    // 显式保留归档并注释理由（否则后来者会以为是漏了清）。
+    this.state = { ...this.state, archived };
+
+    this.view = undefined;
+    this.ready = false;
+    this.pendingState = undefined;
+    this.deps.log('panel.dispose', { archivedCount: archived.length });
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 三、消息处理（webview 是不可信输入，任务硬要求 6）                  */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 任何消息处理异常都只记日志，**不弹通知**：webview 侧脚本可能被用户修改、
+   * 可能是旧版本缓存，异常不该打断编辑器。
+   */
+  private onMessage(raw: unknown): void {
+    try {
+      const message = parseInboundMessage(raw);
+      if (message === null) {
+        this.deps.log('panel.message.invalid', { rawType: typeof raw });
+        return;
+      }
+      this.deps.log('panel.message', { type: message.type });
+      this.dispatch(message);
+    } catch (err) {
+      this.deps.log('panel.message.error', { error: errorText(err) });
+    }
+  }
+
+  /** 消息分发。异步动作一律 `void` 调用，避免未处理的 rejection。 */
+  private dispatch(message: PanelInboundMessage): void {
+    switch (message.type) {
+      case 'ready':
+        this.onReady();
+        return;
+      case 'ask':
+        void this.ask(message.question);
+        return;
+      case 'retry':
+        void this.retry(message.layer);
+        return;
+      case 'locate':
+        void this.locate();
+        return;
+      case 'copy':
+        void this.copyAll();
+        return;
+      case 'clear-chat':
+        this.clearChat();
+        return;
+      case 'stop':
+        this.stopAll();
+        return;
+      case 'expand-archived':
+        this.expandArchived(message.symbolId);
+        return;
+    }
+  }
+
+  /**
+   * 展开某个归档会话（webview 点击「关于 XXX 的对话（N 轮）」，03 §4.4 第 1592–1593 行）。
+   *
+   * 做法：**直接复用 `switchSymbol`**，不自己复制/拼接 turns、不新增 `PanelState` 字段。
+   * `switchSymbol` 本来就有「切回已归档的符号时把它的 turns 取回、并从 `archived`
+   * 移除」这一条（`panel-model.ts` 的实现细节 2，单测 `panel-model.test.ts` 覆盖），
+   * 所以展开 = 切回该符号；当前符号原有的非空会话会同时进归档，两边都不丢。
+   * 状态推给 webview 走 `pushState()`：`ready` 之前只会暂存在 `pendingState`，
+   * 不会出现「未 ready 就 postMessage 导致静默失败」。
+   *
+   * 不调 `showSymbol`：那条路径还会 `reveal()` 并可能 `await executeCommand`，
+   * 对「面板里点一个归档项」是多余副作用（用户没要求切换焦点）。
+   *
+   * 局限（受现有 `PanelState` 形状所限，`panel-model.ts` 不在本次授权内）：
+   * 1. 没有「只读地看归档、同时保留当前符号」的表达，所以这是一次真正的**切回**：
+   *    面板当前符号变成被展开的那个符号，头部标题随之变化。
+   * 2. `switchSymbol` 会把 `layers` 重置为骨架（旧符号的 L2/L3 不能挂到新符号上）。
+   *    这里补请求 L0/L1 把面板从四个骨架里救出来。**这两层没有任何缓存，就是两次真实的
+   *    网关请求**（`03 §4.2` 第 1466 行的「渲染标题 + L0/L1 + L2 骨架」描述的是**渲染顺序**，
+   *    不是「L0/L1 已就绪」；原注释把它读成「0ms 出内容」是误读，见
+   *    `docs/notes/commander-open-issues.md` §44.1）。
+   *    L2/L3 保持骨架，等用户自己深入或重试，与首次打开符号的行为一致。
+   *
+   * 找不到 `symbolId` 时不抛错、不改状态，只记日志（webview 可能持有过期列表）。
+   */
+  private expandArchived(symbolId: string): void {
+    const entry = this.state.archived.find((item) => item.symbol.symbolId === symbolId);
+    if (entry === undefined) {
+      this.deps.log('panel.expandArchived.missing', { symbolId });
+      return;
+    }
+    const previousSymbolId = this.state.symbol === null ? null : this.state.symbol.symbolId;
+    this.state = switchSymbol(this.state, entry.symbol);
+    // 与 `showSymbol` 同一口径：展开归档也是一次切符号，旧符号的在途请求必须 abort，
+    // 否则旧结果会在 `applyLayer` 处被符号校验拦下（内容不会错），但连接会白跑到底，
+    // 且旧符号的键会一直占着表（缺陷 1 的第三种暴露面）。
+    this.abortSymbolRequests(previousSymbolId);
+    this.deps.log('panel.expandArchived', {
+      symbolId,
+      turnCount: this.state.turns.length,
+      remainingArchived: this.state.archived.length,
+    });
+    this.pushState();
+    void this.requestLayer('L0');
+    void this.requestLayer('L1');
+  }
+
+  /**
+   * `{type:'ready'}` 握手（03 §4.2 第 1 点第 1475–1476 行）。
+   * 收到后才允许 `postMessage`；此前状态暂存在 `pendingState`。
+   */
+  private onReady(): void {
+    this.ready = true;
+    const pending = this.pendingState;
+    this.pendingState = undefined;
+    if (pending !== undefined) {
+      this.post({ type: 'state', payload: pending });
+    }
+    // 只有显式请求过「聚焦输入框」才补发（`askAbout`）。不按 presets 有无自动聚焦：
+    // 每次 state 推送都抢焦点会打断正在读代码的用户。
+    if (this.pendingFocusInput) {
+      this.post({ type: 'focus-input', presets: pending === undefined ? [] : pending.presets });
+    }
+    this.pendingFocusInput = false;
+    this.deps.log('panel.ready', {});
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 四、动作实现                                                       */
+  /* ---------------------------------------------------------------- */
+
+  /** 追问。带最近 2 轮上下文（03 §4.4 第 1556–1558 行）。 */
+  private async ask(question: string): Promise<void> {
+    const symbol = this.state.symbol;
+    if (symbol === null) {
+      this.deps.log('panel.ask.noSymbol', {});
+      return;
+    }
+    if (this.inFlight.has(channelKey(symbol.symbolId, 'followup'))) {
+      this.deps.log('panel.ask.busy', {});
+      return;
+    }
+
+    const controller = new AbortController();
+    this.beginRequest(symbol.symbolId, 'followup', controller);
+    const history = recentTurnsForPrompt(this.state.turns);
+
+    try {
+      const answer = await this.withTimeout(
+        this.deps.requestFollowup(symbol, question, history, controller.signal),
+        controller
+      );
+      // 缺陷 1 的同一类校验：追问的答案也要绑定发问时的符号。切符号后到达的旧回答
+      // 若直接 `appendTurn`，就会挂在**新符号**的对话里，比层内容串台更糟——
+      // 用户会读到「关于 B 的一段 AI 回答」并且它来自对 A 的提问。追加前先比
+      // `symbolId`，不匹配只记日志、丢弃（此时已 `abort`，这条路径只是兜底）。
+      if (this.state.symbol?.symbolId !== symbol.symbolId) {
+        this.deps.log('panel.followup.stale', { symbolId: symbol.symbolId });
+        return;
+      }
+      this.state = appendTurn(this.state, {
+        question,
+        answer,
+        at: Date.now(),
+        // 答案基于「发起请求时」的 bodyHash；打卡片时与当前值比较（03 §4.4）。
+        bodyHash: symbol.bodyHash,
+      });
+    } catch (err) {
+      this.onRequestFailure(symbol.symbolId, 'followup', err);
+    } finally {
+      // 成功与否都走同一次 pushState，避免双推。
+      this.endRequest(symbol.symbolId, 'followup');
+      this.pushState();
+    }
+  }
+
+  /** 重新请求某一层。 */
+  private async requestLayer(layer: PanelLayer): Promise<void> {
+    const symbol = this.state.symbol;
+    if (symbol === null) {
+      this.deps.log('panel.layer.noSymbol', { layer });
+      return;
+    }
+    // 去重按「符号 + 层」判：切符号后新符号的同层请求是另一个键，不会被旧符号的
+    // 残留条目挡掉（缺陷 1 的极端情况：B 自己的 L0 永远发不出去）。
+    const key = channelKey(symbol.symbolId, layer);
+    if (this.inFlight.has(key)) {
+      this.deps.log('panel.layer.busy', { layer });
+      return;
+    }
+
+    const controller = new AbortController();
+    // 只有失败/不支持态才回到骨架；已有内容时保持显示，避免闪空（setLayer 和对 webview
+    // 的 `state` 推送都受这条约束）。`setLayer` 会拒绝 content→skeleton，所以下面这行
+    // 对已有内容的层是空操作，对 skeleton/failed 是幂等重置。
+    this.state = setLayer(this.state, layer, { kind: 'skeleton' });
+    this.beginRequest(symbol.symbolId, layer, controller);
+    this.pushState();
+
+    try {
+      const result = await this.withTimeout(
+        this.deps.requestLayer(symbol, layer, controller.signal),
+        controller
+      );
+      // 缺陷 1 的核心修法：结果交给 `applyLayer` 落库，由它做符号校验。
+      //
+      // 校验只比 `symbolId`：它是 `PanelSymbol` 里唯一稳定的身份（行号会随编辑移动，
+      // `name` 可能与别的符号同名）。`abort` 之外再加这道校验，是因为 abort 是
+      // **尽力而为**的——请求可能在 abort 到达前就已完成并入队 resolve，或者底层
+      // 适配器并不检查 signal。没有这道校验，A 的 L0 文本会直接写进 B 的 `layers`，
+      // 屏幕上就是「B 的标题 + A 的原文」，而且 `pushState` 之后无人能自愈。
+      this.applyLayer(symbol.symbolId, layer, result);
+    } catch (err) {
+      this.onRequestFailure(symbol.symbolId, layer, err);
+    } finally {
+      this.endRequest(symbol.symbolId, layer);
+      this.pushState();
+    }
+  }
+
+  /**
+   * 层请求失败：已有内容时**保留旧内容**（旧解释仍可能有参考价值），只记日志；
+   * 否则置 failed，交给面板显示重试按钮。
+   *
+   * `symbolId` 必传：失败分支同样会写状态（置 `failed`）或向 webview 发 `error`，
+   * 与 {@link applyLayer} 是同一类陈旧写入。A 的请求在被切走后超时，若不校验，
+   * B 的面板上会冒出一条「请求失败：已超 8 秒」——用户从没为 B 发过这个请求。
+   * 契约放这里而不是让调用方各自守卫：漏掉一个调用点就重现原缺陷。
+   */
+  private onRequestFailure(symbolId: string, key: RequestChannel, err: unknown): void {
+    const message = this.failureMessage(err);
+    this.deps.log('panel.request.failed', { key, error: message });
+
+    if (this.state.symbol?.symbolId !== symbolId) {
+      this.deps.log('panel.request.stale', { key, symbolId });
+      return;
+    }
+
+    if (key === 'followup') {
+      // 追问没有可保留的旧内容：只把错误推给 webview，不追加一条空回答。
+      if (message !== 'aborted') this.post({ type: 'error', message });
+      return;
+    }
+
+    const current = this.state.layers[key];
+    if (current.kind === 'content') {
+      this.deps.log('panel.layer.keepContent', { layer: key });
+      return;
+    }
+    this.applyLayer(symbolId, key, { kind: 'failed', message });
+  }
+
+  /** 超时/取消/普通错误 → 面板文案。取消不显示为错误。 */
+  private failureMessage(err: unknown): string {
+    if (err instanceof PanelTimeoutError) {
+      // 8s 是面板专用上限（05 §M5 U14），与 hover 的 2500ms 无关。
+      return `已超 ${Math.round(this.timeoutMs / 1000)} 秒未返回，点「重试」再试一次`;
+    }
+    if (err instanceof Error && err.name === 'AbortError') return 'aborted';
+    return `请求失败：${errorText(err)}`;
+  }
+
+  /**
+   * 写入层结果。
+   *
+   * 只靠随后的 `pushState()` 把整份 `PanelState` 推给 webview，**不额外发 `append`**：
+   * 发 `append` 再发 `state` 会让 webview 连画两次（`append` 一次、`state` 又一次），
+   * 且两份数据的来源不同容易漂移。`PanelOutboundMessage` 里的 `append` 类型因此
+   * 保留为协议的一部分（webview 认识它），但当前实现走单一 `state` 通道。
+   *
+   * 符号校验放在**本函数**里（写库的最后一关），而不是只在 `requestLayer` 的调用点：
+   * 任务是「`applyLayer` 必须校验 `symbolId`」——把守卫写在唯一写入点上，之后新增
+   * 任何调用者都不可能绕过。
+   *
+   * 不匹配时直接返回 `false`、不改 state；调用方的 `finally` 仍会 `pushState()`，
+   * 推出去的就是原样旧状态，比「推送前静默跳过」更容易在日志/回放里核对。
+   */
+  private applyLayer(symbolId: string, layer: PanelLayer, result: LayerState): boolean {
+    if (this.state.symbol?.symbolId !== symbolId) {
+      this.deps.log('panel.layer.stale', { layer, symbolId });
+      return false;
+    }
+    this.state = setLayer(this.state, layer, result);
+    return true;
+  }
+
+  /**
+   * 定位：`deps.locate` 内部走 `showTextDocument` + `revealRange(InCenter)`（03 §4.5）。
+   *
+   * 缺陷 3：失败必须让用户看见。原先异常只 `log`，用户点「定位」后屏幕毫无变化，
+   * 分不清是「按钮没生效」还是「文件不在工作区」。文案区分两种原因：
+   * - 异常：把原因带出来（多半是文件被删/权限/未打开）；
+   * - `deps.locate` 正常返回但没能定位（`extension.ts` 的 `resolveSymbolUri` 找不到文件）：
+   *   那条路径原先是「warn 后 return」，从控制器视角看是成功——所以这里无法区分，
+   *   改由 `extension.ts` 自己抛错（见该文件注释），控制器统一按异常分支提示。
+   *   **这正是把提示收敛到一处的理由**：如果控制器还要猜「完成得算不算成功」，
+   *   两处就得维护同一套成败判定。
+   */
+  private async locate(): Promise<void> {
+    const symbol = this.state.symbol;
+    if (symbol === null) {
+      // 空面板点「定位」：按钮不该是死的，但也没有可定位的对象，给一句原因。
+      this.notifyUser('定位失败：面板里还没有符号', 'warning');
+      return;
+    }
+    try {
+      await this.deps.locate(symbol);
+    } catch (err) {
+      this.deps.log('panel.locate.failed', { error: errorText(err) });
+      this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  /**
+   * 复制整份讲解（头部 + 各层 + 对话）到剪贴板。
+   *
+   * 缺陷 4：成功也要有反馈。剪贴板写入没有可见效果，用户只能靠「再粘贴一次」自证；
+   * 而这份文本可能有好几百字，粘贴失败时很难判断是不是没复制上。用 `info` 级别的
+   * 非模态提示（`extension.ts` 注入成 `showInformationMessage`），不弹模态框。
+   * 失败同理给 `warning`，而不是只写日志。
+   */
+  private async copyAll(): Promise<void> {
+    try {
+      await this.deps.copy(this.buildCopyText());
+      this.notifyUser('已复制讲解到剪贴板', 'info');
+    } catch (err) {
+      this.deps.log('panel.copy.failed', { error: errorText(err) });
+      this.notifyUser(`复制失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  /**
+   * 给用户发一条轻量提示。
+   *
+   * `deps.notify` 是可选注入（见 `PanelDeps.notify` 的理由）：没接的调用方只少了
+   * 可见反馈，功能本身不受影响，所以这里不强制。提示失败绝不影响主流程——
+   * 连 `notify` 自己抛错都吞掉（它只是宿主侧的一次 `show*Message`）。
+   */
+  private notifyUser(message: string, level: 'info' | 'warning'): void {
+    try {
+      this.deps.notify?.(message, level);
+    } catch (err) {
+      this.deps.log('panel.notify.failed', { error: errorText(err) });
+    }
+  }
+
+  /** 纯文本副本。不产出 HTML/Markdown 富文本，避免把模型输出当标记解析。 */
+  private buildCopyText(): string {
+    const tree = toRenderTree(this.state);
+    const lines: string[] = [];
+    if (tree.header.subtitle !== '') {
+      lines.push(`${tree.header.title}（${tree.header.subtitle}）`, '');
+    } else {
+      lines.push(tree.header.title, '');
+    }
+    for (const section of tree.sections) {
+      const text = layerPlainText(section.state);
+      if (text === null) continue;
+      lines.push(`【${section.title}】`, text, '');
+    }
+    if (tree.chat.turns.length > 0) {
+      lines.push('【追问】');
+      for (const turn of tree.chat.turns) {
+        lines.push(`你：${turn.question}`);
+        lines.push(`AI：${turn.answer}`);
+        if (turn.stale) lines.push('（代码已变更）');
+        lines.push('');
+      }
+    }
+    return lines.join('\n').trimEnd();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 五、请求编排（任务硬要求 7：panelTimeoutMs + Promise.race）          */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 给请求套超时。
+   *
+   * 用 `Promise.race` 与一个定时器：超时后 **abort** 底层控制器，保证链路真的停，
+   * 而不是只让 UI 不再等（底层仍然占着网关连接与配额）。
+   *
+   * 注意这里是 `panelTimeoutMs`（默认 8000），**不是** hover 的
+   * `hardTimeoutMs=2500`；05 §M5 U14 明确两个数不能混。
+   */
+  private async withTimeout<T>(promise: Promise<T>, controller: AbortController): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    /**
+     * 超时这一跳是否已经触发。**不能靠 `instanceof PanelTimeoutError` 判**：
+     * `controller.abort()` 会同步让底层请求以 `AbortError` 落定，`Promise.race`
+     * 拿到哪一个取决于被 abort 的 promise 的执行上下文（Node 22 实测）：
+     * - `() => new Promise(...)`（同步返回裸 promise）：race 拿到 AbortError，
+     *   于是一次 8s 超时被 `failureMessage` 翻译成英文 `aborted` 写进层里；
+     * - `async (...) => { await …; return new Promise(...) }`（`extension.ts` 当前的
+     *   形状）：abort 的 reject 要多经一个微任务，race 拿到 PanelTimeoutError，正常。
+     *
+     * 既然只有一种形状能出正确文案，就用 `timedOut` 把两种形状统一到超时文案上，
+     * 而不是依赖调用方恰好写成 async。这是缺陷 (b)「超时后文案空白/英文」的真正根因。
+     */
+    let timedOut = false;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new PanelTimeoutError(this.timeoutMs));
+      }, this.timeoutMs);
+    });
+    try {
+      return await Promise.race([promise, timeout]);
+    } catch (err) {
+      // 以「本次是否超时」为准改写异常，保证用户看到的永远是超时文案。
+      if (timedOut) throw new PanelTimeoutError(this.timeoutMs);
+      throw err;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** 记录一条在途请求并开忙闲计时（同一「符号 + 通道」已在途时先 abort 旧的）。 */
+  private beginRequest(symbolId: string, channel: RequestChannel, controller: AbortController): void {
+    const key = channelKey(symbolId, channel);
+    const previous = this.inFlight.get(key);
+    if (previous !== undefined) previous.controller.abort();
+    this.inFlight.set(key, { symbolId, controller, startedAt: Date.now() });
+
+    if (this.busyStartedAt === undefined) {
+      this.busyStartedAt = Date.now();
+      // 新一次忙碌开始，「上一次停止」的收尾标记对它不适用。
+      this.stopRequested = false;
+      this.state = { ...this.state, busy: true, busyElapsedMs: 0 };
+      this.startElapsedTimer();
+    }
+  }
+
+  /** 结束一条在途请求；全部结束后关忙闲计时并归零。 */
+  private endRequest(symbolId: string, channel: RequestChannel): void {
+    this.inFlight.delete(channelKey(symbolId, channel));
+    if (this.inFlight.size > 0) return;
+    this.stopElapsedTimer();
+    this.busyStartedAt = undefined;
+    this.state = { ...this.state, busy: false, busyElapsedMs: 0 };
+    if (this.stopRequested) {
+      // 最后一条被「停止」abort 的请求刚走完 finally：迟到的 `failed('aborted')` 在
+      // 这里归一成「已停止」，并且只改仍是骨架的层（`markStopped` 的规则）。
+      this.stopRequested = false;
+      this.state = markStopped(this.state);
+    }
+  }
+
+  /**
+   * abort 某个符号的全部在途请求并把它们从表里删掉，返回 aborted 条数。
+   *
+   * `symbolId === null` 表示调用时还没有任何符号（首次 `showSymbol`），此时一定没有
+   * 可 abort 的条目——直接返回 0，不必遍历。
+   *
+   * 为什么要**删键**而不只是 abort：`endRequest` 只在请求的 `finally` 里执行，而一个
+   * 被 abort 的请求会不会走到 `finally` 取决于底层是否真的响应 abort（`extension.ts`
+   * 的 `explain()` 路径不检查 signal）。键不删就会永久滞留，`inFlight.has()` 便会对
+   * 后续请求返回 true。键里带 `symbolId` 后这种滞留只影响旧符号自己，但旧符号的那一层
+   * 从此再也发不出请求——今天碰不到，等「切回旧符号」就很真实了，所以一并清掉。
+   *
+   * 忙闲状态的处理：只有**旧符号的条目是最后几条**（清完表空）时才归零 `busy` 并停
+   * 计时器——旧请求不会再 `endRequest` 走到（键已被删），不归零面板会一直转圈到下一次
+   * 请求。若表里还有别的符号的请求，`busy` 保持 `true`，交给它们的 `endRequest` 收尾，
+   * 不要在这里无条件清掉，否则正在等新符号结果的面板会提前失去「请求中」标记。
+   */
+  private abortSymbolRequests(symbolId: string | null): number {
+    if (symbolId === null) return 0;
+    let aborted = 0;
+    for (const [key, entry] of this.inFlight) {
+      if (entry.symbolId !== symbolId) continue;
+      this.inFlight.delete(key);
+      try {
+        entry.controller.abort();
+      } catch {
+        // 与 abortAll 同口径：abort 本身不该抛，抛了也不能中断清理。
+      }
+      aborted += 1;
+    }
+    // 旧符号的键全删后若表空，忙闲状态必须归零，否则面板会一直转圈到下一次请求。
+    if (this.inFlight.size === 0 && aborted > 0) {
+      this.stopElapsedTimer();
+      this.busyStartedAt = undefined;
+      this.state = { ...this.state, busy: false, busyElapsedMs: 0 };
+    }
+    return aborted;
+  }
+
+  /** 每 `ELAPSED_TICK_MS` 刷新一次已用时长，供 8s 进度提示。 */
+  private startElapsedTimer(): void {
+    this.stopElapsedTimer();
+    this.elapsedTimer = setInterval(() => {
+      if (this.busyStartedAt === undefined) return;
+      const elapsed = Date.now() - this.busyStartedAt;
+      this.state = { ...this.state, busyElapsedMs: elapsed };
+      this.pushState();
+    }, ELAPSED_TICK_MS);
+  }
+
+  private stopElapsedTimer(): void {
+    if (this.elapsedTimer !== undefined) {
+      clearInterval(this.elapsedTimer);
+      this.elapsedTimer = undefined;
+    }
+  }
+
+  /**
+   * abort 全部在途请求并清空表（`dispose` / view 销毁 / 扩展停用时）。
+   */
+  private abortAll(): void {
+    for (const { controller } of this.inFlight.values()) {
+      try {
+        controller.abort();
+      } catch {
+        // abort 本身不该抛；真抛了也不能让清理流程中断。
+      }
+    }
+    this.inFlight.clear();
+    this.stopElapsedTimer();
+    this.busyStartedAt = undefined;
+    this.state = { ...this.state, busy: false, busyElapsedMs: 0 };
+    if (this.ready) this.pushState();
+  }
+
+  /**
+   * 用户点「停止」：abort 全部在途请求、清表、停计时，并把**仍是骨架**的层收尾成
+   * 「已停止」（`panel-model.ts` 的 `markStopped`，那里写了「已有内容必须保留」的理由）。
+   *
+   * 为什么不能复用 `abortAll`：`abortAll` 只负责连接层面的清理（dispose / view 销毁
+   * 用），不碰层状态；而「停止」是**用户动作**，必须留下可见的结果——否则用户点了
+   * 「停止」只看到灰条消失、内容照样是空骨架（`setLayer` 对 skeleton→skeleton 是
+   * 空操作），会以为按钮坏了。两者的共同部分（abort + 清表 + 停计时）在这里写一遍，
+   * 不合并是因为它们的语义与后续状态变换不同，混在一起以后改一处会误伤另一处。
+   *
+   * 幂等：没有在途请求时也只是把骨架收尾一次，重复点「停止」不会报错。
+   */
+  private stopAll(): void {
+    const aborted = this.inFlight.size;
+    for (const { controller } of this.inFlight.values()) {
+      try {
+        controller.abort();
+      } catch {
+        // 与 abortAll 同口径：abort 不该抛，抛了也不能中断清理。
+      }
+    }
+    // 清表：让用户点完「停止」立刻重试时不被残留键挡住（`requestLayer` 用
+    // `inFlight.has(key)` 去重）。被 abort 的请求随后仍会走 `finally` → `endRequest`，
+    // 那时表已空，会进到「最后一条收尾」分支，由 `stopRequested` 触发归一（见下）。
+    this.inFlight.clear();
+    this.stopElapsedTimer();
+    this.busyStartedAt = undefined;
+    this.stopRequested = aborted > 0;
+    // `markStopped` 负责「只改 skeleton 层」与忙闲归零，规则集中在纯函数里可单测。
+    this.state = markStopped(this.state);
+    this.deps.log('panel.stop', { aborted });
+    this.pushState();
+  }
+
+  private disposeViewListeners(): void {
+    for (const disposable of this.viewDisposables) disposable.dispose();
+    this.viewDisposables = [];
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 六、向 webview 发数据（03 §4.2 第 1 点：ready 前只暂存）            */
+  /* ---------------------------------------------------------------- */
+
+  /** 推整份状态。webview 未 ready 时暂存，等 ready 再补发。 */
+  private pushState(): void {
+    if (!this.ready || this.view === undefined) {
+      this.pendingState = this.state;
+      return;
+    }
+    this.post({ type: 'state', payload: this.state });
+  }
+
+  /** `postMessage` 是异步 Promise；失败只记日志，绝不弹通知。 */
+  private post(message: PanelOutboundMessage): void {
+    const view = this.view;
+    if (view === undefined) {
+      // 03 §4.2 第 1 点：webview 未创建时 postMessage 静默失败，先暂存。
+      if (message.type === 'state') this.pendingState = message.payload;
+      return;
+    }
+    if (!this.ready) {
+      if (message.type === 'state') this.pendingState = message.payload;
+      return;
+    }
+    void view.webview.postMessage(message).then(
+      (delivered) => {
+        if (!delivered) this.deps.log('panel.post.undelivered', { type: message.type });
+      },
+      (err: unknown) => {
+        this.deps.log('panel.post.failed', { type: message.type, error: errorText(err) });
+      }
+    );
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 七、面板显隐与 HTML                                                */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * `show(preserveFocus)`（03 §4.2 第 3 点）：
+   * - `preserveFocus=true`：不抢焦点，编辑器里继续敲键盘；
+   * - `preserveFocus=false`：抢焦点，用户准备输入或读新内容。
+   * 被折叠（`visible === false`）时先 `show(true)` 展开，再按请求的焦点策略
+   * `show(preserveFocus)`（03 §4.2 流程图第 1461 行）。
+   */
+  private reveal(preserveFocus: boolean): void {
+    const view = this.view;
+    if (view === undefined) return;
+    if (!view.visible) view.show(true);
+    view.show(preserveFocus);
+  }
+
+  /** `media/` 的 URI：优先用注入的 `extensionUri`，否则从 `__dirname` 上溯一级。 */
+  private mediaUri(): vscode.Uri {
+    const root =
+      this.deps.extensionUri ??
+      vscode.Uri.joinPath(vscode.Uri.file(__dirname), '..');
+    return vscode.Uri.joinPath(root, 'media');
+  }
+
+  /**
+   * 生成 webview HTML。
+   *
+   * CSP（任务硬要求 5）：
+   * `default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';`
+   * 全部脚本必须带同一个 nonce；**不含 `unsafe-inline` / `unsafe-eval`**。
+   * `style-src` 只放行 `cspSource`（扩展资源），所以 `media/panel.css` 能加载，
+   * 而 `<style>` 内联样式与 `style="…"` 属性都会被拦——因此 `panel.css` 与
+   * `panel.js` 都不写内联样式。
+   *
+   * 用户/模型文本一律不进 HTML：页面只有固定的 shell，内容由 `panel.js` 用
+   * `textContent` 渲染（防 XSS）。这里唯一动态的字符串是 nonce 与 URI。
+   */
+  private renderHtml(webview: vscode.Webview, mediaUri: vscode.Uri): string {
+    const nonce = makeNonce();
+    const csp = [
+      "default-src 'none'",
+      `style-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+    ].join('; ');
+    const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaUri, 'panel.css'));
+    const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaUri, 'panel.js'));
+
+    // 窄面板断点由 panel-model 的常量给出（03 §4.3 要点 5），通过 meta 传给 panel.js，
+    // 避免两边各写一个 320 后漂移。
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="${csp}" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="hover-ai-narrow" content="${String(PANEL_NARROW_BREAKPOINT_PX)}" />
+<link rel="stylesheet" href="${styleUri.toString()}" />
+<title>Hover AI 讲解</title>
+</head>
+<body>
+<div id="root" class="panel-root" data-state="empty"></div>
+<script nonce="${nonce}" src="${scriptUri.toString()}"></script>
+</body>
+</html>`;
+  }
+}
+
+/**
+ * 层状态的纯文本形式（复制用）。骨架/不支持返回 null：不把占位文案复制给用户。
+ * 逻辑与 `media/panel.js` 的渲染一致，但这里是扩展侧，不共享 JS 文件。
+ */
+function layerPlainText(state: LayerState): string | null {
+  switch (state.kind) {
+    case 'content':
+      return state.text;
+    case 'failed':
+      return `（加载失败：${state.message}）`;
+    case 'unsupported':
+      return `（${state.message}）`;
+    case 'skeleton':
+      return null;
+  }
+}
+
+/** 给接线者：层的中文标题（`retryThis` 之类命令若要提示「正在重试 L2」可直接用）。 */
+export function layerTitle(layer: PanelLayer): string {
+  return LAYER_TITLE[layer];
+}

@@ -1,0 +1,457 @@
+/**
+ * 悬停卡片链接必须携带「生成这张卡片时的符号」，而不是让命令在点击瞬间读光标。
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * 要防的缺陷
+ * ─────────────────────────────────────────────────────────────────────────
+ * 卡片上的「打开讲解面板 / 深入解释 / 查看调用关系」原先 `args: []`，命令体
+ * （`commands.ts` 的 `m5Handler`）只能读 `cursorAnchorDetailed()`，也就是**点击那一刻**
+ * 的光标。真实后果有两类：
+ *   1. 用户悬停后移动了光标（或卡片是从别处生成、仍停留着），点链接打开的是**另一个**
+ *      符号；
+ *   2. 光标此刻不在任何符号上，直接弹「光标处没有可展示的符号」——用户明明正看着一个
+ *      符号的卡片。
+ * 修法：链接把符号身份（`relPath` + `line` + `name`）装进 `command:` URI 的参数，命令
+ * 有参数就以参数为准，无参数（命令面板触发）才退回读光标。
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * 测试分两层
+ * ─────────────────────────────────────────────────────────────────────────
+ * - 纯 core：`contentLinks` 生成带身份的参数、`renderHoverModel` 把它编码进 URI、
+ *   `parseHoverLinkSymbol` 能原样解析回来；`setToken` 这类无身份链接的 URI 不变。
+ * - 命令层：用 `module.register` 把 `'vscode'` 换成最小桩（手法同 `panel-wiring.test.ts`），
+ *   真的调 `registerCommands` 拿到的 `openPanel` 处理器。**反向验证靶子在这里**——把
+ *   `m5Handler` 改回「永远读光标」，参数用例会拿到光标符号或直接报无符号而变红。
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+
+/* ------------------------------------------------------------------ */
+/* 0. vscode 最小桩                                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 假 `vscode` 模块。
+ *
+ * - `commands.registerCommand` 把处理器收进 `__handlers`，测试据此直接调用（与宿主
+ *   行为一致：宿主把 `?<JSON 数组>` 的元素作为实参传给回调）。
+ * - `window.activeTextEditor` 可在用例里改成假编辑器或 `undefined`，用来制造「光标
+ *   在别处 / 不在符号上」这两种真实场景。
+ * - `workspace.getWorkspaceFolder` 让 `relativePathOf` 能算出相对路径（workspace 固定在
+ *   根 `/ws`），这样「读光标」的退路也能在用例里被真正驱动。
+ *
+ * 用 data: URL 承载，测试不往仓库落临时文件；同一 URL 在进程内是同一个模块实例，测试
+ * 里 `await import('vscode')` 拿到的就是 commands 侧看到的那一份，可以就地改状态。
+ */
+const VSCODE_STUB_URL =
+  'data:text/javascript,' +
+  encodeURIComponent(`
+export const __handlers = new Map();
+export const commands = {
+  registerCommand(id, handler) {
+    __handlers.set(id, handler);
+    return { dispose() {} };
+  },
+  executeCommand: async () => undefined,
+};
+export const window = {
+  activeTextEditor: undefined,
+  showInformationMessage: async () => undefined,
+  showInputBox: async () => undefined,
+};
+// relativePathOf 用 path.relative(folder.fsPath, uri.fsPath) 算相对路径，
+// 所以 workspace 根必须是 uri.fsPath 的真实前缀，否则会算出 ../.. 之类。
+export const workspace = {
+  getWorkspaceFolder: () => ({ uri: { fsPath: '/' } }),
+};
+export const Uri = { file: (p) => ({ fsPath: p, toString: () => 'file://' + p }) };
+export default { __handlers, commands, window, workspace, Uri };
+`);
+
+const VSCODE_STUB_HOOK =
+  'data:text/javascript,' +
+  encodeURIComponent(`
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === 'vscode') {
+    return { url: ${JSON.stringify(VSCODE_STUB_URL)}, shortCircuit: true, format: 'module' };
+  }
+  return nextResolve(specifier, context);
+}`);
+
+register(VSCODE_STUB_HOOK);
+
+/** 延迟 import（tsconfig 按 CJS 检查，顶层 await 会报 TS1309；register() 已先执行）。 */
+const corePromise = import('../../src/core/hover-state.ts');
+const renderPromise = import('../../src/core/render.ts');
+const commandsPromise = import('../../src/vscode/commands.ts');
+
+/**
+ * 桩模块的运行时形状（TS 只认识 `@types/vscode`，这里按实际桩成员收窄）。
+ */
+interface VscodeStub {
+  __handlers: Map<string, (...args: unknown[]) => unknown>;
+  window: { activeTextEditor: unknown };
+}
+
+/* ------------------------------------------------------------------ */
+/* 1. 工具                                                              */
+/* ------------------------------------------------------------------ */
+
+/** 悬停卡片生成时的符号（`SymbolRef` 是纯数据，直接构造）。 */
+const CARD_REF = {
+  relPath: 'render_service/core/rs_main_thread.cpp',
+  languageId: 'cpp',
+  line: 268,
+  character: 8,
+  word: 'ConsumeFrozenSurfaceBuffers',
+  documentVersion: 3,
+};
+
+const CARD_IDENTITY = {
+  relPath: 'render_service/core/rs_main_thread.cpp',
+  line: 268,
+  name: 'ConsumeFrozenSurfaceBuffers',
+};
+
+/** 从一组 markdown 块里找出指向 `command` 的那条链接的目标串（`](...)` 里那段）。 */
+function targetOf(blocks: readonly string[], command: string): string {
+  const marker = `](command:${command}`;
+  for (const block of blocks) {
+    // 一条链接行里有多个 `](...)`，必须从**该命令**的起点往后截到第一个 `)`，
+    // 不能用「第一段链接」——否则链接顺序一变（或只查 openPanel）就取错目标。
+    const start = block.indexOf(marker);
+    if (start === -1) continue;
+    const end = block.indexOf(')', start);
+    assert.ok(end !== -1, `链接缺少结束括号：${block}`);
+    return block.slice(start + 2, end); // 跳过 `](`
+  }
+  assert.fail(`块里找不到指向 ${command} 的链接：${JSON.stringify(blocks)}`);
+}
+
+/** 按 VS Code 的语义把 `command:id?<JSON数组>` 还原成命令实参（数组元素逐个传）。 */
+function argsOf(target: string): unknown[] {
+  const queryAt = target.indexOf('?');
+  if (queryAt === -1) return [];
+  const parsed: unknown = JSON.parse(decodeURIComponent(target.slice(queryAt + 1)));
+  assert.ok(Array.isArray(parsed), '命令参数必须是 JSON 数组');
+  return parsed;
+}
+
+/** 构造一个能被 `cursorAnchorDetailed` 读通的假编辑器（光标落在 `src/foo.cpp:5`）。 */
+function fakeEditorAt(word: string, line1Based: number): unknown {
+  const wordRange = {
+    start: { line: line1Based - 1, character: 0 },
+    end: { line: line1Based - 1, character: word.length },
+  };
+  return {
+    document: {
+      uri: { fsPath: '/src/foo.cpp', toString: () => 'file:///src/foo.cpp' },
+      languageId: 'cpp',
+      version: 1,
+      getWordRangeAtPosition: () => wordRange,
+      getText: () => word,
+    },
+    selection: { active: { line: line1Based - 1, character: 2 } },
+  };
+}
+
+/** 记录式假依赖：只实现 M5 命令真正会碰到的成员。 */
+interface Harness {
+  statuses: { status: string; detail: string | undefined }[];
+  // 记录面板真正收到的**完整** `PanelSymbol`：`subtitle` / `kind` 是「链接参数透传到
+  // 面板副标题」这条链路的唯一观测点，只记四个字段会看不到它们。
+  opened: { name: string; relPath: string; line: number; symbolId: string; subtitle?: string; kind?: string }[];
+  stub: VscodeStub;
+  /** 取某条命令已注册的处理器并调用它。 */
+  invoke(command: string, args: unknown[]): Promise<void>;
+  /** 每个用例前复位：清记录、把光标置成「没有编辑器」。 */
+  reset(): void;
+}
+
+async function makeHarness(): Promise<Harness> {
+  const commands = await commandsPromise;
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+
+  const statuses: Harness['statuses'] = [];
+  const opened: Harness['opened'] = [];
+
+  // 用模块桩里的真实 `registerCommands` 走一遍注册流程，处理器从桩的 __handlers 取。
+  // 桩的 `commands.registerCommand` 收的就是这些处理器；这里同时保留一份便于断言。
+  const deps = {
+    getConfig: () => ({}) as never,
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    statusBar: {
+      set: (status: string, detail?: string) => {
+        statuses.push({ status, detail });
+      },
+      dispose() {},
+    },
+    secrets: {} as never,
+    output: {} as never,
+    openPanel: async (symbol: Harness['opened'][number]) => {
+      opened.push({
+        name: symbol.name,
+        relPath: symbol.relPath,
+        line: symbol.line,
+        symbolId: symbol.symbolId,
+        subtitle: symbol.subtitle,
+        kind: symbol.kind,
+      });
+    },
+  };
+
+  commands.registerCommands(deps as never);
+
+  // 桩模块是同一实例：命令体读的是**它**导出的 `window`，不是本地的 `stub` 对象。
+  // 用例要改光标，必须改真正那一份，否则「读光标」分支永远看到 undefined。
+  const stubModule = (await import('vscode')) as unknown as VscodeStub;
+  const liveHandlers = stubModule.__handlers;
+  assert.ok(liveHandlers instanceof Map, '桩模块必须暴露 __handlers');
+  // registerCommands 已把处理器写进桩里的 Map；把它挪进本地 Map，避免两份状态。
+  for (const [id, handler] of liveHandlers as Map<string, (...args: unknown[]) => unknown>) {
+    handlers.set(id, handler);
+  }
+
+  return {
+    statuses,
+    opened,
+    stub: { __handlers: handlers, window: stubModule.window },
+    async invoke(command, args) {
+      const handler = handlers.get(command);
+      assert.ok(handler !== undefined, `${command} 没有注册`);
+      await handler(...args);
+    },
+    reset() {
+      statuses.length = 0;
+      opened.length = 0;
+      // 改的是桩模块真正导出的 `window`——命令体读的就是它（见上方注释）。
+      stubModule.window.activeTextEditor = undefined;
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. core：链接带身份、URI 编码可逆                                    */
+/* ------------------------------------------------------------------ */
+
+test('contentLinks：四条命令链接都带生成卡片时的符号身份', async () => {
+  const { contentLinks } = await corePromise;
+  const links = contentLinks(CARD_REF);
+  assert.deepEqual(
+    links.map((link) => link.command),
+    ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
+  );
+  for (const link of links) {
+    assert.deepEqual(link.args, [CARD_IDENTITY], `${link.command} 的参数必须是卡片符号身份`);
+  }
+});
+
+test('contentLinks：符号名为空时退化为空 args（命令回到读光标的老路）', async () => {
+  const { contentLinks } = await corePromise;
+  const links = contentLinks({ ...CARD_REF, word: null });
+  for (const link of links) {
+    assert.deepEqual(link.args, [], `${link.command} 在无名符号上不应塞假身份`);
+  }
+});
+
+test('contentViewModel → renderHoverModel：openPanel 的 URI 精确编码了符号身份', async () => {
+  const { contentViewModel } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '函数');
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+
+  // 逐字对照编码结果，不只看「包含 openPanel」：这样编码方式一改就红。
+  const expected =
+    'command:hoverAi.openPanel?' +
+    encodeURIComponent(JSON.stringify([CARD_IDENTITY]))
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29');
+  assert.equal(targetOf(blocks, 'hoverAi.openPanel'), expected);
+});
+
+test('解析回来能还原同一个符号（relPath + line + name）', async () => {
+  const { contentViewModel, parseHoverLinkSymbol } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '函数');
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+
+  for (const command of ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout']) {
+    const parsed = parseHoverLinkSymbol(argsOf(targetOf(blocks, command)));
+    assert.deepEqual(parsed, CARD_IDENTITY, `${command} 的参数解析后应还原卡片符号`);
+  }
+});
+
+test('parseHoverLinkSymbol：空参数 / 非对象 / 缺字段 / 非法行号一律返回 null', async () => {
+  const { parseHoverLinkSymbol } = await corePromise;
+  assert.equal(parseHoverLinkSymbol([]), null, '命令面板触发：空 args');
+  assert.equal(parseHoverLinkSymbol([null]), null);
+  assert.equal(parseHoverLinkSymbol(['x']), null);
+  assert.equal(parseHoverLinkSymbol([{ relPath: 'a.cpp', line: 1 }]), null, '缺 name');
+  assert.equal(parseHoverLinkSymbol([{ relPath: '', line: 1, name: 'f' }]), null, '空路径');
+  assert.equal(parseHoverLinkSymbol([{ relPath: 'a.cpp', line: 0, name: 'f' }]), null, '行号必须 ≥1');
+  assert.equal(parseHoverLinkSymbol([{ relPath: 'a.cpp', line: 1.5, name: 'f' }]), null, '行号必须整数');
+});
+
+/* ------------------------------------------------------------------ */
+/* 2b. kind / signature 透传（§67.3 的遗留缺口）                        */
+/* ------------------------------------------------------------------ */
+
+const CARD_IDENTITY_WITH_FACTS = {
+  relPath: 'render_service/core/rs_main_thread.cpp',
+  line: 268,
+  name: 'ConsumeFrozenSurfaceBuffers',
+  kind: 'method',
+  signature: 'void RSMainThread::ConsumeFrozenSurfaceBuffers(int timeout)',
+};
+
+test('kind 透传：卡片链接带 kind/signature，解析后逐字段还原', async () => {
+  const { contentLinks, parseHoverLinkSymbol } = await corePromise;
+  const links = contentLinks(CARD_REF, {
+    kind: 'method',
+    signature: 'void RSMainThread::ConsumeFrozenSurfaceBuffers(int timeout)',
+  });
+  for (const link of links) {
+    assert.deepEqual(link.args, [CARD_IDENTITY_WITH_FACTS], `${link.command} 应带上 kind 与 signature`);
+  }
+  assert.deepEqual(parseHoverLinkSymbol([CARD_IDENTITY_WITH_FACTS]), CARD_IDENTITY_WITH_FACTS);
+});
+
+test('kind 透传：向后兼容——老格式（无 kind/signature）照常解析，不抛错', async () => {
+  const { parseHoverLinkSymbol } = await corePromise;
+  assert.deepEqual(parseHoverLinkSymbol([CARD_IDENTITY]), CARD_IDENTITY, '老链接不该多出字段');
+  // 字段值不合法时只丢该字段，不连累身份。
+  const badKind = parseHoverLinkSymbol([{ ...CARD_IDENTITY, kind: 'not-a-kind', signature: 42 }]);
+  assert.deepEqual(badKind, CARD_IDENTITY, '非法 kind/signature 被丢弃，身份照常还原');
+  // 空 signature 不算「带了」。
+  assert.deepEqual(parseHoverLinkSymbol([{ ...CARD_IDENTITY, signature: '   ' }]), CARD_IDENTITY);
+});
+
+test('kind 透传：contentViewModel 把镜像里的 kind/signature 编进链接 URI', async () => {
+  const { contentViewModel } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const vm = contentViewModel(
+    CARD_REF,
+    {
+      l0: '一句话解释',
+      l1: null,
+      kind: 'method',
+      signature: 'void RSMainThread::ConsumeFrozenSurfaceBuffers(int timeout)',
+    },
+    '方法',
+  );
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+  const expected =
+    'command:hoverAi.openPanel?' +
+    encodeURIComponent(JSON.stringify([CARD_IDENTITY_WITH_FACTS]))
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29');
+  assert.equal(targetOf(blocks, 'hoverAi.openPanel'), expected);
+});
+
+test('kind 透传：symbolId 公式不含 kind/signature（卡片点开与光标打开一致）', async () => {
+  const { contentViewModel, parseHoverLinkSymbol } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const { panelSymbolOfRef } = await import('../../src/core/panel-model.ts');
+  const vm = contentViewModel(CARD_REF, { l0: 'x', l1: null, kind: 'method', signature: 'void F()' }, '方法');
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+  const parsed = parseHoverLinkSymbol(argsOf(targetOf(blocks, 'hoverAi.openPanel')));
+  assert.ok(parsed !== null);
+  const fromLink = panelSymbolOfRef({
+    relPath: parsed.relPath,
+    line: parsed.line,
+    word: parsed.name,
+    kind: parsed.kind,
+    signature: parsed.signature,
+  });
+  const fromCursor = panelSymbolOfRef({ relPath: CARD_REF.relPath, line: CARD_REF.line, word: CARD_REF.word });
+  assert.equal(fromLink.symbolId, fromCursor.symbolId, '身份只由路径与名字构成');
+});
+
+test('命令层：链接参数里的 kind 透传到 PanelSymbol（副标题变成「方法 · …」）', async () => {
+  const harness = await makeHarness();
+  harness.reset();
+  await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY_WITH_FACTS]);
+  assert.equal(harness.opened.length, 1);
+  assert.equal(harness.opened[0]?.subtitle, '方法 · render_service/core/rs_main_thread.cpp:268');
+  assert.equal(harness.opened[0]?.kind, 'method');
+});
+
+test('命令层：无 kind 的老链接 → 副标题仍是中性的「符号 · …」', async () => {
+  const harness = await makeHarness();
+  harness.reset();
+  await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
+  assert.equal(harness.opened[0]?.subtitle, '符号 · render_service/core/rs_main_thread.cpp:268');
+  assert.equal(harness.opened[0]?.kind, undefined);
+});
+
+test('空 args 的兼容性：setToken 链接的 URI 与改动前逐字一致（不带 `?`）', async () => {
+  const { offlineViewModel } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  // 未配置令牌且无缓存：只有「设置令牌」一条链接，它不带符号身份。
+  const vm = offlineViewModel(CARD_REF, 'no-token', null);
+  assert.deepEqual(vm.links.map((link) => link.command), ['hoverAi.setToken']);
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+  const block = blocks.find((b) => b.includes('](command:hoverAi.setToken'));
+  assert.ok(block !== undefined, '离线块里应有设置令牌链接');
+  assert.equal(block, '[设置令牌](command:hoverAi.setToken)');
+  assert.ok(!block.includes('?'), '空 args 的链接不能出现 `?`');
+});
+
+/* ------------------------------------------------------------------ */
+/* 3. 命令层：有参数用参数，无参数退回读光标                            */
+/* ------------------------------------------------------------------ */
+
+test('点击参数：光标不在任何符号上，openPanel 仍打开卡片里的符号（缺陷 1）', async () => {
+  const harness = await makeHarness();
+  harness.reset(); // activeTextEditor = undefined，模拟「光标不在符号上」
+
+  // 卡片链接在 VS Code 里传回来的实参：JSON 数组的元素逐个传入。
+  await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
+
+  // 这里只断言「打开的是卡片里那个符号」这件事（缺陷 1 的定义），不比 `subtitle`/`kind`
+  // 全等——那两项是另一条链路（§67.7 的 kind 透传），已有专门用例覆盖。
+  assert.equal(harness.opened.length, 1);
+  const opened = harness.opened[0];
+  assert.equal(opened?.name, 'ConsumeFrozenSurfaceBuffers');
+  assert.equal(opened?.relPath, 'render_service/core/rs_main_thread.cpp');
+  assert.equal(opened?.line, 268);
+  assert.equal(opened?.symbolId, 'render_service/core/rs_main_thread.cpp||ConsumeFrozenSurfaceBuffers');
+  assert.deepEqual(harness.statuses, [], '有卡片符号时不应弹「没有可展示的符号」');
+});
+
+test('点击参数：光标已移到别的符号上，仍打开卡片里的符号而不是光标符号（缺陷 2）', async () => {
+  const harness = await makeHarness();
+  harness.reset();
+  harness.stub.window.activeTextEditor = fakeEditorAt('cursorOnlySymbol', 5);
+
+  await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
+
+  assert.equal(harness.opened.length, 1);
+  assert.equal(harness.opened[0]?.name, 'ConsumeFrozenSurfaceBuffers', '必须用卡片身份，不能读光标');
+  assert.equal(harness.opened[0]?.relPath, 'render_service/core/rs_main_thread.cpp');
+});
+
+test('无参数（命令面板）：退回读光标，打开光标处符号', async () => {
+  const harness = await makeHarness();
+  harness.reset();
+  harness.stub.window.activeTextEditor = fakeEditorAt('cursorOnlySymbol', 5);
+
+  await harness.invoke('hoverAi.openPanel', []);
+
+  assert.equal(harness.opened.length, 1);
+  assert.equal(harness.opened[0]?.name, 'cursorOnlySymbol');
+  assert.equal(harness.opened[0]?.relPath, 'src/foo.cpp');
+  assert.equal(harness.opened[0]?.line, 5);
+});
+
+test('无参数且没有编辑器：仍给出原来的状态栏提示', async () => {
+  const harness = await makeHarness();
+  harness.reset(); // activeTextEditor = undefined
+
+  await harness.invoke('hoverAi.openPanel', []);
+
+  assert.deepEqual(harness.opened, []);
+  assert.deepEqual(harness.statuses, [{ status: 'offline', detail: '当前没有打开的编辑器' }]);
+});

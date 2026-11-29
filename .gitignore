@@ -1,0 +1,55 @@
+node_modules/
+out/
+dist/
+*.vsix
+*.db
+*.db-journal
+*.sqlite
+.DS_Store
+*.log
+tmp/
+# 构建产物：media/ 的四个 wasm 由 esbuild.mjs 的 copyAssets() 从 node_modules 复制。
+# panel.svg / panel.css / panel.js 是手写源码，必须进版本控制（否则全新 clone 后 build 不会生成它们）。
+media/tree-sitter.wasm
+media/tree-sitter-c.wasm
+media/tree-sitter-cpp.wasm
+media/tree-sitter-typescript.wasm
+# release/ 的 .vsix 由 scripts/package.sh 生成。产物不进版本控制，
+# 但 release/SHA256SUMS.txt 是「追加写入、保留历史」的校验清单（05 §8.1），必须进版本控制——
+# 所以这里只能忽略 release/* 再显式放开它，不能写成目录级的 release/（目录被忽略后 ! 规则永远不生效）。
+release/*
+!release/SHA256SUMS.txt
+# 覆盖率产物：npm run test:cov 生成（c8 输出 html + lcov）。
+coverage/
+# M2 评估产物：每次评估的 report.json / report.md 留本地可回溯（05 §5.3），不进版本控制。
+# eval/sets/、eval/fixtures/、eval/baselines/ 反过来必须进版本控制，所以这里只忽略 runs。
+eval/runs/
+# 真实项目评估语料由开发者在本地提供。
+/eval/candidates.json
+/eval/fixtures/
+/eval/sets/
+/eval/baselines/
+.env
+.env.*
+# Claude Code 本机权限配置：含绝对路径与允许/拒绝命令清单，是「这台机器」的配置，
+# 不是项目内容。不要入库（换机器会覆盖别人的配置）。
+.claude/
+# 凭据：网关令牌一律不进版本控制。
+#
+# 为什么这条要放在这里而不是只靠「记得别 add」：
+# `git add -A` / `git add .` 会把仓库根下任何未忽略的新文件带走，凭据文件是
+# 最容易被误提交的一类——它没有扩展名、名字不显眼、内容一行 51 字节。
+# 而一旦进了 git 历史，删掉文件也清不掉历史里的明文。
+#
+# 覆盖三种实际会用的形态：
+#   1. `key` / `token` 这类无扩展名的纯文本令牌文件（用户 2026-11-28 要求把密钥放在项目下）
+#   2. `*.key` / `*.token` / `*.secret`
+#   3. 代码里 `defaultConfigPath()` 指向的 `~/.config/hover-ai/config.json`——
+#      那是仓库外路径，本文件管不到；但如果有人把它复制进项目（例如为了测试），
+#      下面的 `config.json` 规则会拦住。
+key
+token
+*.key
+*.token
+*.secret
+config.json

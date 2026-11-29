@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "strict": true,
+    // scripts/ 下的 .mjs 可以直接 import 仓库里的 .ts 模块（Node 22 原生剥离类型，
+    // 见 scripts/verify-eval-dataset.mjs 的文件头）。主 tsconfig 早已开启这一项，
+    // 这里不开启会让 `npm run check` 对「脚本 import .ts」报 TS5097，
+    // 而运行期其实是通的——检查口径与运行现实必须一致。
+    "allowImportingTsExtensions": true
+  },
+  "include": ["esbuild.mjs", "scripts/**/*.mjs"],
+  "exclude": ["node_modules", "dist", "release"]
+}

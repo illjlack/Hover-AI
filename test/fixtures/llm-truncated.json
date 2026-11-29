@@ -1,0 +1,28 @@
+{
+  "__httpStatus": 200,
+  "id": "chatcmpl-fixture-0003",
+  "object": "chat.completion",
+  "created": 1764249602,
+  "model": "deepseek-v4-1-flash-261017",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"text\":\"它把冻结表面的缓冲"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2601,
+    "completion_tokens": 66,
+    "total_tokens": 2667,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  }
+}

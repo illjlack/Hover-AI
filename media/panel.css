@@ -1,0 +1,414 @@
+/*
+ * 追问面板样式（03 §4.3）。
+ *
+ * 约束：
+ * - **所有颜色/字体都走 `var(--vscode-*)`**，不硬编码颜色（03 §4.3 要点 4）。
+ *   代码块用 `--vscode-textCodeBlock-background`。
+ * - CSP 的 `style-src` 只有 `webview.cspSource`、没有 `unsafe-inline`：本文件是
+ *   唯一被允许的样式来源，`panel.js` 不写行内 style，HTML 里也没有 `<style>`。
+ * - 窄面板（<320px，03 §4.3 要点 5）：L0–L3 变成 `<details>`，由 `panel.js` 按
+ *   同一断点切换 DOM；这里只给 `details > summary` 的外观。
+ * - 骨架是 CSS 动画（呼吸灰条），不用「加载中」文字（03 §4.3 要点 3）。
+ */
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background, transparent);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+  line-height: 1.6;
+}
+
+body {
+  overflow-x: hidden;
+}
+
+.panel-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* ---------------- 头部（sticky，03 §4.3 要点 1） ---------------- */
+
+.panel-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  padding: 10px 12px 8px;
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 1.05em;
+  font-weight: 600;
+  color: var(--vscode-sideBarTitle-foreground, var(--vscode-foreground));
+  word-break: break-word;
+}
+
+.panel-subtitle {
+  margin-top: 2px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+  word-break: break-word;
+}
+
+.panel-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+/* ---------------- 按钮 ---------------- */
+
+.panel-button {
+  font-family: inherit;
+  font-size: 0.92em;
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  background: var(--vscode-button-secondaryBackground, transparent);
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 2px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.panel-button:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground));
+}
+
+.panel-button:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+.panel-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ---------------- 主体 ---------------- */
+
+.panel-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 12px 12px;
+}
+
+.panel-section {
+  margin-bottom: 12px;
+}
+
+.panel-section-title {
+  margin: 0 0 4px;
+  font-size: 0.95em;
+  font-weight: 600;
+  color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+}
+
+.panel-content {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--vscode-foreground);
+}
+
+/* 代码片段（模型输出里可能含缩进）在正文里按等宽字体显示由调用方决定；
+   这里只提供可选的代码块背景，不改变全局字体。 */
+.panel-content code,
+.panel-answer code {
+  font-family: var(--vscode-editor-font-family, monospace);
+  background: var(--vscode-textCodeBlock-background);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.panel-truncated,
+.panel-unsupported,
+.panel-stale {
+  margin-top: 4px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+}
+
+.panel-unsupported {
+  color: var(--vscode-disabledForeground);
+  font-style: italic;
+}
+
+/* L3 在宽视图里的折叠态（03 §4.3 示意图）；窄视图改用 <details>。
+   折叠作用于整层内容的包裹层 `.panel-layer-body`，而不是 `.panel-content`：
+   骨架 / 失败 / 不支持态的根元素都不是 `.panel-content`，只藏 `.panel-content`
+   会让这三种状态对折叠按钮完全无反应（按钮文字在变、内容不动）。
+   标题与折叠开关在 `.panel-layer-body` 之外，折叠时仍然可见、可点开。 */
+.panel-section.is-collapsed .panel-layer-body {
+  display: none;
+}
+
+/* ---------------- 骨架（CSS 动画，03 §4.3 要点 3） ---------------- */
+
+.panel-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+/* 灰条组单独一层容器：`aria-busy` 只标记这块，重试按钮放在容器外，
+   不随灰条一起呼吸，也不被读屏器当成「忙碌区域」的一部分。 */
+.panel-skeleton-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.panel-skeleton-line {
+  height: 10px;
+  border-radius: 3px;
+  background: var(--vscode-editorWidget-background, var(--vscode-input-background));
+  animation: panel-breathe 1.4s ease-in-out infinite;
+}
+
+.panel-skeleton-line:nth-child(2) {
+  width: 85%;
+  animation-delay: 0.15s;
+}
+
+.panel-skeleton-line:nth-child(3) {
+  width: 65%;
+  animation-delay: 0.3s;
+}
+
+@keyframes panel-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+
+/* 骨架兜底自救入口：灰条本身没有点击目标，留一个显式按钮，避免扩展侧漏请求时
+   用户被永久困在灰条里。左对齐与「失败」态的重试按钮保持同一视觉。 */
+.panel-skeleton-actions {
+  display: flex;
+  align-items: flex-start;
+  margin-top: 2px;
+}
+
+/* 尊重系统「减少动态效果」：改用静态灰条，不闪。 */
+@media (prefers-reduced-motion: reduce) {
+  .panel-skeleton-line {
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
+/* ---------------- 失败态 ---------------- */
+
+.panel-failed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.panel-failed-text {
+  color: var(--vscode-errorForeground, var(--vscode-foreground));
+  font-size: 0.92em;
+}
+
+/* ---------------- 追问区 ---------------- */
+
+.panel-chat {
+  margin-top: 16px;
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+  padding-top: 10px;
+}
+
+.panel-chat-title {
+  margin: 0 0 6px;
+  font-size: 0.95em;
+  font-weight: 600;
+}
+
+/* 标题与「停止」按钮同一行：按钮只占右侧，不把「追问」标题挤成两行。 */
+.panel-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-chat-head .panel-chat-title {
+  margin-bottom: 0;
+}
+
+/* 「停止」按钮：沿用 `.panel-button` 的外观，只补语义色与显隐。
+   显隐由 `panel.js` 切换 `hidden`（忙闲状态每 500ms 推一次，不重建节点）。 */
+.panel-stop {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--vscode-errorForeground, var(--vscode-button-secondaryForeground, var(--vscode-foreground)));
+}
+
+/* `.panel-chat-head` 是 flex，`hidden` 的 `display:none` 会被 flex item 规则覆盖，
+   必须显式还原，否则不忙碌时按钮照样占位（与 `.panel-archived[hidden]` 同一坑）。 */
+.panel-stop[hidden] {
+  display: none;
+}
+
+/* 慢速提示（> 3000ms）：比最终警告温和，用描述色而不是警告色。 */
+.panel-slow {
+  margin-bottom: 6px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+}
+
+.panel-slow[hidden] {
+  display: none;
+}
+
+.panel-elapsed {
+  margin-bottom: 6px;
+  color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground));
+  font-size: 0.88em;
+}
+
+.panel-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 2.6em;
+  max-height: 12em;
+  resize: vertical;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 2px;
+}
+
+.panel-input:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.panel-input:disabled {
+  opacity: 0.6;
+}
+
+.panel-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.panel-presets-label {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+  align-self: center;
+}
+
+.panel-preset {
+  text-align: left;
+  white-space: normal;
+}
+
+.panel-turns {
+  margin-top: 8px;
+}
+
+/* ---------------- 归档会话（03 §4.4：关于 XXX 的对话（N 轮）可展开） ---------------- */
+
+.panel-archived {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vscode-panel-border, var(--vscode-widget-border));
+}
+
+/* `.panel-archived` 是 flex 容器，会把 `hidden` 的 `display:none` 覆盖掉，
+   必须显式还原；否则没有归档时也会占一条分隔线加内边距。 */
+.panel-archived[hidden] {
+  display: none;
+}
+
+.panel-archived-title {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+}
+
+.panel-archived-item {
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.panel-turn {
+  margin-bottom: 12px;
+}
+
+.panel-question {
+  color: var(--vscode-textLink-foreground, var(--vscode-foreground));
+  font-weight: 600;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.panel-answer {
+  margin-top: 2px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---------------- 底部错误条 ---------------- */
+
+.panel-footer {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  background: var(--vscode-inputValidation-errorBackground);
+  border-top: 1px solid var(--vscode-inputValidation-errorBorder, transparent);
+  color: var(--vscode-inputValidation-errorForeground, var(--vscode-foreground));
+  font-size: 0.9em;
+}
+
+/* ---------------- 窄面板（<320px，03 §4.3 要点 5） ---------------- */
+
+@media (max-width: 319px) {
+  .panel-header,
+  .panel-body {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .panel-tools {
+    gap: 4px;
+  }
+
+  .panel-section > summary {
+    cursor: pointer;
+    font-size: 0.95em;
+    font-weight: 600;
+    padding: 4px 0;
+    color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+  }
+
+  .panel-section[open] > summary {
+    margin-bottom: 4px;
+  }
+
+  .panel-section-title {
+    font-size: 0.95em;
+  }
+}

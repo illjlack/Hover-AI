@@ -1,0 +1,8 @@
+{
+  "__httpStatus": 503,
+  "error": {
+    "code": "model_not_found",
+    "message": "The model `hover-fixture-unknown` does not exist or you do not have access to it.",
+    "type": "invalid_request_error"
+  }
+}

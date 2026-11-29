@@ -1,0 +1,10 @@
+{
+  "name": "hv-probe",
+  "displayName": "HV Probe",
+  "publisher": "liushisheng",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.96.0" },
+  "main": "out/probe.js",
+  "activationEvents": ["*"],
+  "private": true
+}

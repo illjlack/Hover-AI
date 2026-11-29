@@ -1,0 +1,7 @@
+{
+  "__httpStatus": 401,
+  "error": {
+    "message": "Invalid token",
+    "type": "invalid_request_error"
+  }
+}

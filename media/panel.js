@@ -1,0 +1,654 @@
+/*
+ * 追问面板的 webview 脚本（vanilla JS，无框架）。
+ *
+ * 设计出处：`docs/design/03-extension-arch.md` §4.3（第 1491–1535 行）的面板结构。
+ *
+ * 协议：扩展侧 `src/vscode/panel.ts` 发来的 `{type:'state', payload}` 里
+ * `payload` 是 `src/core/panel-model.ts` 的 **`PanelState`**（不是渲染树）。
+ * webview 不能 import TS，所以这里直接按 `PanelState` 渲染；分区标题、`collapsed`
+ * 默认值、stale 判定、8s 提示这些口径必须与 `panel-model.ts` 保持同步：
+ * - 分区顺序与标题：`SECTION_TITLE`（一句话 / 在这里的角色 / 为什么这么写 / 关联与数据流）；
+ * - L3 默认折叠（`DEFAULT_COLLAPSED`）；
+ * - stale：`turn.bodyHash !== symbol.bodyHash`；
+ * - 8s 提示：`busyElapsedMs > 8000`（05 §M5 的 U14，不是 hover 的 2500ms）。
+ *
+ * 安全约束（任务硬要求）：
+ * - **所有文本一律 `textContent` / `createTextNode`**，绝不 `innerHTML` 拼用户或模型内容。
+ *   模型输出按纯文本显示，不解析 Markdown。
+ * - 唯一允许写进 `innerHTML` 的是 `buildSkeleton()` 里写死的固定骨架（不含任何数据）。
+ * - CSP 已禁 `unsafe-inline`，所以这里不写任何内联 `style=` / `<style>`。
+ */
+
+(function () {
+  'use strict';
+
+  var vscode = acquireVsCodeApi();
+
+  /** 当前 `PanelState`。 */
+  var state = null;
+  /** 上一次整页渲染的「除忙碌时长外」的签名，用于避免每 500ms 计时都重画。 */
+  var lastSignature = null;
+  /** 窄面板断点，从 `<meta name="hover-ai-narrow">` 读，默认 320（03 §4.3 要点 5）。 */
+  var narrowPx = readNarrowBreakpoint();
+
+  /** 与 `panel-model.ts` 的 `SECTION_TITLE` 逐字一致。 */
+  var SECTION_TITLE = {
+    L0: '一句话',
+    L1: '在这里的角色',
+    L2: '为什么这么写',
+    L3: '关联与数据流',
+  };
+  /** 与 `panel-model.ts` 的 `PANEL_LAYERS` 顺序一致。 */
+  var LAYER_ORDER = ['L0', 'L1', 'L2', 'L3'];
+  /** 与 `panel-model.ts` 的 `DEFAULT_COLLAPSED` 一致：只有 L3 默认折叠。 */
+  var DEFAULT_COLLAPSED = { L0: false, L1: false, L2: false, L3: true };
+  /** 与 `panel-model.ts` 的 `PANEL_TOOLS` 一致。 */
+  var TOOLS = [
+    { id: 'locate', label: '定位' },
+    { id: 'copy', label: '复制' },
+    { id: 'clear-chat', label: '清空对话' },
+  ];
+  /** 与 `panel-model.ts` 的 `ELAPSED_HINT_MS` 一致。 */
+  var ELAPSED_HINT_MS = 8000;
+  /** 与 `panel-model.ts` 的 `ELAPSED_HINT_TEXT` 一致。 */
+  var ELAPSED_HINT_TEXT = '已超 8 秒，可继续等待或重试';
+  /** 与 `panel-model.ts` 的 `SLOW_HINT_MS` 一致（必须 < 扩展侧 8000ms 超时）。 */
+  var SLOW_HINT_MS = 3000;
+  /** 与 `panel-model.ts` 的 `SLOW_HINT_TEXT` 一致。 */
+  var SLOW_HINT_TEXT = '还在生成…（可点「停止」）';
+
+  /**
+   * 分区展开态，以 `symbolId|层号` 为索引，`true` = 展开。
+   *
+   * **必须放在模块级**：`render()` 每次都会把 `#sections` 整个清掉重建，
+   * 展开态只记在 DOM 上的话，下一次 `state` 推送（或窄 ↔ 宽视图切换触发
+   * 的 `render(state, true)`）就会把用户手点展开的 L3 折回去。
+   * 没记录过的 key 按 `DEFAULT_COLLAPSED` 取默认值。
+   */
+  var openStateByKey = {};
+
+  /** DOM 句柄，首次渲染时创建。 */
+  var dom = null;
+
+  /* ---------------------------------------------------------------- */
+  /* 一、固定骨架                                                      */
+  /* ---------------------------------------------------------------- */
+
+  /** 读窄面板断点（与 `panel.ts` 写进 meta 的值同源）。 */
+  function readNarrowBreakpoint() {
+    var meta = document.querySelector('meta[name="hover-ai-narrow"]');
+    var value = meta ? parseInt(meta.getAttribute('content') || '', 10) : NaN;
+    return isNaN(value) || value <= 0 ? 320 : value;
+  }
+
+  /**
+   * 创建固定骨架。**这是本文件唯一写 `innerHTML` 的地方**，内容是写死的、
+   * 不含任何外部数据的标签结构；所有可变文本在渲染函数里用 `textContent` 填。
+   */
+  function buildSkeleton(root) {
+    root.innerHTML =
+      '<header class="panel-header" id="header">' +
+      '  <h1 class="panel-title" id="title"></h1>' +
+      '  <div class="panel-subtitle" id="subtitle"></div>' +
+      '  <div class="panel-tools" id="tools"></div>' +
+      '</header>' +
+      '<main class="panel-body" id="body">' +
+      '  <section class="panel-sections" id="sections"></section>' +
+      '  <section class="panel-chat" id="chat">' +
+      '    <div class="panel-chat-head">' +
+      '      <h2 class="panel-chat-title">追问</h2>' +
+      '      <button class="panel-button panel-stop" id="stop" type="button" hidden aria-label="停止正在进行的请求">停止</button>' +
+      '    </div>' +
+      '    <div class="panel-elapsed" id="elapsed" hidden></div>' +
+      '    <div class="panel-slow" id="slow" hidden></div>' +
+      '    <textarea class="panel-input" id="input" rows="2" placeholder="问一个问题…（Enter 发送，Shift+Enter 换行）"></textarea>' +
+      '    <div class="panel-presets" id="presets"></div>' +
+      '    <div class="panel-archived" id="archived" hidden></div>' +
+      '    <div class="panel-turns" id="turns"></div>' +
+      '  </section>' +
+      '</main>' +
+      '<footer class="panel-footer" id="footer" hidden></footer>';
+  }
+
+  /** 按 id 取元素。骨架一变这里就取不到，能立刻暴露。 */
+  function cacheDom(root) {
+    dom = {
+      root: root,
+      body: root.querySelector('#body'),
+      title: root.querySelector('#title'),
+      subtitle: root.querySelector('#subtitle'),
+      tools: root.querySelector('#tools'),
+      sections: root.querySelector('#sections'),
+      chat: root.querySelector('#chat'),
+      stop: root.querySelector('#stop'),
+      elapsed: root.querySelector('#elapsed'),
+      slow: root.querySelector('#slow'),
+      input: root.querySelector('#input'),
+      presets: root.querySelector('#presets'),
+      archived: root.querySelector('#archived'),
+      turns: root.querySelector('#turns'),
+      footer: root.querySelector('#footer'),
+    };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 二、DOM 小工具                                                    */
+  /* ---------------------------------------------------------------- */
+
+  /** 建元素并设置文本。全部走 `textContent`，杜绝 HTML 注入。 */
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  /** 建按钮。 */
+  function button(label, className) {
+    var b = el('button', className || 'panel-button', label);
+    b.type = 'button';
+    return b;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 三、由 PanelState 派生视图信息                                     */
+  /* ---------------------------------------------------------------- */
+
+  /** 某轮回答是否要打「代码已变更」标注（与 `needsStaleBadge` 同规则）。 */
+  function isStale(turn, currentBodyHash) {
+    return turn.bodyHash !== currentBodyHash;
+  }
+
+  /** `busyElapsedMs` → 提示；**超过** 8000 才提示（与 `panel-model.ts` 一致）。 */
+  function elapsedLabelOf(ms) {
+    return typeof ms === 'number' && ms > ELAPSED_HINT_MS ? ELAPSED_HINT_TEXT : null;
+  }
+
+  /**
+   * 慢速提示：忙碌且**超过** 3000ms 才出（与 `panel-model.ts` 的 `slowHintOf` 一致）。
+   *
+   * 为什么阈值不是 8000：8000 恰好等于扩展侧超时，到点就 abort 并归零，webview
+   * 观测到的最大值约 7500，`> 8000` 永远不成立（见 `panel-model.ts` 的 `SLOW_HINT_MS`）。
+   */
+  function slowHintOf(busy, ms) {
+    if (busy !== true) return null;
+    return typeof ms === 'number' && ms > SLOW_HINT_MS ? SLOW_HINT_TEXT : null;
+  }
+
+  /**
+   * 分区展开态的索引键：`symbolId|层号`。
+   *
+   * 带上 `symbolId` 而不是只用层号：切换符号后 L3 应当回到默认折叠，
+   * 而不是继承上一个符号的展开状态。没有符号（`symbol === null`）时用固定前缀，
+   * 各符号之间也不会串。
+   */
+  function sectionKeyOf(next, layer) {
+    var symbolId = next.symbol && typeof next.symbol.symbolId === 'string' ? next.symbol.symbolId : '';
+    return symbolId + '|' + layer;
+  }
+
+  /** 某分区当前是否展开：有记录用记录，没记录用 `DEFAULT_COLLAPSED`。 */
+  function isSectionOpen(next, layer) {
+    var key = sectionKeyOf(next, layer);
+    if (Object.prototype.hasOwnProperty.call(openStateByKey, key)) return openStateByKey[key];
+    return !DEFAULT_COLLAPSED[layer];
+  }
+
+  /**
+   * 折叠开关在「折叠态」下的文案。L3 用设计里已有的「调用关系」（03 §4.3 示意图），
+   * 其余层用通用的「展开」——硬套「调用关系」会让 L0「一句话」下的按钮名不副实。
+   */
+  function toggleLabelOf(layer) {
+    return layer === 'L3' ? '调用关系' : '展开';
+  }
+
+  /**
+   * 记录某分区的展开态。`render()` 换掉 DOM 前先用它把旧 DOM 的当前状态存下来，
+   * `renderSections()` 再读回来，于是窄 ↔ 宽切换、`state` 推送都不会折回用户的展开。
+   */
+  function rememberSectionOpen(next, layer, open) {
+    openStateByKey[sectionKeyOf(next, layer)] = open === true;
+  }
+
+  /**
+   * 除忙碌时长外的签名：忙碌计时每 500ms 推一次 state，若其余数据没变就只更新
+   * 计时文案，避免整页重画（重画会打断用户的展开/滚动）。
+   */
+  function signatureOf(next) {
+    return JSON.stringify({
+      header: next.symbol,
+      layers: next.layers,
+      turns: next.turns,
+      // 归档区也是可见数据：切符号/展开归档时即使 turns 恰好没变也要重画。
+      archived: next.archived,
+      presets: next.presets,
+      busy: next.busy,
+    });
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 四、渲染                                                          */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 整页渲染。`preserveUi=true` 时保留已展开的分区与滚动位置。
+   *
+   * 「保留展开态」不靠 DOM 读回：`renderSections()` 会把 `#sections` 整个清空重建，
+   * 窄视图的 `<details>` 和宽视图的 `<section>` 是两类元素（旧实现只读 `<details>`，
+   * 导致宽视图永远拿不到展开态）。现在统一走 {@link rememberSectionOpen} /
+   * {@link isSectionOpen} 的模块级表，两种视图用同一份数据。
+   */
+  function render(next, preserveUi) {
+    // 记录展开态必须用**重画前**的那份 state：`#sections` 里现在显示的是上一次
+    // 渲染的符号，若用 `next` 取键，切符号时会把旧符号的展开态记到新符号名下。
+    var previous = state;
+    state = next;
+    if (!dom) return;
+
+    if (preserveUi && previous !== null) rememberSectionsFromDom(previous);
+    var scrollTop = preserveUi ? dom.body.scrollTop : 0;
+
+    renderHeader(next);
+    renderSections(next);
+    renderChat(next);
+    // 错误条只在**失败那一刻**出现，任何新的整页状态都应把它收掉：
+    // 否则用户重试成功、或切到另一个符号之后，底部那条红字还挂着上一次的失败，
+    // 看起来像新内容的结论（`error` 是独立消息，`state` 推送是它唯一的清除时机）。
+    clearFooterError();
+
+    if (preserveUi) dom.body.scrollTop = scrollTop;
+    lastSignature = signatureOf(next);
+  }
+
+  function renderHeader(next) {
+    var symbol = next.symbol;
+    dom.title.textContent = symbol ? symbol.name : '讲解';
+    dom.subtitle.textContent = symbol ? symbol.subtitle : '';
+
+    dom.tools.textContent = '';
+    for (var i = 0; i < TOOLS.length; i++) {
+      (function (tool) {
+        var b = button(tool.label, 'panel-button panel-tool');
+        b.setAttribute('data-tool', tool.id);
+        b.addEventListener('click', function () {
+          vscode.postMessage({ type: tool.id });
+        });
+        dom.tools.appendChild(b);
+      })(TOOLS[i]);
+    }
+  }
+
+  /**
+   * 把当前 DOM 里的展开态存进模块级表（重画前调用）。
+   *
+   * 窄视图的分区是 `<details>`，展开态在 `node.open`；宽视图是 `<section>`，
+   * 折叠态是 `is-collapsed` 类。两种都要读——这是旧实现 `collectOpenKeys()`
+   * 只认 `DETAILS` 的那处缺陷的修法本身，不只是补一个分支。
+   */
+  function rememberSectionsFromDom(next) {
+    var nodes = dom.sections.children;
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var layer = node.getAttribute('data-layer');
+      if (!layer) continue;
+      if (node.tagName === 'DETAILS') {
+        rememberSectionOpen(next, layer, node.open === true);
+      } else {
+        rememberSectionOpen(next, layer, !node.classList.contains('is-collapsed'));
+      }
+    }
+  }
+
+  /**
+   * 渲染 L0–L3。窄面板（<320px）时每段是 `<details>`（03 §4.3 要点 5）；
+   * 宽视图里按设计只有 L3 需要折叠开关（判定见下方的 `DEFAULT_COLLAPSED[layer]`）。
+   *
+   * 展开/折叠一律先在 {@link isSectionOpen} 里取值（模块级表优先、默认值兜底），
+   * 用户切换后立刻写回 {@link rememberSectionOpen}，于是 `state` 推送与视图切换
+   * 都不会把用户的展开重置掉。
+   *
+   * 折叠的作用对象是包裹整层内容的 `.panel-layer-body`（见 {@link renderLayerState}
+   * 的调用点），不是某个具体状态的根元素：骨架 / 失败 / 不支持都不是 `.panel-content`，
+   * 只藏 `.panel-content` 时点折叠只有按钮文字在变、内容纹丝不动。
+   */
+  function renderSections(next) {
+    dom.sections.textContent = '';
+    var narrow = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)').matches;
+
+    for (var i = 0; i < LAYER_ORDER.length; i++) {
+      (function (layer) {
+        var open = isSectionOpen(next, layer);
+        var host = narrow ? document.createElement('details') : el('section', 'panel-section');
+        host.className = 'panel-section';
+        host.setAttribute('data-layer', layer);
+
+        if (narrow) {
+          host.open = open;
+          // 用户点 `<summary>` 折叠/展开时同步记录（`toggle` 事件不冒泡到别处，
+          // 直接绑在 `<details>` 上）。
+          host.addEventListener('toggle', function () {
+            rememberSectionOpen(next, layer, host.open === true);
+          });
+        } else if (!open) {
+          host.className += ' is-collapsed';
+        }
+
+        var title = el(narrow ? 'summary' : 'h2', 'panel-section-title', SECTION_TITLE[layer]);
+        host.appendChild(title);
+
+        // 折叠开关只给默认折叠的层（即 L3）：03 §4.3 的示意图里 `[调用关系]` 只属于
+        // 「关联与数据流」一行，L0/L1 本来就在首屏、给它挂个按钮只会挤占一行且文案
+        // 无话可说（「调用关系」铺在「一句话」上就是文不对题）。用户手动折叠过的层
+        // 也保留开关，否则折起来就再也打不开了。
+        if (!narrow && (DEFAULT_COLLAPSED[layer] === true || !open)) {
+          // 按钮文案按层给：L3 用设计里的「调用关系」，其它层用「展开」，展开后
+          // 一律是「收起」。旧实现文案恒为「调用关系」，铺在 L0/L1 上名不副实。
+          var toggle = button(open ? '收起' : toggleLabelOf(layer), 'panel-button panel-toggle');
+          // 无障碍：按钮名「收起」单看不知道收的是哪一层。
+          var toggleLabel = function (isOpen) {
+            return (isOpen ? '收起' : toggleLabelOf(layer)) + '「' + SECTION_TITLE[layer] + '」';
+          };
+          toggle.setAttribute('aria-label', toggleLabel(open));
+          toggle.addEventListener('click', function () {
+            var nextOpen = host.classList.contains('is-collapsed');
+            if (nextOpen) host.classList.remove('is-collapsed');
+            else host.classList.add('is-collapsed');
+            toggle.textContent = nextOpen ? '收起' : toggleLabelOf(layer);
+            toggle.setAttribute('aria-label', toggleLabel(nextOpen));
+            rememberSectionOpen(next, layer, nextOpen);
+          });
+          host.appendChild(toggle);
+        }
+
+        // 所有状态都包一层 `.panel-layer-body`：折叠直接作用在它身上，于是骨架 /
+        // 失败 / 不支持 / 正文四种状态都能被折叠（旧实现只藏 `.panel-content`，
+        // 其它三种状态对折叠完全无反应）。标题与开关留在外层，折叠时始终可见。
+        var layerBody = el('div', 'panel-layer-body');
+        layerBody.appendChild(renderLayerState(layer, next.layers[layer]));
+        host.appendChild(layerBody);
+        dom.sections.appendChild(host);
+      })(LAYER_ORDER[i]);
+    }
+  }
+
+  /** 清掉底部错误条（`render()` 每次整页重画后调用）。 */
+  function clearFooterError() {
+    dom.footer.textContent = '';
+    dom.footer.hidden = true;
+  }
+
+  /** 按层状态出内容：骨架 / 正文 / 失败（带重试）/ 不支持（置灰）。 */
+  function renderLayerState(layer, layerState) {
+    if (layerState.kind === 'skeleton') {
+      // 03 §4.3 要点 3：骨架用 CSS 动画（呼吸灰条），**不用「加载中」文字**。
+      var skeleton = el('div', 'panel-skeleton');
+      // `aria-busy` 只挂在灰条组上，不挂到外层的重试按钮：把可操作控件包进
+      // busy 区域会让读屏器一直播报「忙碌」，反而遮住入口。
+      var lines = el('div', 'panel-skeleton-lines');
+      lines.setAttribute('aria-busy', 'true');
+      for (var i = 0; i < 3; i++) lines.appendChild(el('div', 'panel-skeleton-line'));
+      skeleton.appendChild(lines);
+      // 兜底自救：灰条本身没有任何点击入口，一旦扩展侧哪条路径漏掉某层请求，
+      // 用户就会被永久困在灰条里（`setLayer` 对 skeleton→skeleton 是空操作，
+      // 灰条不会自己结束）。给一个和「失败」态同款的重试按钮，用户点一下就能
+      // 主动发出该层的请求；扩展侧没有 promise 也没关系，`:retry` 是幂等重发。
+      // 按钮文本用「重试」而不是「加载中」：后者仍然是在暗示请求已在进行。
+      var actions = el('div', 'panel-skeleton-actions');
+      var retry = button('重试', 'panel-button panel-retry');
+      retry.setAttribute('aria-label', '重新请求' + SECTION_TITLE[layer]);
+      retry.addEventListener('click', function () {
+        vscode.postMessage({ type: 'retry', layer: layer });
+      });
+      actions.appendChild(retry);
+      skeleton.appendChild(actions);
+      return skeleton;
+    }
+
+    if (layerState.kind === 'content') {
+      var body = el('div', 'panel-content');
+      body.textContent = layerState.text;
+      if (layerState.truncated) body.appendChild(el('div', 'panel-truncated', '（内容过长，已截断）'));
+      return body;
+    }
+
+    if (layerState.kind === 'failed') {
+      var failed = el('div', 'panel-failed');
+      failed.appendChild(el('div', 'panel-failed-text', layerState.message));
+      var retry = button('重试', 'panel-button panel-retry');
+      retry.addEventListener('click', function () {
+        vscode.postMessage({ type: 'retry', layer: layer });
+      });
+      failed.appendChild(retry);
+      return failed;
+    }
+
+    // unsupported：ArkTS 的 L3 置灰（01 §6.5 第 3 条）。
+    return el('div', 'panel-unsupported', layerState.message);
+  }
+
+  /** 渲染追问区：忙闲、历史、预置问题。 */
+  function renderChat(next) {
+    dom.input.disabled = next.busy;
+    dom.chat.setAttribute('data-busy', next.busy ? 'true' : 'false');
+    // 「停止」按钮只在忙碌时可见。用 `hidden` + CSS 类切换，不重建节点：
+    // `renderChat` 每次 state 推送都会跑，重建按钮会丢掉焦点与点击时序。
+    dom.stop.hidden = next.busy !== true;
+    updateElapsed(next.busyElapsedMs, next.busy);
+
+    var currentBodyHash = next.symbol ? next.symbol.bodyHash : null;
+
+    dom.presets.textContent = '';
+    if (next.presets.length > 0 && !next.busy) {
+      dom.presets.appendChild(el('span', 'panel-presets-label', '推荐：'));
+      for (var i = 0; i < next.presets.length; i++) {
+        (function (question) {
+          var chip = button(question, 'panel-button panel-preset');
+          chip.addEventListener('click', function () {
+            // 点预置问题**等同于直接发问**，而不是只把文字填进输入框：
+            // 设计里这一行是「追问」的快捷入口，只填不发用户还得再按一次回车，
+            // 面板又不会提示「已填入」，看起来像按钮没反应。空问题与忙碌态由
+            // `askQuestion` 统一挡掉（与手动输入同一条规则）。
+            askQuestion(question);
+          });
+          dom.presets.appendChild(chip);
+        })(next.presets[i]);
+      }
+    }
+
+    dom.turns.textContent = '';
+    for (var t = 0; t < next.turns.length; t++) {
+      (function (turn) {
+        var wrap = el('div', 'panel-turn');
+        wrap.appendChild(el('div', 'panel-question', '你：' + turn.question));
+        wrap.appendChild(el('div', 'panel-answer', 'AI：' + turn.answer));
+        if (isStale(turn, currentBodyHash)) {
+          // 03 §4.4：bodyHash 变更只做标注，历史不删。
+          wrap.appendChild(el('div', 'panel-stale', '代码已变更'));
+        }
+        dom.turns.appendChild(wrap);
+      })(next.turns[t]);
+    }
+
+    renderArchived(next);
+  }
+
+  /**
+   * 渲染归档会话列表（03 §4.4 第 1592–1593 行：「关于 XXX 的对话（N 轮）可展开」）。
+   *
+   * `PanelState.archived` 一直是 `{ symbol, turns }[]`，但此前 webview 从不读它，
+   * 归档会话在 UI 上完全不可见。这里每一项出一个按钮：
+   * - 文案 `关于 {symbol.name} 的对话（{turns.length} 轮）`；
+   * - 点击发 `{type:'expand-archived', symbolId: symbol.symbolId}`
+   *   （字段名是 `symbolId`，与 `panel-model.ts` 的 `parseInboundMessage` 一致）；
+   * - 按钮上的 `title` 给 `symbol.subtitle`，副标题为空时不设。
+   *
+   * 全部文本走 `textContent`（`el()` / `button()`），不拼 HTML，也不写内联 style。
+   * 空列表时整个区块 `hidden`，不占空间。
+   */
+  function renderArchived(next) {
+    var entries = Array.isArray(next.archived) ? next.archived : [];
+    dom.archived.textContent = '';
+    if (entries.length === 0) {
+      dom.archived.hidden = true;
+      return;
+    }
+
+    dom.archived.hidden = false;
+    dom.archived.appendChild(el('div', 'panel-archived-title', '其他符号的对话'));
+    for (var i = 0; i < entries.length; i++) {
+      (function (entry) {
+        var symbol = entry && entry.symbol ? entry.symbol : null;
+        var turns = entry && Array.isArray(entry.turns) ? entry.turns : [];
+        if (symbol === null || typeof symbol.symbolId !== 'string') return;
+        var name = typeof symbol.name === 'string' && symbol.name !== '' ? symbol.name : symbol.symbolId;
+        var label = '关于 ' + name + ' 的对话（' + turns.length + ' 轮）';
+        var b = button(label, 'panel-button panel-archived-item');
+        if (typeof symbol.subtitle === 'string' && symbol.subtitle !== '') {
+          b.title = symbol.subtitle;
+        }
+        b.setAttribute('data-symbol-id', symbol.symbolId);
+        b.addEventListener('click', function () {
+          vscode.postMessage({ type: 'expand-archived', symbolId: symbol.symbolId });
+        });
+        dom.archived.appendChild(b);
+      })(entries[i]);
+    }
+  }
+
+  /**
+   * 只更新计时相关的三样东西（用于每 500ms 的忙碌计时，不整页重画）：
+   * 慢速提示、最终警告、以及「停止」按钮的可见性。
+   *
+   * `busy` 必须一起传：`slowHintOf` 用它把「已结束但还带着旧 elapsed」的组合挡掉。
+   */
+  function updateElapsed(ms, busy) {
+    var slow = slowHintOf(busy, ms);
+    if (slow) {
+      dom.slow.textContent = slow;
+      dom.slow.hidden = false;
+    } else {
+      dom.slow.textContent = '';
+      dom.slow.hidden = true;
+    }
+
+    // > 8000 的最终警告正常情况下到不了（超时会先 abort），保留是为了时序极端
+    // （例如一次 tick 落在 8000 之后）时仍有文案，不会出现「什么都没说就失败」。
+    var label = elapsedLabelOf(ms);
+    if (label) {
+      dom.elapsed.textContent = label;
+      dom.elapsed.hidden = false;
+    } else {
+      dom.elapsed.textContent = '';
+      dom.elapsed.hidden = true;
+    }
+
+    dom.stop.hidden = busy !== true;
+  }
+
+  /**
+   * 发送一个问题。空内容不发；忙碌时不发（与输入框 `disabled` 同一条规则）。
+   *
+   * 输入框回车与预置问题按钮都走这里：两条入口的挡空/挡忙规则必须同一份，
+   * 否则一个能发一个不能，用户会以为按钮坏了。
+   */
+  function askQuestion(question) {
+    var text = typeof question === 'string' ? question.trim() : '';
+    if (text === '') return;
+    if (state && state.busy) return;
+    vscode.postMessage({ type: 'ask', question: text });
+    dom.input.value = '';
+  }
+
+  /** 发送当前输入。空内容不发。 */
+  function send() {
+    askQuestion(dom.input.value);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 五、消息接收                                                      */
+  /* ---------------------------------------------------------------- */
+
+  window.addEventListener('message', function (event) {
+    var message = event.data;
+    if (!message || typeof message !== 'object') return;
+
+    switch (message.type) {
+      case 'state': {
+        var next = message.payload;
+        if (!next || typeof next !== 'object') return;
+        // 只有忙碌时长变化的推送：不整页重画。
+        if (state !== null && lastSignature !== null && signatureOf(next) === lastSignature) {
+          state = next;
+          updateElapsed(next.busyElapsedMs, next.busy);
+          return;
+        }
+        render(next, state !== null);
+        break;
+      }
+      case 'append': {
+        // 单层更新：覆盖到当前 state 后重画（扩展侧随后也会推整份 state）。
+        if (state === null) return;
+        var merged = Object.assign({}, state);
+        merged.layers = Object.assign({}, state.layers);
+        merged.layers[message.layer] = message.payload;
+        render(merged, true);
+        break;
+      }
+      case 'focus-input':
+        dom.input.focus();
+        break;
+      case 'error':
+        // 错误只显示在底部条，不弹窗、不阻塞输入。
+        dom.footer.textContent = message.message;
+        dom.footer.hidden = false;
+        break;
+      default:
+        break;
+    }
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 六、事件绑定与启动                                                */
+  /* ---------------------------------------------------------------- */
+
+  function bindInput() {
+    dom.input.addEventListener('keydown', function (event) {
+      // Enter 发送、Shift+Enter 换行；输入法组字中的 Enter 不发送。
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        send();
+      }
+    });
+  }
+
+  function start() {
+    var root = document.getElementById('root');
+    if (!root) return;
+    buildSkeleton(root);
+    cacheDom(root);
+    bindInput();
+
+    // 「停止」：发一条独立类型的出站消息，扩展侧 `dispatch` 的 `case 'stop'` 接住
+    // （`panel-model.ts` 的 `PanelInboundMessage` 已加 `{type:'stop'}`）。
+    dom.stop.addEventListener('click', function () {
+      vscode.postMessage({ type: 'stop' });
+    });
+
+    // 宽度变化时重画一次：决定 L0–L3 用 `<details>` 还是普通 `<section>`。
+    var query = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)');
+    var onChange = function () {
+      if (state) render(state, true);
+    };
+    if (query.addEventListener) query.addEventListener('change', onChange);
+    else if (query.addListener) query.addListener(onChange);
+
+    // 03 §4.2 第 1 点：脚本加载完立刻握手；扩展侧收到 ready 前不发数据。
+    vscode.postMessage({ type: 'ready' });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})();

@@ -1,0 +1,28 @@
+{
+  "__httpStatus": 200,
+  "id": "chatcmpl-fixture-0002",
+  "object": "chat.completion",
+  "created": 1764249601,
+  "model": "deepseek-v4-1-flash-261017",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"text\":\"它把冻结表面的缓冲区领走\",\"terms\":[\"surface\"]}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2660,
+    "completion_tokens": 62,
+    "total_tokens": 2722,
+    "prompt_tokens_details": {
+      "cached_tokens": 2560
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  }
+}

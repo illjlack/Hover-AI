@@ -1,0 +1,8 @@
+{
+  "__httpStatus": 500,
+  "error": {
+    "code": "",
+    "message": "Database error, please contact the administrator (request id: req-fixture-0001)",
+    "type": "new_api_error"
+  }
+}
