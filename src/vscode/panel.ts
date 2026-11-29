@@ -78,6 +78,9 @@ const CODE_ANALYSIS_TIMEOUT_MS = 20_000;
 interface CodeAnalysisActions {
   navigate?(line: number): Promise<void>;
   retry?(): Promise<void>;
+  canShowCalls?(): boolean;
+  findCalls?(signal: AbortSignal): Promise<CallRelationships>;
+  ask?(explanation: CodeAnalysisResult, question: string, history: readonly ChatTurn[], signal: AbortSignal): Promise<string>;
 }
 
 /** 请求在途时刷新已用时长的间隔（只用于 8s 进度提示，不是超时判定）。 */
@@ -214,7 +217,10 @@ export class PanelController {
 
   /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
   private state: PanelState = initialState();
+  private nextCodeAnalysisId = 0;
   private codeAnalysisRequest?: AbortController;
+  private codeAnalysisFollowup?: AbortController;
+  private codeAnalysisSelection?: string;
   private codeAnalysisSourceUris: readonly string[] = [];
   private codeAnalysisActions: CodeAnalysisActions = {};
   private callRequest?: AbortController;
@@ -277,6 +283,15 @@ export class PanelController {
       }),
       view.onDidDispose(() => this.onViewDisposed(viewType, attachment)),
     );
+    if (typeof view.onDidChangeVisibility === 'function') {
+      attachment.disposables.push(view.onDidChangeVisibility(() => {
+        if (view.visible) {
+          if (attachment.ready) this.postToView(view, { type: 'state', payload: this.state });
+        } else {
+          this.onAnalysisViewsHidden();
+        }
+      }));
+    }
     const mediaUri = this.mediaUri();
     view.webview.options = { enableScripts: true, localResourceRoots: [mediaUri] };
     view.webview.html = this.renderHtml(view.webview, mediaUri);
@@ -288,8 +303,15 @@ export class PanelController {
     this.views.delete(viewType);
     for (const disposable of attachment.disposables) disposable.dispose();
     if (viewType === PANEL_VIEW_TYPE) this.pendingFocusInput = false;
+    this.onAnalysisViewsHidden();
     if (this.views.size === 0) this.abortAll();
     this.deps.log('panel.viewDisposed', { viewType });
+  }
+
+  private onAnalysisViewsHidden(): void {
+    if ([...this.views.values()].some(({ view }) => view.visible !== false)) return;
+    if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。');
+    this.stopCodeAnalysisFollowup();
   }
 
   /* ---------------------------------------------------------------- */
@@ -389,7 +411,7 @@ export class PanelController {
     input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'> & { sourceLine?: number },
     sourceUris: readonly string[],
     explain: (signal: AbortSignal) => Promise<CodeAnalysisResult>,
-    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions } = {},
+    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions; selection?: string } = {},
   ): Promise<void> {
     if (this.disposed) return;
     this.resetCodeAnalysis();
@@ -399,8 +421,10 @@ export class PanelController {
     const controller = new AbortController();
     this.codeAnalysisRequest = controller;
     this.codeAnalysisSourceUris = sourceUris;
+    this.codeAnalysisSelection = options.selection;
     this.codeAnalysisActions = options.actions ?? {};
-    this.state = { ...this.state, codeAnalysis: { ...input, status: 'loading' } };
+    const header = { ...input, id: ++this.nextCodeAnalysisId };
+    this.state = { ...this.state, codeAnalysis: { ...header, status: 'loading' } };
     const preserveFocus = options.preserveFocus ?? false;
     if (!this.views.has(PANEL_VIEW_TYPE)) await this.focusView(preserveFocus);
     if (this.codeAnalysisRequest !== controller) return;
@@ -409,11 +433,16 @@ export class PanelController {
     try {
       const result = await this.withTimeout(explain(controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
       if (this.codeAnalysisRequest === controller) {
-        this.state = { ...this.state, codeAnalysis: { ...input, status: 'ready', ...result } };
+        const canAsk = options.actions?.ask !== undefined && (result.reading || result.sections || result.commits?.length);
+        this.state = { ...this.state, codeAnalysis: {
+          ...header, status: 'ready', ...result, canShowCalls: options.actions?.canShowCalls?.() === true,
+          ...(canAsk ? { chat: { turns: [], busy: false } } : {}),
+        } };
       }
     } catch (err) {
       if (this.codeAnalysisRequest === controller) {
-        this.state = { ...this.state, codeAnalysis: { ...input, status: 'failed', message: this.failureMessage(err), canRetry: options.actions?.retry !== undefined } };
+        this.state = { ...this.state, codeAnalysis: { ...header, status: 'failed', message: this.failureMessage(err),
+          canRetry: options.actions?.retry !== undefined, canShowCalls: options.actions?.canShowCalls?.() === true } };
       }
     } finally {
       if (this.codeAnalysisRequest === controller) {
@@ -434,9 +463,22 @@ export class PanelController {
   private resetCodeAnalysis(): void {
     this.codeAnalysisRequest?.abort();
     this.codeAnalysisRequest = undefined;
+    this.codeAnalysisFollowup?.abort();
+    this.codeAnalysisFollowup = undefined;
+    this.codeAnalysisSelection = undefined;
     this.codeAnalysisSourceUris = [];
     this.codeAnalysisActions = {};
-    if (this.state.codeAnalysis !== undefined) this.state = { ...this.state, codeAnalysis: undefined };
+    if (this.state.codeAnalysis !== undefined) {
+      this.resetCalls();
+      this.state = { ...this.state, codeAnalysis: undefined };
+    }
+  }
+
+  selectionChanged(selection: string): void {
+    if (this.codeAnalysisSelection !== undefined && this.codeAnalysisSelection !== selection
+      && (this.codeAnalysisRequest !== undefined || this.codeAnalysisFollowup !== undefined)) {
+      this.endCodeAnalysis('选区已更改，请重新解释。');
+    }
   }
 
   invalidateCodeAnalysis(documentUri: string): void {
@@ -448,7 +490,44 @@ export class PanelController {
     const review = this.state.codeAnalysis;
     if (review === undefined) return;
     this.resetCodeAnalysis();
-    this.state = { ...this.state, codeAnalysis: { kind: review.kind, subtitle: review.subtitle, status: 'failed', message } };
+    this.state = { ...this.state, codeAnalysis: { id: review.id, kind: review.kind, subtitle: review.subtitle, status: 'failed', message } };
+    this.pushState();
+  }
+
+  private stopCodeAnalysisFollowup(): void {
+    if (this.codeAnalysisFollowup === undefined) return;
+    this.codeAnalysisFollowup.abort();
+    this.codeAnalysisFollowup = undefined;
+    const review = this.state.codeAnalysis;
+    if (review?.status !== 'ready' || review.chat === undefined) return;
+    this.state = { ...this.state, codeAnalysis: { ...review, chat: {
+      ...review.chat, busy: false, error: '已停止回答。',
+    } } };
+    this.pushState();
+  }
+
+  private async askAboutCodeAnalysis(question: string): Promise<void> {
+    const review = this.state.codeAnalysis;
+    const ask = this.codeAnalysisActions.ask;
+    if (review?.status !== 'ready' || review.chat === undefined || ask === undefined || this.codeAnalysisFollowup !== undefined) return;
+    const controller = new AbortController();
+    this.codeAnalysisFollowup = controller;
+    const { turns } = review.chat;
+    const { reading, sections } = review;
+    this.state = { ...this.state, codeAnalysis: { ...review, chat: { turns, busy: true, pendingQuestion: question } } };
+    this.pushState();
+    let chat: NonNullable<typeof review.chat>;
+    try {
+      const answer = await this.withTimeout(ask({ reading, sections }, question, recentTurnsForPrompt(turns),
+        controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      chat = { turns: [...turns, { question, answer, at: Date.now(), bodyHash: null }], busy: false };
+    } catch (err) {
+      chat = { turns, busy: false, pendingQuestion: question, error: err instanceof PanelTimeoutError
+        ? '追问超时，请重新发送。' : this.failureMessage(err) };
+    }
+    if (this.codeAnalysisFollowup !== controller) return;
+    this.codeAnalysisFollowup = undefined;
+    this.state = { ...this.state, codeAnalysis: { ...review, chat } };
     this.pushState();
   }
 
@@ -465,15 +544,19 @@ export class PanelController {
 
   /** The webview holds only opaque IDs. Paths and ranges stay in the extension host. */
   private async loadCalls(): Promise<void> {
-    const { symbol, needsRefresh } = this.state;
-    if (symbol === null || this.disposed || needsRefresh || this.state.codeAnalysis !== undefined || this.deps.findCalls === undefined) return;
+    const { symbol, needsRefresh, codeAnalysis } = this.state;
+    const find = codeAnalysis === undefined
+      ? (symbol !== null && !needsRefresh && this.deps.findCalls !== undefined
+        ? (signal: AbortSignal) => this.deps.findCalls!(symbol, signal) : undefined)
+      : (codeAnalysis.canShowCalls ? this.codeAnalysisActions.findCalls : undefined);
+    if (this.disposed || find === undefined || this.callRequest !== undefined) return;
     this.resetCalls();
     const controller = new AbortController();
     this.callRequest = controller;
     this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' } };
     this.pushState();
     try {
-      const result = await this.withTimeout(this.deps.findCalls(symbol, controller.signal), controller);
+      const result = await this.withTimeout(find(controller.signal), controller);
       if (this.callRequest !== controller) return;
       this.callLocations = result.locations;
       this.state = { ...this.state, incomingCalls: result.incoming, outgoingCalls: result.outgoing };
@@ -541,6 +624,15 @@ export class PanelController {
   /** `hoverAi.clearChat`：真删当前符号对话（面板关闭不算，03 §4.4 第 1597 行）。 */
   clearChat(): void {
     if (this.disposed) return;
+    const review = this.state.codeAnalysis;
+    if (review !== undefined) {
+      if (review.status === 'ready' && review.chat !== undefined) {
+        this.stopCodeAnalysisFollowup();
+        this.state = { ...this.state, codeAnalysis: { ...review, chat: { turns: [], busy: false } } };
+        this.pushState();
+      }
+      return;
+    }
     this.state = clearChatModel(this.state);
     this.pushState();
     this.deps.log('panel.clearChat', {});
@@ -597,7 +689,10 @@ export class PanelController {
       }
       this.deps.log('panel.message', { type: message.type });
       if (message.type === 'ready') this.onReady(viewType, attachment);
-      else this.dispatch(message);
+      else {
+        const analysisId = (raw as { analysisId?: unknown }).analysisId;
+        if (analysisId === this.state.codeAnalysis?.id) this.dispatch(message);
+      }
     } catch (err) {
       this.deps.log('panel.message.error', { error: errorText(err) });
     }
@@ -610,7 +705,14 @@ export class PanelController {
         this.resetCodeAnalysis();
         this.pushState();
       }
-      if (message.type === 'stop') this.endCodeAnalysis('已停止解释。');
+      if (message.type === 'stop') {
+        if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。');
+        else this.stopCodeAnalysisFollowup();
+      }
+      if (message.type === 'ask') void this.askAboutCodeAnalysis(message.question);
+      if (message.type === 'clear-chat') this.clearChat();
+      if (message.type === 'refresh-calls') void this.loadCalls();
+      if (message.type === 'jump-to-call') void this.jumpToCall(message.id);
       const actions = this.codeAnalysisActions;
       const review = this.state.codeAnalysis;
       let task: Promise<void> | undefined;

@@ -475,7 +475,7 @@ test('toRenderTree：无符号时头部用占位标题，副标题为空', () =>
   assert.equal(tree.header.subtitle, '');
   assert.deepEqual(
     tree.header.tools.map((t) => t.id),
-    ['locate', 'copy', 'clear-chat']
+    ['locate', 'copy']
   );
 });
 
@@ -561,7 +561,7 @@ test('toRenderTree：返回的 tools/presets 是新数组，改它不影响模�
   tree.header.tools.push({ id: 'x', label: 'x' });
   tree.chat.presets.push('b');
   const again = toRenderTree(state);
-  assert.equal(again.header.tools.length, 3);
+  assert.equal(again.header.tools.length, 2);
   assert.deepEqual(again.chat.presets, ['a']);
 });
 

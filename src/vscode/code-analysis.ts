@@ -8,10 +8,18 @@ import type { HistoricalSelection } from './selection-history.ts';
 export interface CapturedCodeAnalysis {
   input: CodeAnalysisInput;
   sourceUris: string[];
+  document: vscode.TextDocument;
   uri: vscode.Uri;
   version: number;
+  range: vscode.Range;
+  selectionKey: string;
   start: number;
   end: number;
+}
+
+export function codeSelectionKey(document: vscode.TextDocument, range: vscode.Range): string {
+  const { start, end } = range;
+  return JSON.stringify([document.uri.toString(), document.version, start.line, start.character, end.line, end.character]);
 }
 
 export function isCpp(document: vscode.TextDocument): boolean {
@@ -36,6 +44,8 @@ export function captureSelectionAnalysis(editor: vscode.TextEditor | undefined):
   if (material.length > MAX_CODE_ANALYSIS_CHARS) return { message: '选区过大，请少选一些代码。' };
   const { start, end } = selectionLines(selection);
   const uri = document.uri;
+  const range = new vscode.Range(document.positionAt(document.offsetAt(selection.start) + material.length - material.trimStart().length),
+    document.positionAt(document.offsetAt(selection.end) - (material.length - material.trimEnd().length)));
   const contextLines = (first: number, last: number): string[] => {
     const lines: string[] = [];
     for (let line = first; line < last; line++) lines.push(document.lineAt(line).text.slice(0, 160));
@@ -49,8 +59,11 @@ export function captureSelectionAnalysis(editor: vscode.TextEditor | undefined):
       context: { before: contextLines(Math.max(0, start - 13), start - 1), after: contextLines(end, Math.min(document.lineCount, end + 12)) },
     },
     sourceUris: [uri.toString()],
+    document,
     uri,
     version: document.version,
+    range,
+    selectionKey: codeSelectionKey(document, selection),
     start,
     end,
   };
@@ -67,7 +80,7 @@ function gitRevision(uri: vscode.Uri): { path: string; ref: string } | undefined
   if (uri.scheme !== 'git') return undefined;
   try {
     const source = JSON.parse(uri.query) as { path?: unknown; ref?: unknown } | null;
-    if (typeof source?.path === 'string' && typeof source.ref === 'string' && /^(?:[0-9a-f]{7,64}\^?|[0-9a-f]{7,64}\^1)$/i.test(source.ref)) {
+    if (typeof source?.path === 'string' && typeof source.ref === 'string' && /^[0-9a-f]{7,64}(?:\^[1-9]\d*|\^)?$/i.test(source.ref)) {
       return { path: source.path, ref: source.ref };
     }
   } catch {

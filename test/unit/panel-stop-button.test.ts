@@ -510,7 +510,7 @@ test('webview：panel.js 有「停止」按钮并 post {type:"stop"}', () => {
   assert.match(PANEL_JS_SOURCE, /class="panel-button panel-stop" id="stop"/, '骨架里找不到「停止」按钮');
   assert.match(
     PANEL_JS_SOURCE,
-    /vscode\.postMessage\(\{\s*type:\s*'stop'\s*\}\)/,
+    /postAction\(\{\s*type:\s*'stop'\s*\}\)/,
     '「停止」按钮没有按协议发送 {type:"stop"}',
   );
   assert.match(PANEL_JS_SOURCE, /dom\.stop\.addEventListener\('click'/, '「停止」按钮没有绑定 click');
@@ -533,7 +533,7 @@ test('webview：两侧出站消息类型一一对应（每次 postMessage 都必
   // 且不会报错。从源码文本里抽出所有 `postMessage({ type: 'x' })` 的字面量
   // （动态 type 的 `tool.id`、`message.layer` 另行放行，它们在既有守卫里各自钉过）。
   const types = new Set<string>();
-  const re = /postMessage\(\{\s*type:\s*'([a-z-]+)'/g;
+  const re = /(?:postMessage|postAction)\(\{\s*type:\s*'([a-z-]+)'/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(PANEL_JS_SOURCE)) !== null) types.add(m[1] as string);
 

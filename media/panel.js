@@ -46,7 +46,6 @@
   var TOOLS = [
     { id: 'locate', label: '定位' },
     { id: 'copy', label: '复制' },
-    { id: 'clear-chat', label: '清空对话' },
   ];
   /** 与 `panel-model.ts` 的 `ELAPSED_HINT_MS` 一致。 */
   var ELAPSED_HINT_MS = 8000;
@@ -98,7 +97,10 @@
       '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
       '  <section class="panel-chat" aria-labelledby="chat-title">' +
-      '    <h2 class="panel-chat-title" id="chat-title">追问</h2>' +
+      '    <div class="panel-chat-head" id="chat-head" hidden>' +
+      '      <h2 class="panel-chat-title" id="chat-title">追问</h2>' +
+      '      <button class="panel-button panel-chat-clear" id="chat-clear" type="button" hidden>清空对话</button>' +
+      '    </div>' +
       '    <div class="panel-presets" id="presets"></div>' +
       '    <div class="panel-archived" id="archived" hidden></div>' +
       '    <div class="panel-turns" id="turns"></div>' +
@@ -108,10 +110,13 @@
       '  <div class="panel-footer" id="footer" role="alert" hidden></div>' +
       '  <div class="panel-elapsed" id="elapsed" hidden></div>' +
       '  <div class="panel-slow" id="slow" hidden></div>' +
-      '  <div class="panel-composer-row">' +
-      '    <textarea class="panel-input" id="input" rows="2" aria-label="向 Hover AI 提问" title="Enter 发送，Shift+Enter 换行" placeholder="先选择一个代码符号" disabled></textarea>' +
-      '    <button class="panel-button panel-send" id="send" type="button" disabled>发送</button>' +
-      '    <button class="panel-button panel-stop" id="stop" type="button" hidden aria-label="停止正在进行的请求">停止</button>' +
+      '  <div class="panel-composer-frame">' +
+      '    <div id="composer-context" hidden></div>' +
+      '    <div class="panel-composer-row">' +
+      '      <textarea class="panel-input" id="input" rows="2" aria-label="向 Hover AI 提问" title="Enter 发送，Shift+Enter 换行" placeholder="先选择一个代码符号" disabled></textarea>' +
+      '      <button class="panel-button panel-send" id="send" type="button" aria-label="发送提问" title="发送 · Enter" disabled>↑</button>' +
+      '      <button class="panel-button panel-stop" id="stop" type="button" aria-label="停止正在进行的请求" title="停止回答" hidden>■</button>' +
+      '    </div>' +
       '  </div>' +
       '</footer>';
   }
@@ -128,7 +133,10 @@
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
       chat: root.querySelector('.panel-chat'),
+      chatHead: root.querySelector('#chat-head'),
+      chatClear: root.querySelector('#chat-clear'),
       composer: root.querySelector('#composer'),
+      composerContext: root.querySelector('#composer-context'),
       callers: root.querySelector('#callers'),
       callees: root.querySelector('#callees'),
       send: root.querySelector('#send'),
@@ -160,6 +168,11 @@
     var b = el('button', className || 'panel-button', label);
     b.type = 'button';
     return b;
+  }
+
+  function postAction(message) {
+    if (state && state.codeAnalysis) message.analysisId = state.codeAnalysis.id;
+    vscode.postMessage(message);
   }
 
   /* ---------------------------------------------------------------- */
@@ -266,26 +279,30 @@
 
     renderHeader(next);
     var analyzing = Boolean(next.codeAnalysis);
-    renderCallSection(dom.callers, analyzing ? undefined : next.incomingCalls, '谁调用了它', true);
-    renderCallSection(dom.callees, analyzing ? undefined : next.outgoingCalls, '它调用谁', false);
+    var changedAnalysis = previous && next.codeAnalysis?.id !== previous.codeAnalysis?.id;
+    if (changedAnalysis) dom.input.value = '';
+    renderCallSection(dom.callers, next.incomingCalls, '谁调用了它', true);
+    renderCallSection(dom.callees, next.outgoingCalls, '它调用谁', false);
     dom.sections.hidden = analyzing;
-    dom.chat.hidden = analyzing;
-    dom.composer.hidden = analyzing;
-    renderCodeAnalysis(next.codeAnalysis);
-    if (!analyzing) {
-      renderSections(next);
-      renderChat(next);
+    dom.chat.hidden = analyzing && !next.codeAnalysis.chat;
+    dom.composer.hidden = dom.chat.hidden;
+    if (!previous || changedAnalysis || next.codeAnalysis?.status !== previous.codeAnalysis?.status) {
+      renderCodeAnalysis(next.codeAnalysis);
     }
+    if (!analyzing) renderSections(next);
+    if (!dom.chat.hidden) renderChat(next);
     // 错误条只在**失败那一刻**出现，任何新的整页状态都应把它收掉：
     // 否则用户重试成功、或切到另一个符号之后，底部那条红字还挂着上一次的失败，
     // 看起来像新内容的结论（`error` 是独立消息，`state` 推送是它唯一的清除时机）。
     clearFooterError();
 
-    var arrivedAnswer = previous && previous.symbol && next.symbol
-      && previous.symbol.symbolId === next.symbol.symbolId && next.turns.length > previous.turns.length;
+    var arrivedAnswer = previous && (analyzing
+      ? !changedAnalysis && (next.codeAnalysis.chat?.turns.length || 0) > (previous.codeAnalysis?.chat?.turns.length || 0)
+      : previous.symbol && next.symbol && previous.symbol.symbolId === next.symbol.symbolId && next.turns.length > previous.turns.length);
+    var sentQuestion = analyzing && !changedAnalysis && next.codeAnalysis.chat?.busy && !previous?.codeAnalysis?.chat?.busy;
     var callersOpened = next.incomingCalls && next.incomingCalls.kind === 'loading'
       && !(previous && previous.incomingCalls && previous.incomingCalls.kind === 'loading');
-    dom.body.scrollTop = analyzing ? 0 : arrivedAnswer ? dom.body.scrollHeight : callersOpened ? 0 : scrollTop;
+    dom.body.scrollTop = arrivedAnswer || sentQuestion ? dom.body.scrollHeight : changedAnalysis || callersOpened ? 0 : scrollTop;
     lastSignature = signatureOf(next);
   }
 
@@ -298,7 +315,7 @@
     if (canRefresh && result.kind !== 'loading') {
       var refresh = button('刷新');
       refresh.addEventListener('click', function () {
-        vscode.postMessage({ type: 'refresh-calls' });
+        postAction({ type: 'refresh-calls' });
       });
       header.appendChild(refresh);
     }
@@ -337,7 +354,7 @@
 
   function jumpToCallSite(id) {
     return function () {
-      vscode.postMessage({ type: 'jump-to-call', id: id });
+      postAction({ type: 'jump-to-call', id: id });
     };
   }
 
@@ -359,13 +376,18 @@
       var close = button(symbol ? '返回' : '×', 'panel-button panel-reading-dismiss');
       close.setAttribute('aria-label', symbol ? '返回符号讲解' : '关闭选区讲解');
       close.addEventListener('click', function () {
-        vscode.postMessage({ type: 'close-code-analysis' });
+        postAction({ type: 'close-code-analysis' });
       });
       dom.tools.appendChild(close);
+      if (review.canShowCalls && !next.incomingCalls) {
+        var calls = button('调用关系');
+        calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
+        dom.tools.appendChild(calls);
+      }
       if (next.codeAnalysis.status === 'loading') {
         var stop = button('停止');
         stop.addEventListener('click', function () {
-          vscode.postMessage({ type: 'stop' });
+          postAction({ type: 'stop' });
         });
         dom.tools.appendChild(stop);
       }
@@ -390,7 +412,7 @@
   function selectionLineButton(label, line) {
     var link = button(label, 'panel-reading-line');
     link.title = '跳到源码第 ' + line + ' 行';
-    link.addEventListener('click', function () { vscode.postMessage({ type: 'jump-to-selection-line', line: line }); });
+    link.addEventListener('click', function () { postAction({ type: 'jump-to-selection-line', line: line }); });
     return link;
   }
 
@@ -406,7 +428,7 @@
       dom.codeAnalysis.appendChild(el('p', 'panel-failed-text', review.message));
       if (review.canRetry) {
         var retry = button('重试');
-        retry.addEventListener('click', function () { vscode.postMessage({ type: 'retry-code-analysis' }); });
+        retry.addEventListener('click', function () { postAction({ type: 'retry-code-analysis' }); });
         dom.codeAnalysis.appendChild(retry);
       }
       return;
@@ -648,16 +670,20 @@
 
   /** 渲染追问区：忙闲、历史、预置问题。 */
   function renderChat(next) {
-    dom.input.disabled = !next.symbol || next.needsRefresh === true;
-    dom.input.placeholder = dom.input.disabled ? '先选择一个代码符号' : '问这个符号…';
-    dom.send.hidden = next.busy === true;
+    var chat = next.codeAnalysis?.chat;
+    var busy = chatBusy(next);
+    dom.input.disabled = chat ? false : !next.symbol || next.needsRefresh === true;
+    dom.input.placeholder = chat ? (next.codeAnalysis.kind === 'history' ? '问这次提交的改动…' : '问这段代码…')
+      : dom.input.disabled ? '先选择一个代码符号' : '问这个符号…';
+    dom.send.hidden = busy;
+    renderComposerContext(next);
     updateSendButton();
-    updateElapsed(next.busyElapsedMs, next.busy);
+    updateElapsed(chat ? 0 : next.busyElapsedMs, busy);
 
     var currentBodyHash = next.symbol ? next.symbol.bodyHash : null;
 
     dom.presets.textContent = '';
-    if (next.presets.length > 0 && !next.busy && !next.needsRefresh) {
+    if (!chat && next.presets.length > 0 && !busy && !next.needsRefresh) {
       dom.presets.appendChild(el('span', 'panel-presets-label', '推荐：'));
       for (var i = 0; i < next.presets.length; i++) {
         (function (question) {
@@ -675,20 +701,90 @@
     }
 
     dom.turns.textContent = '';
-    for (var t = 0; t < next.turns.length; t++) {
+    var turns = chat ? chat.turns : next.turns;
+    var pending = chat && chat.pendingQuestion;
+    dom.chatHead.hidden = !turns.length && !pending;
+    dom.chatClear.hidden = dom.chatHead.hidden || busy;
+    dom.chat.className = dom.chatHead.hidden && !dom.presets.textContent && (chat || !next.archived.length)
+      ? 'panel-chat panel-chat-empty' : 'panel-chat';
+    for (var t = 0; t < turns.length; t++) {
       (function (turn) {
-        var wrap = el('div', 'panel-turn');
-        wrap.appendChild(el('div', 'panel-question', '你：' + turn.question));
-        wrap.appendChild(el('div', 'panel-answer', 'AI：' + turn.answer));
-        if (isStale(turn, currentBodyHash)) {
+        var wrap = chatTurn(turn.question);
+        var response = chatResponse();
+        response.appendChild(renderAnswerText(turn.answer));
+        wrap.appendChild(response);
+        if (!chat && isStale(turn, currentBodyHash)) {
           // 03 §4.4：bodyHash 变更只做标注，历史不删。
           wrap.appendChild(el('div', 'panel-stale', '代码已变更'));
         }
         dom.turns.appendChild(wrap);
-      })(next.turns[t]);
+      })(turns[t]);
     }
+    if (pending) {
+      var current = chatTurn(pending);
+      var response = chatResponse();
+      if (busy) {
+        var status = el('p', 'panel-answer-status', '正在回答…');
+        status.setAttribute('role', 'status');
+        response.appendChild(status);
+      } else if (chat.error) {
+        response.appendChild(el('p', 'panel-failed-text panel-answer-status', chat.error));
+        var retry = button('重试');
+        retry.addEventListener('click', function () { postAction({ type: 'ask', question: pending }); });
+        response.appendChild(retry);
+      }
+      current.appendChild(response);
+      dom.turns.appendChild(current);
+    }
+    if (chat) dom.archived.hidden = true;
+    else renderArchived(next);
+  }
 
-    renderArchived(next);
+  function chatTurn(question) {
+    var turn = el('article', 'panel-turn');
+    var bubble = el('div', 'panel-question', question);
+    bubble.setAttribute('aria-label', '你的提问');
+    turn.appendChild(bubble);
+    return turn;
+  }
+
+  function chatResponse() {
+    var response = el('div', 'panel-answer-region');
+    response.appendChild(el('div', 'panel-answer-label', 'Hover AI'));
+    return response;
+  }
+
+  function renderAnswerText(answer) {
+    var body = el('div', 'panel-answer');
+    answer.split(/```[^\n]*\n([\s\S]*?)```/).forEach(function (part, index) {
+      if (!part) return;
+      if (index % 2) {
+        var block = el('pre', 'panel-answer-code');
+        block.appendChild(el('code', '', part.trimEnd()));
+        body.appendChild(block);
+      } else {
+        var prose = part.trim();
+        if (prose) body.appendChild(historyText('div', 'panel-answer-prose', prose));
+      }
+    });
+    return body;
+  }
+
+  function renderComposerContext(next) {
+    var analysis = next.codeAnalysis;
+    var full = analysis?.subtitle || next.symbol?.subtitle || next.symbol?.name;
+    dom.composerContext.textContent = '';
+    dom.composerContext.hidden = !full;
+    if (!full) return;
+    var action;
+    if (analysis?.sourceLine) action = { type: 'jump-to-selection-line', line: analysis.sourceLine };
+    else if (!analysis && next.symbol && !next.needsRefresh) action = { type: 'locate' };
+    var chip = action ? button('', 'panel-composer-context') : el('span', 'panel-composer-context');
+    chip.title = full;
+    chip.appendChild(el('span', '', '上下文'));
+    chip.appendChild(el('code', '', full.split(/[\\/]/).pop()));
+    if (action) chip.addEventListener('click', function () { postAction(action); });
+    dom.composerContext.appendChild(chip);
   }
 
   /**
@@ -769,17 +865,21 @@
    *
    * 回车、发送按钮和预置问题共用相同规则。
    */
+  function chatBusy(next) {
+    return next.codeAnalysis ? next.codeAnalysis.chat?.busy === true : next.busy === true;
+  }
+
   function askQuestion(question) {
     var text = typeof question === 'string' ? question.trim() : '';
-    if (text === '' || !state || !state.symbol || state.busy || state.needsRefresh) return;
-    vscode.postMessage({ type: 'ask', question: text });
+    if (text === '' || !state || dom.composer.hidden || dom.input.disabled || chatBusy(state)) return;
+    postAction({ type: 'ask', question: text });
     dom.input.value = '';
     updateSendButton();
     dom.input.focus();
   }
 
   function updateSendButton() {
-    dom.send.disabled = !state || dom.input.disabled || state.busy || dom.input.value.trim() === '';
+    dom.send.disabled = !state || dom.input.disabled || chatBusy(state) || dom.input.value.trim() === '';
   }
 
   /** 发送当前输入。空内容不发。 */
@@ -802,7 +902,7 @@
         // 只有忙碌时长变化的推送：不整页重画。
         if (state !== null && lastSignature !== null && signatureOf(next) === lastSignature) {
           state = next;
-          updateElapsed(next.busyElapsedMs, next.busy);
+          updateElapsed(next.codeAnalysis ? 0 : next.busyElapsedMs, chatBusy(next));
           return;
         }
         render(next, state !== null);
@@ -856,7 +956,10 @@
     // 「停止」：发一条独立类型的出站消息，扩展侧 `dispatch` 的 `case 'stop'` 接住
     // （`panel-model.ts` 的 `PanelInboundMessage` 已加 `{type:'stop'}`）。
     dom.stop.addEventListener('click', function () {
-      vscode.postMessage({ type: 'stop' });
+      postAction({ type: 'stop' });
+    });
+    dom.chatClear.addEventListener('click', function () {
+      postAction({ type: 'clear-chat' });
     });
 
     // 宽度变化时重画一次：决定 L0–L3 用 `<details>` 还是普通 `<section>`。

@@ -71,16 +71,58 @@ export async function readSelectionHistory(source: HistoricalSelection, start: n
   });
   const [hash, parents, message] = (await git(root, ['show', '--no-patch', '--encoding=UTF-8', '--format=%H%x00%P%x00%B', source.ref, '--'])).split('\0');
   if (!hash || parents === undefined || message === undefined) throw new Error('无法读取这次 Git 提交。');
-  let parent = parents.split(' ')[0];
-  if (source.beforeRef !== undefined) {
-    const comparedParent = (await git(root, ['rev-parse', '--verify', '--end-of-options', source.beforeRef])).trim();
-    if (parents && !parents.split(' ').includes(comparedParent)) throw new Error('请从提交图或时间线直接打开一次提交，再选中它的改动行。');
-    parent = comparedParent;
-  }
+  const parentRefs = parents ? parents.split(' ') : [];
+  const comparedRef = source.beforeRef === undefined || !parentRefs.length ? undefined
+    : (await git(root, ['rev-parse', '--verify', '--end-of-options', source.beforeRef]).catch(() => '')).trim();
+  signal.throwIfAborted();
+  const parent = comparedRef && parentRefs.includes(comparedRef) ? comparedRef : parentRefs[0];
   const relative = (file: string) => path.relative(root, file).split(path.sep).join('/');
-  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '-U0'];
+  const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', '-U0'];
   const comparison = parent ? ['diff', ...flags, parent, hash] : ['show', '--format=', '--root', ...flags, hash];
-  const files = [...new Set([source.path, source.otherPath ?? source.path].map(relative))];
+  const selectedPath = relative(source.path);
+  const comparedPath = relative(source.otherPath ?? source.path);
+  const timelineBefore = source.side === 'before' && source.beforeRef !== undefined && comparedRef !== parent;
+  let afterPath = timelineBefore ? comparedPath : selectedPath;
+  let beforePath = afterPath;
+  if (parent !== undefined) {
+    const changed = await git(root, ['diff', '--name-status', '-z', '--no-ext-diff', '--find-renames', parent, hash, '--'])
+      .catch(() => '');
+    signal.throwIfAborted();
+    const fields = changed.split('\0');
+    for (let index = 0; index + 1 < fields.length;) {
+      const status = fields[index++];
+      const file = fields[index++]!;
+      if (!status?.startsWith('R') && !status?.startsWith('C')) continue;
+      const renamed = fields[index++]!;
+      if (source.side === 'before' ? selectedPath === file || (timelineBefore && comparedPath === renamed) : selectedPath === renamed) {
+        beforePath = file;
+        afterPath = renamed;
+        break;
+      }
+    }
+    if (source.beforeRef !== undefined && comparedRef !== parent) {
+      // Timeline can compare to the previous commit that touched the file. Use the
+      // actual parent patch only when both revisions show exactly the same old blob.
+      const priorPath = source.side === 'before' ? selectedPath : comparedPath;
+      const blob = (ref: string, file: string) => git(root, ['rev-parse', '--verify', '--end-of-options', `${ref}:${file}`])
+        .then((value) => value.trim()).catch(() => '');
+      const [shown, actual, ancestor] = await Promise.all([
+        comparedRef ? blob(comparedRef, priorPath).then(async (value) =>
+          value || (source.side === 'after' && priorPath === afterPath && beforePath !== afterPath
+            ? await blob(comparedRef, beforePath) : '')) : '',
+        blob(parent, beforePath),
+        comparedRef ? git(root, ['merge-base', '--is-ancestor', comparedRef, parent]).then(() => true).catch(() => false) : false,
+      ]);
+      signal.throwIfAborted();
+      const emptyTree = source.side === 'after' && !actual && comparedRef
+        ? await git(root, ['ls-tree', comparedRef]).then((tree) => tree === '').catch(() => false) : false;
+      signal.throwIfAborted();
+      if (!emptyTree && (!ancestor || !shown || shown !== actual)) {
+        throw new Error('这个对比的旧版与提交父版本不同。请从提交图直接打开该提交，再选择改动行。');
+      }
+    }
+  }
+  const files = [...new Set([beforePath, afterPath])];
   const filePatch = await git(root, [...comparison, '--', ...files]);
   const selected = matchingHunks(filePatch, source.side, start, end);
   if (!selected) throw new Error('选区没有命中这次提交的改动。请选中红色删除行或绿色新增行。');
@@ -89,5 +131,5 @@ export async function readSelectionHistory(source: HistoricalSelection, start: n
     return '';
   });
   const related = relatedChanges(commitPatch, selected, source.side);
-  return { hash, message: message.trim(), patch: selected.slice(0, PATCH_LIMIT), related };
+  return { hash, message: message.trim(), patch: selected.slice(0, PATCH_LIMIT), related, parent, beforePath, afterPath };
 }

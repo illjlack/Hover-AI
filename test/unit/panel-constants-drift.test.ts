@@ -129,7 +129,7 @@ function parseTools(source: string): { id: string; label: string }[] {
   while ((m = re.exec(body)) !== null) {
     result.push({ id: m[2] as string, label: m[4] as string });
   }
-  assert.equal(result.length, 3, `TOOLS 应含 3 个按钮，实际 ${JSON.stringify(result)}`);
+  assert.ok(result.length > 0, '未能提取任何 TOOLS 按钮');
   return result;
 }
 

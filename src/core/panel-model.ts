@@ -219,9 +219,11 @@ export type CallSectionState =
   | { kind: 'message'; message: string }
   | { kind: 'ready'; groups: CallGroup[] };
 
-export type PanelCodeAnalysis = { kind: CodeAnalysisKind; subtitle: string; sourceLine?: number } & (
+export type PanelCodeAnalysis = { id: number; kind: CodeAnalysisKind; subtitle: string; sourceLine?: number; canShowCalls?: boolean } & (
   | { status: 'loading' }
-  | ({ status: 'ready' } & CodeAnalysisResult)
+  | ({ status: 'ready'; chat?: {
+    turns: ChatTurn[]; busy: boolean; pendingQuestion?: string; error?: string;
+  } } & CodeAnalysisResult)
   | { status: 'failed'; message: string; canRetry?: boolean }
 );
 
@@ -308,11 +310,10 @@ const SECTION_TITLE: Readonly<Record<PanelLayer, string>> = {
   L3: '关联与数据流',
 };
 
-/** 头部工具行的三个按钮 id（`03` §4.3 的「[定位] [复制] [清空对话]」）。 */
+/** 头部工具处理当前代码，清空对话放在追问区。 */
 const PANEL_TOOLS: readonly { id: string; label: string }[] = [
   { id: 'locate', label: '定位' },
   { id: 'copy', label: '复制' },
-  { id: 'clear-chat', label: '清空对话' },
 ];
 
 /** 未选择符号时的头部标题。不用空串，否则 sticky 头部看起来像渲染失败。 */

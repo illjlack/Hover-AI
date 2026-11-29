@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { explainCodeAnalysis } from '../../src/core/code-analysis.ts';
+import { askCodeAnalysis, explainCodeAnalysis } from '../../src/core/code-analysis.ts';
 import type { CompletionResult } from '../../src/core/llm/client.ts';
 import { GatewayError } from '../../src/core/llm/errors.ts';
 
@@ -37,6 +37,23 @@ test('选区讲解和提交历史使用不同的任务，并把材料作为数�
       async () => ({ text: '{"what":"缺少字段"}' } as CompletionResult), signal),
     /讲解格式不完整/,
   );
+});
+
+test('历史追问保留原选区行号、提交证据和当前讲解，并只带最近两轮', async () => {
+  const signal = new AbortController().signal;
+  const analysis = { kind: 'history', subtitle: 'read.c:7', material: 'return ++length;', range: { start: 7, end: 7 },
+    historySide: 'after', commits: [{ hash: '1234567', message: '更新长度', patch: '@@ -7 +7 @@\n-return length;\n+return ++length;' }] } as const;
+  const explanation = { sections: { what: '增加长度', behavior: '先递增', impact: '返回值加一' } };
+  const turns = ['a', 'b', 'c'].map((question) => ({ question, answer: question.toUpperCase(), at: 0 }));
+  const question = '长度在哪一行更新？';
+  const answer = await askCodeAnalysis(analysis, explanation, question, turns, async (options) => {
+    assert.equal(options.signal, signal);
+    assert.deepEqual(JSON.parse(options.messages[1]?.content ?? '{}'), {
+      analysis, explanation, history: [{ question: 'b', answer: 'B' }, { question: 'c', answer: 'C' }], question,
+    });
+    return { text: '{"answer":"第 7 行前置递增。"}' } as CompletionResult;
+  }, signal);
+  assert.equal(answer, '第 7 行前置递增。');
 });
 
 test('选区讲解被截断时用精简格式重试一次', async () => {

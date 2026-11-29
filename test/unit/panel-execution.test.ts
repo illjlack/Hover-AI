@@ -196,7 +196,7 @@ test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async 
   const h = await startPanel();
   const sections = { what: '增加瞬时故障的重试机会', before: '最多重试一次', after: '最多重试三次', behavior: '从暂时性错误中恢复', impact: '失败返回可能更晚' };
   await h.pushState({ symbol: sym(), codeAnalysis: {
-    kind: 'history', subtitle: 'run.cpp:7–10', status: 'ready', sections,
+    id: 1, kind: 'history', subtitle: 'run.cpp:7–10', status: 'ready', sections,
     commits: [{ hash: '0123456789abcdef', message: '避免瞬时错误' }],
   } });
   assert.equal(h.byId('title').textContent, '提交改动讲解');
@@ -208,16 +208,17 @@ test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async 
   assert.match(review.textContent, /原始提交说明.*0123456789abcdef.*避免瞬时错误/);
   assert.equal(review.querySelector('.panel-history-evidence')?.open, false);
   await h.pushState({ codeAnalysis: {
-    kind: 'history', subtitle: 'run.cpp:12', status: 'ready',
+    id: 2, kind: 'history', subtitle: 'run.cpp:12', status: 'ready',
     sections: { what: '新增测试', after: '验证 `expected(8)`', behavior: '覆盖整数格式化', impact: '验证数字形式' },
   } });
   assert.doesNotMatch(review.textContent, /改动前/);
   assert.match(review.textContent, /改动后验证 expected\(8\)/);
   assert.equal(review.querySelector('.panel-history-code')?.textContent, 'expected(8)');
   h.byId('tools').children[0]?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'close-code-analysis' });
+  assert.deepEqual(h.env.posted.at(-1), { type: 'close-code-analysis', analysisId: 2 });
   await h.pushState({ symbol: sym(), codeAnalysis: {
-    kind: 'selection', subtitle: 'run.cpp:7–10', sourceLine: 7, status: 'ready',
+    id: 3, kind: 'selection', subtitle: 'run.cpp:7–10', sourceLine: 7, status: 'ready',
+    canShowCalls: true, chat: { turns: [], busy: false },
     reading: {
       title: 'run', summary: '优先展示的结论',
       steps: [{ start: 8, end: 9, explanation: '短暂错误时重试' }],
@@ -229,8 +230,11 @@ test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async 
   assert.match(reading.textContent, /优先展示的结论.*关键代码.*短暂错误时重试.*变量速查/);
   assert.equal(reading.querySelector('.panel-reading-variables')?.open, false);
   reading.querySelector('.panel-reading-step')?.querySelector('.panel-reading-line')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8 });
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8, analysisId: 3 });
   assert.doesNotMatch(reading.textContent, /为什么改过|原始提交说明/);
+  assert.equal(h.byId('composer').hidden, false);
+  h.byId('tools').children[1]?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'refresh-calls', analysisId: 3 });
 });
 
 test('启动：默认状态（与 initialState 同形）下四个分区都在、标题正确、全部是骨架', async () => {
@@ -259,7 +263,7 @@ test('启动：默认状态（与 initialState 同形）下四个分区都在、
 
   // 头部工具行三个按钮（与 panel-model 的 PANEL_TOOLS 同口径）。工具行由
   // `renderHeader` 在第一次 state 推送时建，启动时还是空的，所以放在这里断言。
-  assert.deepEqual(buttonLabels(h.byId('tools')), ['定位', '复制', '清空对话']);
+  assert.deepEqual(buttonLabels(h.byId('tools')), ['定位', '复制']);
 });
 
 /* ------------------------------------------------------------------ */
@@ -503,11 +507,44 @@ test('追问历史：渲染问答对；bodyHash 与当前符号不同时标「�
   });
 
   const turns = h.byId('turns');
-  assert.match(turns.textContent, /你：这是什么？/);
-  assert.match(turns.textContent, /AI：这是驱动器。/);
+  assert.equal(turns.querySelector('.panel-question')?.textContent, '这是什么？');
+  assert.equal(turns.querySelector('.panel-answer-label')?.textContent, 'Hover AI');
+  assert.equal(turns.querySelector('.panel-answer')?.textContent, '这是驱动器。');
 
   const stale = turns.querySelectorAll('.panel-stale').length;
   assert.equal(stale, 1, `只有 bodyHash 不一致的那一轮该打标注，实际 ${stale} 条`);
+});
+
+test('选区对话展示上下文、当前问题和代码样式，失败后可保留草稿重试', async () => {
+  const h = await startPanel();
+  const review = { id: 22, kind: 'selection', status: 'ready', subtitle: 'src/retry.cpp:8–10', sourceLine: 8 } as const;
+  const turn = { question: '什么时候退出？', answer: '看 `retry`。\n```cpp\nreturn retry;\n```', at: 1, bodyHash: null };
+  const reading = { summary: '检查重试次数', steps: [], variables: [{ name: 'retry', purpose: '剩余重试次数' }] };
+  await h.pushState({ codeAnalysis: { ...review, reading, chat: { turns: [turn], busy: true, pendingQuestion: '为什么减一？' } } });
+  const context = h.byId('composer-context');
+  assert.equal(context.textContent, '上下文retry.cpp:8–10');
+  context.querySelector('button')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8, analysisId: 22 });
+  const turns = h.byId('turns');
+  assert.match(turns.textContent, /为什么减一？.*正在回答/);
+  assert.equal(turns.querySelector('.panel-history-code')?.textContent, 'retry');
+  assert.equal(turns.querySelector('.panel-answer-code')?.textContent, 'return retry;');
+  assert.equal(h.byId('stop').hidden, false);
+
+  const input = h.byId('input');
+  input.value = '保留这条草稿';
+  const variables = h.byId('code-analysis').querySelector('.panel-reading-variables');
+  assert.ok(variables);
+  variables.open = true;
+  await h.pushState({ codeAnalysis: { ...review, reading, chat: { turns: [turn], busy: false, pendingQuestion: '为什么减一？', error: '追问超时。' } } });
+  assert.equal(h.byId('code-analysis').querySelector('.panel-reading-variables')?.open, true);
+  const retry = turns.querySelectorAll('button').find((button) => button.textContent === '重试');
+  assert.ok(retry);
+  retry.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'ask', question: '为什么减一？', analysisId: 22 });
+  assert.equal(input.value, '保留这条草稿');
+  h.byId('chat-clear').click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'clear-chat', analysisId: 22 });
 });
 
 test('归档：archived 非空时显示「关于 XXX 的对话（N 轮）」，点击发 expand-archived', async () => {

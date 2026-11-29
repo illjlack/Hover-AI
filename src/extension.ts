@@ -30,7 +30,7 @@ import { buildDiagnoseReport } from './core/diagnose.ts';
 import type { DiagnoseInput } from './core/diagnose.ts';
 import { LlmClient, listModels, verifyOpenAiConnection } from './core/llm/client.ts';
 import { BudgetExhaustedError } from './core/budget-port.ts';
-import { explainCodeAnalysis, MAX_CODE_ANALYSIS_CHARS } from './core/code-analysis.ts';
+import { askCodeAnalysis, explainCodeAnalysis } from './core/code-analysis.ts';
 import type { CodeAnalysisInput } from './core/code-analysis.ts';
 import { GatewayError } from './core/llm/errors.ts';
 import { createLogger, teeLogger } from './core/log.ts';
@@ -45,10 +45,10 @@ import { loadGlossary } from './core/prompt/glossary.ts';
 import type { GlossaryEntry } from './core/prompt/glossary.ts';
 
 import { registerCommands } from './vscode/commands.ts';
-import { captureSelectionAnalysis, historySource, isCpp, isDiffEditor } from './vscode/code-analysis.ts';
+import { captureSelectionAnalysis, codeSelectionKey, historySource, isCpp, isDiffEditor } from './vscode/code-analysis.ts';
 import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
 import { readSelectionHistory } from './vscode/selection-history.ts';
-import { findCallRelationships, revealCallLocation } from './vscode/call-hierarchy.ts';
+import { crossFileSelectionDefinitions, findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition } from './vscode/call-hierarchy.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
@@ -997,8 +997,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
     await fn(panel);
   };
-  const generateCodeAnalysis = async (input: CodeAnalysisInput, signal: AbortSignal) => {
-    if (input.material.length > MAX_CODE_ANALYSIS_CHARS) throw new Error('选区过大，请缩小要解释的代码范围。');
+  const runCodeAnalysis = async <T>(
+    signal: AbortSignal,
+    run: (complete: LlmClient['complete']) => Promise<T>,
+  ): Promise<T> => {
     const snapshot = stateRef.config;
     const token = await getToken(snapshot);
     signal.throwIfAborted();
@@ -1006,12 +1008,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const budget = stateRef.budget.guard;
     const llm = createClient(snapshot, token);
     try {
-      return await explainCodeAnalysis(input, (options) => {
+      return await run((options) => {
+        signal.throwIfAborted();
         const verdict = budget.check('interactive');
         if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
         budget.record('interactive');
         return llm.complete(options);
-      }, signal);
+      });
     } catch (err) {
       if (err instanceof GatewayError) throw new Error(err.toUserMessage());
       throw err;
@@ -1021,26 +1024,67 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     captured: CapturedCodeAnalysis,
     preserveFocus = false,
     history?: NonNullable<ReturnType<typeof historySource>>,
-  ): Promise<void> =>
-    withPanel((panel) => panel.showCodeAnalysis(
+  ): Promise<void> => {
+    let input: CodeAnalysisInput = captured.input;
+    const allowLiveContext = history === undefined && captured.uri.scheme !== 'git' && !isDiffEditor();
+    let functionPosition: vscode.Position | undefined;
+    let definitions: Awaited<ReturnType<typeof crossFileSelectionDefinitions>> = [];
+    const sourceUris = [...captured.sourceUris];
+    const syntax = () => profileSyntaxOf(stateRef, context.extensionPath, logger);
+    return withPanel((panel) => panel.showCodeAnalysis(
       { kind: history === undefined ? 'selection' : 'history', subtitle: captured.input.subtitle, sourceLine: captured.start },
-      captured.sourceUris,
+      sourceUris,
       async (signal) => {
-        if (history === undefined) return generateCodeAnalysis(captured.input, signal);
+        if (history === undefined) {
+          if (allowLiveContext) {
+            const { document } = captured;
+            const supportSignal = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
+            let foundPosition: vscode.Position | undefined;
+            let foundDefinitions: typeof definitions = [];
+            const support = Promise.allSettled([
+              selectionFunctionPosition(document, captured.range).then((position) => { foundPosition = position; }),
+              crossFileSelectionDefinitions(document, captured.range, syntax, supportSignal).then((evidence) => { foundDefinitions = evidence; }),
+            ]);
+            const aborted = new Promise<undefined>((resolve) => {
+              if (supportSignal.aborted) resolve(undefined);
+              else supportSignal.addEventListener('abort', () => resolve(undefined), { once: true });
+            });
+            await Promise.race([support, aborted]);
+            signal.throwIfAborted();
+            if (document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
+            functionPosition = foundPosition;
+            definitions = foundDefinitions.filter(({ document: target, version }) => target.version === version);
+            sourceUris.push(...definitions.map(({ document: target }) => target.uri.toString()));
+            if (definitions.length) input = { ...input, definitions: definitions.map(({ evidence: definition }) => definition) };
+          }
+          return runCodeAnalysis(signal, (complete) => explainCodeAnalysis(input, complete, signal));
+        }
         const commit = await readSelectionHistory(history, captured.start, captured.end,
           AbortSignal.any([signal, AbortSignal.timeout(9000)]));
         const commits = [{ hash: commit.hash, message: commit.message }];
+        input = { ...captured.input, kind: 'history', context: undefined,
+          commits: [{ ...commit, message: commit.message.slice(0, 900) }], historySide: history.side };
         try {
-          const result = await generateCodeAnalysis({ kind: 'history', subtitle: captured.input.subtitle, material: captured.input.material,
-            commits: [{ ...commit, message: commit.message.slice(0, 900) }], historySide: history.side },
-            AbortSignal.any([signal, AbortSignal.timeout(8000)]));
+          const modelSignal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+          const result = await runCodeAnalysis(modelSignal, (complete) => explainCodeAnalysis(input, complete, modelSignal));
           return { ...result, commits };
         } catch (err) {
           signal.throwIfAborted();
           return { commits, notice: `AI 讲解暂不可用。${errorMessage(err)}` };
         }
       },
-      { preserveFocus, actions: {
+      { preserveFocus, selection: captured.selectionKey, actions: {
+        canShowCalls: () => functionPosition !== undefined,
+        findCalls: async (signal) => {
+          const document = await vscode.workspace.openTextDocument(captured.uri);
+          if (functionPosition === undefined || document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
+          signal.throwIfAborted();
+          return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal);
+        },
+        ask: (explanation, question, turns, signal) => {
+          if (definitions.some(({ document, version }) => document.version !== version)) throw new Error('关联源码已变更，请重新选择要解释的代码。');
+          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(input, explanation, question, turns, complete, signal));
+        },
         navigate: async (line) => {
           const document = await vscode.workspace.openTextDocument(captured.uri);
           if (document.version !== captured.version) return;
@@ -1052,6 +1096,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         retry: () => showCodeAnalysis(captured, false, history),
       } },
     ));
+  };
 
   let selectionTimer: ReturnType<typeof setTimeout> | undefined;
   let historicEditor: vscode.TextEditor | undefined;
@@ -1072,9 +1117,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     updateHistoricalEditor(textEditor);
     cancelQueuedSelection();
     const selection = selections[0];
+    const userSelection = kind === vscode.TextEditorSelectionChangeKind.Mouse || kind === vscode.TextEditorSelectionChangeKind.Keyboard;
+    if (userSelection && selection?.isEmpty === false) stateRef.panel?.selectionChanged(codeSelectionKey(textEditor.document, selection));
     if (!stateRef.config.autoExplainSelection || stateRef.panel === null || (history === undefined && isDiffEditor())
       || selections.length !== 1 || selection?.isEmpty !== false
-      || (kind !== vscode.TextEditorSelectionChangeKind.Mouse && kind !== vscode.TextEditorSelectionChangeKind.Keyboard)) return;
+      || !userSelection) return;
 
     const version = textEditor.document.version;
     const tab = vscode.window.tabGroups?.activeTabGroup.activeTab;

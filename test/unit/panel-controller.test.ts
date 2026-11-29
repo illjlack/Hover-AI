@@ -121,6 +121,7 @@ interface FakeView {
   readonly posted: { type: string; payload?: unknown; message?: string }[];
   /** 模拟 webview 脚本发消息。 */
   send(raw: unknown): void;
+  setVisible(visible: boolean): void;
   /** 模拟 `view.onDidDispose` 触发。 */
   dispose(): void;
   /** 最近一条 `state` 消息的 payload；没有则为 undefined。 */
@@ -131,6 +132,7 @@ function makeView(): FakeView {
   const posted: { type: string; payload?: unknown; message?: string }[] = [];
   let onMessage: ((raw: unknown) => void) | undefined;
   let onDispose: (() => void) | undefined;
+  let onVisibility: (() => void) | undefined;
 
   const view = {
     visible: true,
@@ -152,6 +154,10 @@ function makeView(): FakeView {
       onDispose = fn;
       return { dispose: () => {} };
     },
+    onDidChangeVisibility: (fn: () => void) => {
+      onVisibility = fn;
+      return { dispose: () => {} };
+    },
     show: () => {},
   };
 
@@ -161,6 +167,10 @@ function makeView(): FakeView {
     send: (raw) => {
       assert.ok(onMessage !== undefined, '视图尚未注册 onDidReceiveMessage');
       onMessage(raw);
+    },
+    setVisible: (visible) => {
+      view.visible = visible;
+      onVisibility?.();
     },
     dispose: () => {
       assert.ok(onDispose !== undefined, '视图尚未注册 onDidDispose');
@@ -207,7 +217,12 @@ interface HarnessDeps {
 }
 
 interface Harness {
-  controller: { resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void; showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>; retry(layer: PanelLayer): Promise<void>; dispose(): void };
+  controller: Pick<Awaited<typeof panelPromise>['PanelController']['prototype'], 'showCodeAnalysis' | 'selectionChanged'> & {
+    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void;
+    showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>;
+    retry(layer: PanelLayer): Promise<void>;
+    dispose(): void;
+  };
   /** 当前（或下一个）假视图；`recreateView()` 后指向新视图。 */
   view: FakeView;
   /** 重建视图：先 dispose 旧的，再 resolve 一个新的并等待 ready。 */
@@ -469,6 +484,67 @@ test('左右视图共享讲解和请求，关闭主视图后仍更新左侧', as
   assert.equal(layerOf(mirror.latestState(), 'L0')['text'], '同一份讲解');
   await h.recreateView();
   assert.deepEqual(h.view.latestState(), mirror.latestState());
+  h.controller.dispose();
+});
+
+test('选区追问跨视图去重，切换、停止和关闭时丢弃迟到的答案', async () => {
+  const h = await setup();
+  const mirror = makeView();
+  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
+  mirror.send({ type: 'ready' });
+  const calls: { signal: AbortSignal; result: Deferred<string> }[] = [];
+  async function show(selection: string) {
+    await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: selection }, [], async () => ({
+      reading: { summary: selection, steps: [], variables: [] },
+    }), { selection, actions: {
+      ask: ({ reading }, _question, _history, signal) => {
+        assert.equal(reading?.summary, selection);
+        const result = deferred<string>();
+        calls.push({ signal, result });
+        return result.promise;
+      },
+    } });
+    return review()?.id;
+  }
+  function review() {
+    return mirror.latestState()?.['codeAnalysis'] as { id: number; chat?: { turns: { answer: string }[]; busy: boolean } } | undefined;
+  }
+  const first = await show('A');
+  const ask = (analysisId: number | undefined) => ({ type: 'ask', question: '值在哪里使用？', analysisId });
+  h.send(ask(first));
+  mirror.send(ask(first));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(h.view.latestState(), mirror.latestState());
+  h.controller.selectionChanged('B');
+  assert.equal(calls[0]?.signal.aborted, true);
+  const second = await show('B');
+  mirror.send(ask(first));
+  assert.equal(calls.length, 1, '替换前的消息不得触发新选区请求');
+  h.send(ask(second));
+  mirror.send({ type: 'stop', analysisId: second });
+  assert.equal(calls[1]?.signal.aborted, true);
+  h.send(ask(second));
+  h.view.dispose();
+  assert.equal(calls[2]?.signal.aborted, false);
+  calls[0]?.result.resolve('A 的迟到答案');
+  calls[1]?.result.resolve('B 的已停止答案');
+  calls[2]?.result.resolve('B 的当前答案');
+  await flush();
+  assert.deepEqual(review()?.chat?.turns.map(({ answer }) => answer), ['B 的当前答案']);
+  mirror.send(ask(second));
+  mirror.send({ type: 'close-code-analysis', analysisId: second });
+  assert.equal(calls[3]?.signal.aborted, true);
+  const third = await show('C');
+  calls[3]?.result.resolve('B 的已关闭答案');
+  await flush();
+  assert.deepEqual(review()?.chat?.turns, []);
+  mirror.send(ask(third));
+  mirror.setVisible(false);
+  assert.equal(calls[4]?.signal.aborted, true);
+  mirror.setVisible(true);
+  mirror.send(ask(third));
+  mirror.dispose();
+  assert.equal(calls[5]?.signal.aborted, true);
   h.controller.dispose();
 });
 

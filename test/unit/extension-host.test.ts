@@ -620,6 +620,8 @@ interface FakeDocument {
   version: number;
   lineCount: number;
   lineAt(line: number): { text: string };
+  offsetAt(position: { line: number; character: number }): number;
+  positionAt(offset: number): { line: number; character: number };
   getText(range?: { start: { line: number; character: number }; end: { line: number; character: number } }): string;
   getWordRangeAtPosition(position: { line: number; character: number }, pattern: RegExp): unknown;
 }
@@ -646,6 +648,13 @@ function createDemoDocument(
     version: 7,
     lineCount: lines.length,
     lineAt(line) { return { text: lines[line] ?? '' }; },
+    offsetAt({ line, character }) {
+      return lines.slice(0, line).reduce((offset, text) => offset + text.length + 1, character);
+    },
+    positionAt(offset) {
+      const preceding = source.slice(0, offset).split('\n');
+      return new Position(preceding.length - 1, preceding.at(-1)!.length);
+    },
     getText(range) {
       if (range === undefined) return source;
       const start = range.start;
