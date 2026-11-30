@@ -8,6 +8,7 @@ import { langFromPath } from '../core/cache/key.ts';
 import { findSymbolAt, type RawSymbol } from '../core/parse/cpp.ts';
 import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import { relativePathOf, resolveDocumentText, symbolRefOf, workspaceDocumentUri } from './adapters.ts';
+import { CLANGD_EXTENSION_ID, clangdActive, workspaceHasCompileDatabase } from './definition.ts';
 
 export interface CallLocation {
   uri: vscode.Uri;
@@ -164,10 +165,17 @@ export async function findCallRelationshipsAt(
   signal.throwIfAborted();
   const candidates = (prepared ?? []).filter((item) => isWithin(root, item.uri));
   if (candidates.length === 0) {
-    const clangd = vscode.extensions.getExtension('llvm-vs-code-extensions.vscode-clangd');
-    return unavailable(clangd?.isActive === true
-      ? 'clangd 未能解析当前符号。请检查编译数据库，等待项目索引完成后刷新。'
-      : '当前符号没有可用的 C++ 调用层级。请启用 clangd 扩展并等待项目索引。');
+    // 措辞只按**查证过的事实**分三种，不把「没装 clangd」与「装了但没编译库」说成一件事：
+    // - 扩展不在场：直接说明调用关系/定义位置需要它；
+    // - 扩展在、工作区没有编译数据库：语言服务无从索引，给补救办法；
+    // - 两者都在却仍空：索引还没建完或符号确实不可解析。
+    if (!clangdActive()) {
+      return unavailable(`当前符号没有可用的 C++ 调用层级：调用关系与「定义位置」依赖 clangd，请安装 clangd 扩展（${CLANGD_EXTENSION_ID}）。`);
+    }
+    const hasCompileDb = await workspaceHasCompileDatabase(workspace).catch(() => false);
+    return unavailable(hasCompileDb
+      ? 'clangd 未能解析当前符号。请等待项目索引完成后刷新。'
+      : '调用关系可能不完整：工作区没有 compile_commands.json，clangd 无从建立索引。建议配置 compile_commands.json（CMake 用 CMAKE_EXPORT_COMPILE_COMMANDS=ON，或用 Bear 等工具）后刷新。');
   }
 
   let target = candidates[0];

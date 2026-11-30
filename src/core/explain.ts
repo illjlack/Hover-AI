@@ -40,6 +40,7 @@
  */
 
 import type { SymbolContext, SymbolRef } from './types.ts';
+import type { DefinitionProbe } from './types.ts';
 import { extractSymbol } from './parse/extract.ts';
 import type { TagIndex } from './index/ctags.ts';
 import type { SyntaxHandle } from './parse/treesitter.ts';
@@ -143,6 +144,24 @@ export interface ExplainDeps {
    * 缺省（不传）时行为与改造前**逐字节相同**：仍走 `deps.extractSymbol ?? extractSymbol`。
    */
   preExtracted?: Partial<Record<'brief' | 'full', PreExtractedContext>>;
+  /**
+   * 补充 6：一次**已校验**的定义探测（`core/types.ts` 的 `DefinitionProbe`）。
+   *
+   * 两个用途，都只在 L1 生效：
+   * - `definition` 非空时，prompt 的「【材料】」在「签名」之后补两行「定义位置：path:line」
+   *   与一行源码，让模型知道这个符号定义在哪个文件；
+   * - `clangd` 状态原样写进 `ctx.degraded.clangd`（`'ok' | 'timeout' | 'unavailable'`），
+   *   供诊断/后续消费者判断「这次调用关系是否来自 clangd」。**不改 `degraded.notes`**，
+   *   因此 prompt 的数据完整性段不会因它变化。
+   *
+   * 为什么是可选且由宿主注入：定义查询是语言服务（clangd）的能力，core 不能 import
+   * vscode；宿主侧在 150ms 内拿不到就传 `{ definition: null, clangd: 'timeout' }`，
+   * 根本没装 clangd 就传 `'unavailable'`。缺省（不传）时 prompt 与改造前**逐字节
+   * 相同**，`degraded` 也不会多出 `clangd` 键。
+   *
+   * 为什么不在 `ExplainOptions` 里：它是随符号而来的宿主事实，不是某次调用的选项。
+   */
+  definitionProbe?: DefinitionProbe;
 }
 
 /**
@@ -302,6 +321,19 @@ export async function explain(
     throw new SymbolNotFoundError(ref.relPath, ref.line, ref.word);
   }
 
+  // ── 1.5 定义探测结论回填（可选）────────────────────────────────────────
+  // 只在宿主真的做了探测时生效；缺省时 `ctx.degraded` 与 prompt 都逐字节不变。
+  //
+  // `clangd` 状态写进已有的 `degraded` 记录，而**不新造一条**：`Degraded` 的契约是
+  // 「非 null 时 notes 至少 1 条」，为放一个状态而伪造 record 会同时造出空 notes 的
+  // 假降级。`extract` 的 C++ 路径恒给非 null 的 `degraded`，所以生产路径能写进去；
+  // ArkTS / 测试里 `degraded === null` 时直接跳过（那里本来也不查 clangd）。
+  const probe = deps.definitionProbe;
+  if (probe !== undefined && ctx.degraded !== null) {
+    ctx.degraded = { ...ctx.degraded, clangd: probe.clangd };
+  }
+  const definition = probe?.definition ?? undefined;
+
   // ── 2. 缓存键 ──────────────────────────────────────────────────────────
   const key = computeContentKey(ctx, opts.layer, deps.versions, deps.explanationIdentity);
 
@@ -317,7 +349,7 @@ export async function explain(
     material,
     new Set<string>(),
   );
-  const prompt = buildExplainPrompt(opts.layer, ctx, glossaryBlock, deps.projectProfile);
+  const prompt = buildExplainPrompt(opts.layer, ctx, glossaryBlock, deps.projectProfile, definition);
   const promptMs = nowMs() - promptStart;
 
   // ── 4. dryRun：只回 prompt，不碰网关 ──────────────────────────────────

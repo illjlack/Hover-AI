@@ -23,6 +23,7 @@ import {
   createAnchorCache, createCoreDeps, definitionUriOf, documentRevisionOf, editorFontSize, explanationRef, hoverFromLines, rememberAnchor,
 } from './adapters.ts';
 import type { HoverAiConfigSnapshot } from './config.ts';
+import { clangdActive, resolveHoverSymbolRange } from './definition.ts';
 import type { StatusBar } from './statusbar.ts';
 
 /** `extension.ts` 的接口：两个 provider 共用同一个选择器（`03` §2.1）。 */
@@ -101,7 +102,42 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
     async provideHover(document, position, token) {
       const built = anchorCache.at(document, position);
       if (built === null) return undefined;
-      rememberAnchor(anchors, document, position, built.anchor, built.ref);
+      // 文档符号纠正（`Application::init` 这类被正则整段吞掉的限定名）。
+      //
+      // 时序约束：符号块 provider 是**同步**的、先于本函数运行并已用当前缓存的
+      // `wordRange` 构造了 `Hover`。若这里直接换掉范围，同一次悬停里两个 `Hover.range`
+      // 就会不同（`03` §2.3 的硬失败模式：框内微移鼠标时后到的块被静默过滤）。
+      // 所以本次只做两件事，都不改本次渲染用的范围：
+      // 1. 把纠正结果写回缓存——同一 `(文档, 版本, 行, 列)` 的后续悬停，两个 provider
+      //    读到的就是纠正后的范围，仍然逐字符相同；
+      // 2. 用纠正后的**名字**去解释（`ref.word` / `ref.character`），这是读者真正要看
+      //    的那个符号。
+      // clangd 不在场时 `clangdActive()` 同步返回 false，不 await 任何东西，行为与
+      // 改造前逐字节相同。
+      //
+      // 只在**正则确实多吞了东西**时查符号树：`[\w:~]+` 会把 `Application::init`
+      // 整段当成一个词，而读者停在 `init` 上时该解释的是 `init`。普通单词（`init`）
+      // 的取词结果与符号树的选中范围一致，查一次只会多付一次最多 150ms 的命令往返，
+      // 换不来任何差别——悬停是高频动作，这一类查询必须按需发生。
+      // 定义探测（`probeDefinition`）会另做一次 150ms 的命令查询，但两者都在 L1 的
+      // 首次请求里、与令牌/客户端准备并发，且只在 `::` 限定名上触发，不是每次悬停都付。
+      let hoverRef = built.ref;
+      if (clangdActive() && built.ref.word !== null && built.ref.word.includes('::')) {
+        const refined = await resolveHoverSymbolRange(document, position);
+        if (refined !== null) {
+          const sameRange = built.anchor.wordRange.isEqual(refined.wordRange);
+          if (!sameRange) anchorCache.refine(document, position, refined);
+          if (refined.word !== null && refined.word !== hoverRef.word) {
+            // 只换名字与列，其余身份字段（文档版本、快照指纹）保持首次构造时的值。
+            hoverRef = {
+              ...hoverRef,
+              word: refined.word,
+              character: refined.wordRange.start.character,
+            };
+          }
+        }
+      }
+      rememberAnchor(anchors, document, position, built.anchor, hoverRef);
       if (coreDeps === null) return undefined; // 未注入解释器：只保留符号块（兜底）
       // 本次悬停只读一次配置：core 的 settings 与下面的 maxLines 用同一份快照。
       const snapshot = deps.getConfig();
@@ -110,7 +146,7 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
       token.onCancellationRequested(() => {
         if (shouldAbortOnCancel('L0')) controller.abort();
       });
-      const ref = explanationRef(built.ref, snapshot);
+      const ref = explanationRef(hoverRef, snapshot);
       const result = await resolveContentHover(ref, coreDeps(snapshot), controller.signal);
       if (result === null || documentRevisionOf(document) !== ref.documentRevision
         || explanationRef(ref, deps.getConfig()).cacheScope !== ref.cacheScope) return undefined;

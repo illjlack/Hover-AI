@@ -143,11 +143,59 @@ export interface Degraded {
    */
   index: 'ok' | 'missing' | 'stale-fixed' | 'stale-unfixable';
   /** clangd 环节状态（可选）：正常 / 超时 / 不可用。 */
-  clangd?: 'ok' | 'timeout' | 'unavailable';
+  clangd?: ClangdState;
   /** 调用关系环节状态（可选）：正常 / 失败 / 退到 L1 / 已推迟（deferCallers）。 */
   callers?: 'ok' | 'failed' | 'l1' | 'deferred';
   /** 给人读、给模型转述的降级说明句子（固定措辞，便于评估器比对）。 */
   notes: string[];
+}
+
+/**
+ * clangd 环节的宿主事实（`Degraded.clangd` 的唯一来源）。
+ *
+ * - `'ok'`：一次定义查询返回了**校验通过**的定义（scheme 是 `file`、落在当前工作区、
+ *   目标行确实含这个符号名）。它直接说明「这次语言服务给出了可用的位置」。
+ * - `'timeout'`：clangd 在、工作区也有编译数据库，但本次 150ms 内没有拿到可用定义
+ *   （索引还没就绪、或工程太大、或这个符号就是解析不出来）。只影响「定义位置」这一行。
+ * - `'unavailable'`：没有 clangd 扩展，或工作区没有编译数据库，或文件不在任何工作区
+ *   文件夹里。此时**不声称**任何依赖语言服务的能力。
+ *
+ * 之所以在 core 里定义成具名类型：`Degraded.clangd` 的取值被 prompt 的
+ * 数据完整性段与诊断措辞共用，散落的字面量迟早会有一处写错而没人发现。
+ */
+export type ClangdState = 'ok' | 'timeout' | 'unavailable';
+
+/**
+ * 已校验过的「定义在哪」。
+ *
+ * 由宿主的定义查询产出、经 `ExplainDeps.definitionProbe` 交给 prompt 组装层；core
+ * 只认识这个纯数据形状，不知道 vscode 的存在。三项都由宿主侧校验过（scheme、工作区、
+ * 目标行含符号名），拿不到时整条为 `null`，**不存在「一半可信」的中间态**。
+ */
+export interface DefinitionLocation {
+  /** 相对工作区根的 POSIX 路径。 */
+  path: string;
+  /** 1-based 行号。 */
+  line: number;
+  /** 目标行原文（已 trim、已截断）。 */
+  snippet: string;
+}
+
+/**
+ * 一次「定义位置」探测的完整结论：位置 + clangd 环节状态。
+ *
+ * 为什么把两者放在一起而不是让 core 分别接收：它们是**同一次查询**的两个面——
+ * 查到了就是 `'ok'`，查了但没拿到有效结果就是 `'timeout'`，根本没查（没装扩展 /
+ * 没有编译数据库）就是 `'unavailable'`。分开传会出现「有位置却是 unavailable」
+ * 这种自相矛盾的组合。
+ *
+ * 这个类型只由宿主（`src/vscode/definition.ts` 的调用方）构造，core 只读。
+ */
+export interface DefinitionProbe {
+  /** 已校验的定义位置；没有就是 `null`。 */
+  definition: DefinitionLocation | null;
+  /** 本次探测对应的 clangd 环节状态。 */
+  clangd: ClangdState;
 }
 
 /**

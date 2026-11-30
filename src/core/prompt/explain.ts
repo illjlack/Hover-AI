@@ -27,7 +27,7 @@
  */
 
 import { countChineseChars } from '../llm/tokens.ts';
-import type { SymbolContext } from '../types.ts';
+import type { DefinitionLocation, SymbolContext } from '../types.ts';
 
 import { buildExplainSystem } from './project-profile.ts';
 import type { ProjectProfile } from './project-profile.ts';
@@ -193,8 +193,18 @@ function dropSection(lines: string[], anchor: string, withValue: boolean): void 
  *
  * 处理顺序：先按 `null` 语义删整段，再替换占位符。顺序不能反：先替换会把占位符
  * 换成实际值，之后就找不到锚点了。
+ *
+ * `definition` 是**可选**的第四段材料（`core/types.ts` 的 `DefinitionLocation`）：
+ * 有值时才在「签名」之后插入两行（`定义位置：path:line` + 一行源码）。模板本身
+ * 不放占位符，因此缺省时这里的输出与改造前**逐字节相同**——这也让
+ * `TEMPLATES.L0/L1` 与设计文档的逐字比对不受影响。
  */
-function renderUser(layer: 'L0' | 'L1', ctx: SymbolContext, material: Material): string {
+function renderUser(
+  layer: 'L0' | 'L1',
+  ctx: SymbolContext,
+  material: Material,
+  definition?: DefinitionLocation,
+): string {
   const lines = [...(layer === 'L0' ? L0_TEMPLATE : L1_TEMPLATE)];
 
   // 代码段：`null` → 删「代码：」+ 空行 + 正文（连标签一起删，`01` §2.6 纪律 2）。
@@ -236,6 +246,15 @@ function renderUser(layer: 'L0' | 'L1', ctx: SymbolContext, material: Material):
       completeness_note: material.note ?? '',
     }),
   );
+
+  // 定义位置：只有 L1 且确有已校验的值时才追加。位置固定在「签名」之后、「代码：」之前
+  // ——读者（模型）先确认这个符号定义在哪，再看正文。L0 是一句话简介，不需要这一段，
+  // 多给它只会挤占 40 字预算。
+  if (layer === 'L1' && definition !== undefined) {
+    const signatureIndex = filled.findIndex((line) => line.includes('签名：'));
+    const insertAt = signatureIndex < 0 ? filled.length : signatureIndex + 1;
+    filled.splice(insertAt, 0, `定义位置：${definition.path}:${definition.line}`, definition.snippet);
+  }
 
   return filled.join('\n');
 }
@@ -290,12 +309,15 @@ function dropTailLines(lines: string[], needed: number): number {
  * @param layer 层名，决定用哪套模板
  * @param ctx 已取好的符号上下文（`04` §8.2 的 19 个字段）
  * @param glossaryBlock `buildGlossaryBlock` 的结果；空串回退成 `（本次无）`
+ * @param profile 项目画像；决定 `system` 段
+ * @param definition 已校验的定义位置（可选）。缺省时 user 段与改造前逐字节相同。
  */
 export function buildExplainPrompt(
   layer: 'L0' | 'L1',
   ctx: SymbolContext,
   glossaryBlock: string,
   profile?: ProjectProfile,
+  definition?: DefinitionLocation,
 ): PromptParts {
   const material: Material = {
     code: ctx.codeBody,
@@ -305,7 +327,7 @@ export function buildExplainPrompt(
     note: completenessNote(ctx),
   };
 
-  const render = (): string => renderUser(layer, ctx, material);
+  const render = (): string => renderUser(layer, ctx, material, definition);
 
   let user = render();
   let truncated = false;

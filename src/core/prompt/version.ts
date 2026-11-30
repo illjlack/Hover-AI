@@ -24,7 +24,11 @@ import type { GlossaryEntry } from './glossary.ts';
  */
 export const PROMPT_VERSIONS: Readonly<Record<'L0' | 'L1' | 'L2' | 'L3', number>> = Object.freeze({
   L0: 2,
-  L1: 2,
+  // 3：L1 的【材料】在签名之后可以多出「定义位置：path:line」+ 一行源码（宿主查到
+  // 定义且校验通过时才有）。模板本身没改，但同一符号在 clangd 就绪前后会渲染出不同的
+  // user 段，而 `content_key` 不含「有没有定义位置」。不升版本会让旧 key 继续命中
+  // 「没有定义位置」的旧内容，正是本文件开头说的那类静默旧答案。
+  L1: 3,
   L2: 1,
   L3: 1,
 });

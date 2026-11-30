@@ -362,6 +362,9 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
     // 不传的话 `decide()` 与 L0/L1 请求器都不判额度，护栏对最常用的入口失效。
     budget: stateRef.budget.guard,
     tagIndexFor,
+    // 悬停的 L1 补「定义位置」：一次带 150ms 硬上限的定义查询，失败静默、不发额外
+    // 网关请求。L0 不做（一句话简介不需要），由 `createL0L1Explainer` 按层判定。
+    definitionLookup: true,
   });
   // ── 持久缓存层：内存 LRU（core 内）→ 持久缓存（本层）→ 网关（baseExplainer） ──
   // 内存命中在 `resolveContentHover` 的 `decide()` 里就返回了，根本走不到这里；本层
@@ -478,6 +481,9 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // 与悬停共用同一本预算账：面板的 L0–L3 与追问都是真实网关请求，必须计入同一配额。
     budget: stateRef.budget.guard,
     tagIndexFor: (ref) => projectTags(stateRef, ref, deps.logger),
+    // 面板的 L1 也补「定义位置」（与悬停同一份探测）：面板里看到的 L1 与悬停里的
+    // 应由同一套材料生成，否则同一符号两处内容会不一致。
+    definitionLookup: true,
   });
 
   const syntax = () => profileSyntaxOf(stateRef, deps.extensionPath, deps.logger);

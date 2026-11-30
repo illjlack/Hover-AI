@@ -52,38 +52,25 @@ import { glossaryVersion, PROJECT_CTX_VERSION } from '../core/prompt/version.ts'
 import { createAuthTokenReader } from '../core/token-source.ts';
 import type { TokenReader } from '../core/token-source.ts';
 import type { SymbolKind, SymbolContext, SymbolRef } from '../core/types.ts';
+import type { DefinitionProbe } from '../core/types.ts';
 import { explanationScope, projectProfileOf } from './config.ts';
 import type { HoverAiConfigSnapshot } from './config.ts';
+import { probeDefinition } from './definition.ts';
 import type { StatusBar } from './statusbar.ts';
 
 /**
- * 光标处的单词正则（`03` §2.2 步骤 1，逐字）。
- * `[\w:~]+` 允许 `Class::method` 与 `obj->member` 这类限定名整体命中。
+ * 光标取词已搬到 `anchor.ts`：`definition.ts` 要复用同一套取词规则做校验，
+ * 而它不能反过来 import 本文件（会成环）。这里原样转出，既有调用方与测试的
+ * import 路径不变。
+ *
+ * 本地仍需要一份绑定（`buildAnchor` 要调 `anchorAt`）：`export ... from` 只转出、
+ * 不引入名字，因此下面另有一行 import。
  */
-export const WORD_PATTERN = /[\w:~]+/;
+import { anchorAt } from './anchor.ts';
+import type { AnchorInDocument } from './anchor.ts';
 
-/** 一次悬停锚点上的全部 vscode 事实，供两个 provider 共用。 */
-export interface AnchorInDocument {
-  /** 与 `03` §2.3 要求逐字符相同的那个范围，两个 provider 都拿它构造 `Hover` */
-  wordRange: vscode.Range;
-  /** 光标处单词；取不到为 `null` */
-  word: string | null;
-}
-
-/**
- * 取锚点（`03` §2.2 步骤 1）。两个 provider **都调这一个函数**，不各自重算：
- * 同一 `(document, position)` 下返回值确定，因此两个 `Hover.range` 逐字符相同
- * （`03` §2.3 的硬要求：不一致时同一行内微移鼠标会让后到的块被静默过滤）。
- */
-export function anchorAt(
-  document: vscode.TextDocument,
-  position: vscode.Position,
-): AnchorInDocument | null {
-  const wordRange = document.getWordRangeAtPosition(position, WORD_PATTERN);
-  if (wordRange === undefined || wordRange === null) return null;
-  const word = document.getText(wordRange);
-  return { wordRange, word: word === '' ? null : word };
-}
+export { WORD_PATTERN, anchorAt } from './anchor.ts';
+export type { AnchorInDocument } from './anchor.ts';
 
 /**
  * `fsPath` → 相对工作区根的 POSIX 路径（`02` §2.1 的口径）。
@@ -277,14 +264,28 @@ export function hoverFromLines(
  */
 export interface AnchorCache {
   at(document: vscode.TextDocument, position: vscode.Position): { anchor: AnchorInDocument; ref: SymbolRef } | null;
+  /**
+   * 用文档符号提供者纠正过的锚点覆盖缓存项（可选接线）。
+   *
+   * 只在**同一个** `(uri, version, 行, 列)` 已经有锚点时覆盖，且只换 `wordRange` /
+   * `word` 这两个字段；`ref` 里其余字段（`character`、`documentVersion` 等）保持
+   * 首次构造时的值。为什么不做「换一个更窄的范围」：`ref.character` 是抽取符号用的
+   * 光标列，`Hover.range` 是悬停高亮范围，两者不必相等；改 `ref` 会让定位悄悄漂移。
+   *
+   * 两个 provider 都走 `anchorCache.at`，覆盖之后**后到的那个**也会拿到新范围，
+   * 因此 `Hover.range` 仍然逐字符相同（`03` §2.3 的硬要求）。
+   */
+  refine(document: vscode.TextDocument, position: vscode.Position, anchor: AnchorInDocument): void;
   clear(): void;
 }
 
 export function createAnchorCache(capacity = 8): AnchorCache {
   const map = new Map<string, { anchor: AnchorInDocument; ref: SymbolRef }>();
+  const keyOf = (document: vscode.TextDocument, position: vscode.Position): string =>
+    `${document.uri.toString()}|${documentRevisionOf(document) ?? document.version}|${document.version}|${position.line}:${position.character}`;
   return {
     at(document, position) {
-      const key = `${document.uri.toString()}|${documentRevisionOf(document) ?? document.version}|${document.version}|${position.line}:${position.character}`;
+      const key = keyOf(document, position);
       const hit = map.get(key);
       if (hit !== undefined) return hit;
       const built = buildAnchor(document, position);
@@ -297,6 +298,13 @@ export function createAnchorCache(capacity = 8): AnchorCache {
         map.delete(oldest.value);
       }
       return built;
+    },
+    refine(document, position, anchor) {
+      const key = keyOf(document, position);
+      const hit = map.get(key);
+      // 没有首次锚点时不造一个：`ref` 的其余字段只有 `buildAnchor` 知道怎么填。
+      if (hit === undefined) return;
+      map.set(key, { anchor, ref: hit.ref });
     },
     clear: () => map.clear(),
   };
@@ -597,6 +605,16 @@ export interface ExplainerOptions {
    * 是哪一份定义、在哪个文件」才能做唯一性门禁，而 `findCallers(name)` 只拿得到名字。
    */
   crossFileCallers?: (self: SymbolContext) => CrossFileCallLookup;
+  /**
+   * 「定义位置」探测开关，**可选**。缺省 `false`：不调 `probeDefinition`，L1 prompt
+   * 与 `degraded` 保持改造前逐字节不变。
+   *
+   * 为什么用布尔开关而不是直接在这里 import `probeDefinition`：`createL0L1Explainer`
+   * 的单测在纯 Node 下跑，顶层的 `vscode` 是空桩；每层解释都调一个依赖
+   * `executeDefinitionProvider` 的函数会多一次（桩里恒失败的）查询。由
+   * `extension.ts` 在注册悬停/面板时打开它，生产路径才有这条能力，测试与 CLI 不受影响。
+   */
+  definitionLookup?: boolean;
 }
 
 function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
@@ -710,6 +728,15 @@ export interface L0L1ExplainerDeps {
    */
   tagIndex?: TagIndex;
   tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined;
+  /**
+   * 「定义位置」探测，**可选**（`definition.ts` 的 `probeDefinition`）。
+   *
+   * 只在 L1 且确定要发请求时调用一次，150ms 硬上限、失败静默。缺省时
+   * `ExplainDeps.definitionProbe` 不出现，prompt 与 `degraded` 与改造前逐字节相同。
+   * 做成依赖而不是在函数体里直接 import，是为了让 `createL0L1Explainer` 的单测
+   * 不启动 VS Code 也能覆盖「探测结果如何进入 prompt」。
+   */
+  definitionProbeFor?: (ref: SymbolRef, signal: AbortSignal) => Promise<DefinitionProbe>;
 }
 
 /**
@@ -772,6 +799,28 @@ export function createL0L1Explainer(
     const syntax = await deps.syntax();
     if (syntax === null) return empty;
 
+    // 定义探测与下面的令牌/客户端准备**并发**发起：它最多占用 150ms，串行会把这
+    // 150ms 直接加在用户等待上。`signal` 是 L0 的取消信号；L1 传进来的 signal 不受
+    // 悬停离开影响（`shouldAbortOnCancel('L1') === false` 的 controller），因此这里
+    // 用它既能让 L0 随取消放弃，又不会误杀后台 L1 的探测。
+    //
+    // 只探测 L1：L0 是一句话简介，不渲染「定义位置」，探测纯属浪费。
+    //
+    // 用 `Promise.resolve().then(...)` 包一层：`probeDefinitionForRef` 虽然是 async，
+    // 但同步抛错（例如桩里的 `Position` 冻结）会在这一行就炸掉整次解释；包一层后它
+    // 变成一次普通的 rejected promise，与超时/空结果走同一个出口。
+    //
+    // `.catch` 必须挂在**创建处**，不能只在下面 `await` 的地方挂：中间还有两处提前
+    // `return empty`（无令牌 / 已取消），那时这个 Promise 已经启动却没人再 await，
+    // 一旦 reject 就是 unhandled rejection，会把扩展宿主日志刷脏。挂在这里保证它
+    // 永远有处理者。
+    const probeFor = deps.definitionProbeFor;
+    const probePromise: Promise<DefinitionProbe> | null = layer === 'L1' && probeFor !== undefined
+      ? Promise.resolve()
+        .then(() => probeFor(ref, signal))
+        .catch((): DefinitionProbe => ({ definition: null, clangd: 'timeout' }))
+      : null;
+
     const token = await deps.getToken(snapshot);
     if (token === null) return empty; // 正常路径由 decide() 的 hasToken 闸住，这里只是兜底
     if (signal.aborted || explanationRef(ref, deps.getConfig()).cacheScope !== scopedRef.cacheScope) return empty;
@@ -779,6 +828,11 @@ export function createL0L1Explainer(
     const llm = deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token);
     const { glossary, versions } = deps.glossary(ref);
     const tagIndex = deps.tagIndexFor?.(ref) ?? deps.tagIndex;
+    // 探测失败/超时不抛：`probeDefinition` 自己保证返回一个合法的 `DefinitionProbe`；
+    // 这里再兜一层，任何意外都按「没查到 + 超时」处理，绝不阻断本次解释。
+    const definitionProbe = probePromise === null
+      ? undefined
+      : await probePromise.catch((): DefinitionProbe => ({ definition: null, clangd: 'timeout' }));
     const explainDeps: ExplainDeps = {
       syntax,
       client: llm,
@@ -796,6 +850,9 @@ export function createL0L1Explainer(
       // 与本次 `opts.detail` 不一致」这种静默错误。`core/explain.ts` 还会再按 relPath +
       // 索引身份校验，不满足则不采用（它自行抽取，行为与改造前一致）。
       ...(reuse !== undefined ? { preExtracted: { [layer === 'L0' ? 'brief' : 'full']: reuse } } : {}),
+      // 定义探测只在 L1 发生；缺省时不带这个键（`explain.ts` 据此保持改造前的 prompt
+      // 与 `degraded` 逐字节不变）。
+      ...(definitionProbe !== undefined ? { definitionProbe } : {}),
     };
 
     // 到这里所有「发不出去」的前置条件都过了，这次 `run` 一定会走到网关（或在其内部
@@ -840,6 +897,7 @@ function makeL0L1Explainer(
   budget?: BudgetGuard,
   tagIndex?: TagIndex,
   tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined,
+  definitionLookup = false,
 ): ReturnType<typeof createL0L1Explainer> {
   return createL0L1Explainer({
     source: resolveDocumentText,
@@ -853,13 +911,40 @@ function makeL0L1Explainer(
     ...(budget !== undefined ? { budget } : {}),
     ...(tagIndex !== undefined ? { tagIndex } : {}),
     ...(tagIndexFor !== undefined ? { tagIndexFor } : {}),
+    ...(definitionLookup ? { definitionProbeFor: probeDefinitionForRef } : {}),
   });
+}
+
+/**
+ * 生产路径的「定义位置」探测：`SymbolRef` → 打开中的文档 + 光标 → `probeDefinition`。
+ *
+ * 只认**已打开**的文档（`findOpenDocument`）：悬停/面板面对的就是编辑器里的这份
+ * 内容，磁盘上那份可能落后。拿不到文档、拿不到工作区文件夹、或 clangd 不在场时
+ * 返回 `unavailable` / 空结果——**不打开新文档**，也不抛错。
+ */
+async function probeDefinitionForRef(ref: SymbolRef, signal: AbortSignal): Promise<DefinitionProbe> {
+  const document = findOpenDocument(ref);
+  if (document === undefined) return { definition: null, clangd: 'unavailable' };
+  // `SymbolRef.line` 是 1-based、`character` 是 0-based，与 vscode 的 `Position` 只差行号。
+  const position = new vscode.Position(Math.max(0, ref.line - 1), Math.max(0, ref.character));
+  if (vscode.workspace.getWorkspaceFolder(document.uri) === undefined) {
+    return { definition: null, clangd: 'unavailable' };
+  }
+  return probeDefinition(document, position, signal);
 }
 
 export function createHoverExplainer(opts: ExplainerOptions): ReturnType<typeof createL0L1Explainer> {
   // 悬停的 L0/L1 请求器**不**包 memory（理由见 `ExplainerOptions.memory`），但 quota
   // 护栏必须有：否则悬停路径会绕开额度（面板有、悬停没有），等于护栏对最常用的入口失效。
-  return makeL0L1Explainer(createExplainerRuntime(opts), opts.logger, undefined, opts.budget, opts.tagIndex, opts.tagIndexFor);
+  return makeL0L1Explainer(
+    createExplainerRuntime(opts),
+    opts.logger,
+    undefined,
+    opts.budget,
+    opts.tagIndex,
+    opts.tagIndexFor,
+    opts.definitionLookup === true,
+  );
 }
 
 /**
@@ -1306,7 +1391,15 @@ export function createPanelExplainer(opts: ExplainerOptions): {
   // L0/L1：复用与 `createHoverExplainer` 完全相同的逻辑，但共用本函数新建的 runtime。
   // 若调用方传了 `opts.memory`（与悬停共享的同一份镜像），这里会先查、命中即返回、
   // 成功后合并回写——因此「悬停已拿到的 L0/L1」在面板里不再触发第二次网关请求。
-  const explain = makeL0L1Explainer(runtime, opts.logger, opts.memory, opts.budget, opts.tagIndex, opts.tagIndexFor);
+  const explain = makeL0L1Explainer(
+    runtime,
+    opts.logger,
+    opts.memory,
+    opts.budget,
+    opts.tagIndex,
+    opts.tagIndexFor,
+    opts.definitionLookup === true,
+  );
 
   // L2/L3 与 L0/L1 共用同一份 prev 缓存：前者读、后者在成功后写（写入由调用方完成，
   // 因为只有 `PanelDeps.requestLayer` 拿得到 `PanelSymbol.symbolId`）。

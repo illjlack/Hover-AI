@@ -233,10 +233,13 @@ function headlineOf(input: DiagnoseInput): string {
     return '可用但受限：网关可达，但符号索引未找到';
   }
 
-  // 9. clangd / compile_commands 不完整：只影响 VS Code 原生的跳转与类型提示，
-  //    hover-ai 卡片不受影响（签名是本地文本切片）。
+  // 9. clangd / compile_commands 不完整：调用关系（L3）与 L1 的「定义位置」都来自
+  //    语言服务，缺它时这两处会不完整；卡片其余部分（签名、正文）是本地文本切片，
+  //    仍然可用。结论句给的补救项必须真的缺：编译库在而扩展不在时让人「配
+  //    compile_commands.json」是错的引导（正是这类「照错的怎么办去改」要避免的事）。
   if (!env.clangdConfigured || !env.compileCommandsFound) {
-    return '可用但受限：网关可达，但 clangd 环境未配置完整';
+    const fix = !env.compileCommandsFound ? '建议配置 compile_commands.json' : '建议安装 clangd 扩展';
+    return `可用但受限：网关可达，但调用关系可能不完整，${fix}`;
   }
 
   // 10. 只剩设置被 clamp 的提醒：功能可用，但用户的配置没有按原值生效。
@@ -509,8 +512,14 @@ function indexLine(input: DiagnoseInput): DiagnoseLine {
 }
 
 /**
- * clangd / compile_commands 行。它们只决定 **VS Code 原生**的跳转与类型提示，
- * 与 hover-ai 卡片无关（签名是本地文本切片，不用 clangd），所以措辞必须点名归属。
+ * clangd / compile_commands 行。
+ *
+ * 为什么这行必须点明归属：这两项**只**影响依赖语言服务的部分——L3 调用关系，以及
+ * L1 的「定义位置」。签名、正文、常量这类本地文本切片不受影响。此前这里写成
+ * 「hover-ai 卡片不依赖 clangd」，在补上定义查询之后已经不成立：没有 clangd 时
+ * 卡片会少一行「定义位置」。现在的措辞只说「调用关系与定义位置可能不完整」，
+ * 并给出补救办法，不声称任何没实际验证过的能力。
+ *
  * 缺哪一项、怎么补不一样，因此 detail 按组合写，action 把缺项各自的补法都给出。
  */
 function clangdLine(input: DiagnoseInput): DiagnoseLine {
@@ -519,7 +528,7 @@ function clangdLine(input: DiagnoseInput): DiagnoseLine {
   if (clangdConfigured && compileCommandsFound) {
     return okLine(
       'clangd 环境',
-      'clangd 已配置，compile_commands.json 已找到：VS Code 原生的悬停与 F12 可给出精确定义与类型；hover-ai 卡片不依赖 clangd',
+      'clangd 已配置，compile_commands.json 已找到：调用关系与「定义位置」来自语言服务，索引完成后可给出精确定义；签名与正文不依赖 clangd',
     );
   }
 
@@ -528,20 +537,20 @@ function clangdLine(input: DiagnoseInput): DiagnoseLine {
   if (!clangdConfigured) {
     missing.push('未检测到 clangd 配置');
     fixes.push(
-      '安装 clangd 扩展（llvm-vs-code-extensions.vscode-clangd），并确认它在 cpp 文件上能给出悬停与跳转（这是另一个扩展的能力，不影响 hover-ai 卡片内容）',
+      '安装 clangd 扩展（llvm-vs-code-extensions.vscode-clangd），并确认它在 cpp 文件上能给出悬停与跳转',
     );
   }
   if (!compileCommandsFound) {
     missing.push('未找到 compile_commands.json');
     fixes.push(
-      '生成 compile_commands.json（CMake 用 CMAKE_EXPORT_COMPILE_COMMANDS=ON，或用 Bear 等工具），并在 .clangd 的 CompilationDatabase 里指向它（供 clangd 使用，不影响 hover-ai 卡片）',
+      '生成 compile_commands.json（CMake 用 CMAKE_EXPORT_COMPILE_COMMANDS=ON，或用 Bear 等工具），并在 .clangd 的 CompilationDatabase 里指向它',
     );
   }
 
   return problemLine(
     'warn',
     'clangd 环境',
-    `${missing.join('；')}：hover-ai 的符号识别不依赖 clangd；缺它只影响 VS Code 原生的跳转与类型提示`,
+    `${missing.join('；')}：调用关系（L3）与部分符号的「定义位置」可能不完整；签名、正文与常量仍来自本地文本切片，不受影响`,
     fixes.join('；'),
   );
 }
