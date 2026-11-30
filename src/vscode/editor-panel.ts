@@ -147,7 +147,7 @@ export class EditorPanelController extends PanelController {
 /**
  * 编辑器面板的 `WebviewPanel.viewType`。
  *
- * 与侧栏的 `hoverAi-panel` / `hoverAi-panel-left` 区分开：它**不**出现在
+ * 与侧栏的 `hoverAi-panel` 区分开：它**不**出现在
  * `package.json` 的 `contributes.views` 里（那是侧栏的注册表），只是一个运行期标识，
  * 用来在宿主里认出「这是讲解面板」，也是单测核对「开的是编辑器区而不是侧栏」的锚点。
  */

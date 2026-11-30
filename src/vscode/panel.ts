@@ -58,8 +58,7 @@ import {
  * 两处描述符都要给 `icon: media/panel.svg`（硬约束 4：schema 必需项）。
  */
 export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
-export const PANEL_MIRROR_VIEW_TYPE = 'hoverAi-panel-left' as const;
-type PanelViewType = typeof PANEL_VIEW_TYPE | typeof PANEL_MIRROR_VIEW_TYPE;
+type PanelViewType = typeof PANEL_VIEW_TYPE;
 
 interface AttachedPanelView {
   view: vscode.WebviewView;
@@ -1493,11 +1492,11 @@ export class PanelController {
   }
 
   /**
-   * 投递一份出站消息给**所有已握手**的承载（侧栏各视图 + 编辑器面板）。
+   * 投递一份出站消息给**所有已握手**的承载（侧栏视图 + 编辑器面板）。
    *
-   * `focus-input` 只发给侧栏主视图与编辑器面板：镜像视图与它共享同一份状态却刻意
-   * 不抢焦点（镜像存在的意义是不打断用户在主视图里的输入），编辑器面板自己就是
-   * 「用户主动打开、准备读/问」的区域，所以它算主视图。
+   * `focus-input` 只发给侧栏主视图：编辑器面板不在 `views` 里（它是独立的
+   * `WebviewPanel`，见 `editor-panel.ts`），而侧栏将来若再加并列视图，抢焦点的也应当
+   * 只有用户当前盯着的那一个。
    */
   private post(message: PanelOutboundMessage): void {
     for (const [viewType, attachment] of this.views) {

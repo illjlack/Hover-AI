@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "为 C/C++ 提供悬停讲解、侧栏追问和调用关系，支持 OpenAI 与内网网关",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -46,7 +46,8 @@
       { "command": "hoverAi.editNote", "title": "编辑笔记", "category": "Hover AI" },
       { "command": "hoverAi.searchNotes", "title": "搜索笔记", "category": "Hover AI" },
       { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" },
-      { "command": "hoverAi.gotoFuzzy", "title": "跳到相关定义…", "category": "Hover AI" }
+      { "command": "hoverAi.gotoFuzzy", "title": "跳到相关定义…", "category": "Hover AI" },
+      { "command": "hoverAi.askProject", "title": "问项目：从哪开始读", "category": "Hover AI" }
     ],
     "menus": {
       "commandPalette": [
@@ -98,11 +99,6 @@
           "id": "hoverAi-panel-container",
           "title": "Hover AI",
           "icon": "media/panel.svg"
-        },
-        {
-          "id": "hoverAi-panel-left-container",
-          "title": "Hover AI 左栏",
-          "icon": "media/panel.svg"
         }
       ]
     },
@@ -112,15 +108,6 @@
           "type": "webview",
           "id": "hoverAi-panel",
           "name": "讲解",
-          "icon": "media/panel.svg",
-          "when": "config.hoverAi.enabled"
-        }
-      ],
-      "hoverAi-panel-left-container": [
-        {
-          "type": "webview",
-          "id": "hoverAi-panel-left",
-          "name": "同步讲解",
           "icon": "media/panel.svg",
           "when": "config.hoverAi.enabled"
         }

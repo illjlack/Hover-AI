@@ -1564,8 +1564,8 @@ test('enabled 从 false 改成 true：配置事件触发后补上 HoverProvider 
   ext.deactivate();
 
   assert.ok(hoverCount >= 2, `补注册后应有两个 HoverProvider（符号块 + 内容块），实际 ${hoverCount}`);
-  assert.equal(webviewCount, 2, `补注册后应有两个 WebviewViewProvider，实际 ${webviewCount}`);
-  assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel', 'hoverAi-panel-left']);
+  assert.equal(webviewCount, 1, `补注册后应有一个 WebviewViewProvider，实际 ${webviewCount}`);
+  assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel']);
 });
 
 test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover 返回非空 Hover（离线路径，零网络）', async (t) => {

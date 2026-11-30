@@ -161,6 +161,7 @@ const EXPECTED_COMMAND_IDS: readonly string[] = [
   'hoverAi.searchNotes',
   'hoverAi.exportNotes',
   'hoverAi.gotoFuzzy',
+  'hoverAi.askProject',
 ];
 
 /**
@@ -361,7 +362,10 @@ test('清单：Hover AI 有独立的活动栏容器，容器 id 不含点', () =
 
   const containers = viewsContainers[VIEW_CONTAINER_SLOT];
   assert.ok(Array.isArray(containers), `viewsContainers.${VIEW_CONTAINER_SLOT} 不是数组`);
-  assert.deepEqual(containers.map((entry) => entry.id), [PANEL_CONTAINER_ID, 'hoverAi-panel-left-container']);
+  // 只允许一个容器。早期版本另有一个镜像容器（`hoverAi-panel-left-container`）用来
+  // 「并排看两份」，但它与主视图共享同一个 `PanelController`，多出来的是活动栏里
+  // 第二个 Hover AI 图标和一份重复入口，不是第二个会话。
+  assert.deepEqual(containers.map((entry) => entry.id), [PANEL_CONTAINER_ID]);
   assert.ok(containers.every((entry) => /^[a-zA-Z0-9_-]+$/.test(entry.id ?? '')));
 
   const container = containers[0];
@@ -399,10 +403,7 @@ test('清单：views 的键逐字符等于容器 id，view 描述符齐备且带
   const views = contributes?.views;
   assert.ok(views !== undefined, 'package.json 缺少 contributes.views');
 
-  assert.deepEqual(Object.keys(views).sort(), [containerId, 'hoverAi-panel-left-container'].sort());
-  assert.deepEqual(views['hoverAi-panel-left-container'], [{
-    type: 'webview', id: 'hoverAi-panel-left', name: '同步讲解', icon: PANEL_ICON, when: 'config.hoverAi.enabled',
-  }]);
+  assert.deepEqual(Object.keys(views), [containerId], 'views 只应有主视图一个键（不再有 mirror 容器）');
 
   const descriptors = views[containerId];
   assert.ok(Array.isArray(descriptors), `views[${JSON.stringify(containerId)}] 不是数组`);

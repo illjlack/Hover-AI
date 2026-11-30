@@ -53,6 +53,8 @@ import { createAgentTools } from './vscode/agent-tools.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
 import { gotoFuzzy } from './vscode/fuzzy.ts';
+import { askProject, projectMapServiceFor, workspaceRootForMap } from './vscode/project-map.ts';
+import type { ProjectMapService } from './core/project/service.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './vscode/config.ts';
 import {
@@ -65,7 +67,7 @@ import {
 import type { PersistLookup } from './vscode/persist-cache.ts';
 import { createHoverProvider, hoverSelector } from './vscode/hover.ts';
 import type { HoverProviderHandle } from './vscode/hover.ts';
-import { PanelController, PANEL_MIRROR_VIEW_TYPE, PANEL_VIEW_TYPE } from './vscode/panel.ts';
+import { PanelController, PANEL_VIEW_TYPE } from './vscode/panel.ts';
 import type { PanelDeps } from './vscode/panel.ts';
 import { EditorPanelController } from './vscode/editor-panel.ts';
 import { createStatusBar } from './vscode/statusbar.ts';
@@ -192,6 +194,23 @@ interface ExtensionState {
    * `profileGlossaryOf`：同一激活内复用，`deactivate` 后随 `ExtensionState` 丢弃。
    */
   profileInputs: ProfileInputs;
+  /**
+   * 「问项目」的项目地图服务（`core/project/service.ts`）。
+   *
+   * 一个工作区一份，按根 `fsPath` 缓存在模块级 `services` 里（见 `vscode/project-map.ts`）；
+   * 这里是**本激活实例**持有的那一份，`deactivate` 时连同在途扫描一起作废。
+   *
+   * 为什么需要扩展级字段：后台建图（`build()`）是长任务，要在 `activate` 里发起、
+   * 在命令里复用、在停用时 abort。三个时机都不在同一个闭包里，只能挂在状态上。
+   *
+   * `null` 表示当前没有可建图的工作区（未打开文件夹，或本激活还没轮到它）。
+   */
+  projectMap: {
+    root: string;
+    service: ProjectMapService;
+    /** 后台扫描的取消句柄；`deactivate` 时 abort。建图完成后仍保留（幂等 abort）。 */
+    abort: AbortController;
+  } | null;
 }
 
 /** 当前激活实例的状态。`deactivate` 置空。 */
@@ -574,20 +593,14 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
   const panel = new PanelController(panelDeps);
   stateRef.panel = panel;
   stateRef.panelDeps = panelDeps;
-  const primaryRegistration = vscode.window.registerWebviewViewProvider(
+  // 只注册一个视图。早期版本另有一个镜像容器（活动栏第二个 Hover AI 图标）用来
+  // 「并排看两份」，但它和主视图共享同一个 `PanelController`，多出来的是一个
+  // 重复入口而不是第二个会话；VS Code 原生支持把视图拖到辅助侧栏，够用。
+  const registration = vscode.window.registerWebviewViewProvider(
     PANEL_VIEW_TYPE,
     panel,
     panel.registrationOptions,
   );
-  const mirrorRegistration = vscode.window.registerWebviewViewProvider(
-    PANEL_MIRROR_VIEW_TYPE,
-    { resolveWebviewView: (view, context, token) => panel.resolveWebviewView(view, context, token, PANEL_MIRROR_VIEW_TYPE) },
-    panel.registrationOptions,
-  );
-  const registration = { dispose: () => {
-    primaryRegistration.dispose();
-    mirrorRegistration.dispose();
-  } };
   stateRef.panelRegistration = registration;
   deps.logger.info('panel.registered', { viewType: PANEL_VIEW_TYPE });
   return registration;
@@ -822,6 +835,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return pages;
     },
     profileInputs: { syntax: null, glossary: null },
+    projectMap: null,
   };
   state = stateRef;
 
@@ -876,6 +890,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     extensionPath: context.extensionUri.fsPath,
     getToken: hoverDeps.getToken,
     createClient,
+  };
+
+  // ── 「问项目」的地图服务：先读盘，再后台增量重扫 ────────────────────────────
+  // 两段分开的理由：读盘是**同步、几十毫秒**（18 万条目 0.9s 建索引的那份 JSON 约
+  // 9.5MB，实测读回 + 解析 ~40ms），可以让「问项目」在激活后立刻可用；重扫是
+  // **秒级**（实测 2.7s / 20000 目录），必须分步让出事件循环，否则扩展宿主会卡住——
+  // 卡住的症状不是报错，而是编辑器整体变慢，用户根本联想不到是这个扩展。
+  //
+  // 地图是纯缓存：读不到就等重扫，重扫失败也不会让任何既有功能失效。
+  const ensureProjectMap = (): ProjectMapService | null => {
+    const root = workspaceRootForMap();
+    if (root === null) return null;
+    const digest = createHash('sha256').update(root).digest('hex').slice(0, 32);
+    const cacheFile = globalStorageFilePath(context, `project-map-${digest}.json`);
+    if (cacheFile === null) return null;
+    if (stateRef.projectMap !== null && stateRef.projectMap.root === root) {
+      return stateRef.projectMap.service;
+    }
+    let loggedReady = false;
+    const service = projectMapServiceFor(root, cacheFile, {
+      onProgress: (status) => {
+        // 只在「刚结束」记一行：每 400 个目录一行日志会把 JSONL 冲爆。
+        if (status.state === 'ready' && !loggedReady) {
+          loggedReady = true;
+          logger.info('projectMap.ready', {
+            entries: status.entries,
+            dirs: status.dirs,
+            reused: status.reused,
+            truncated: status.truncated,
+            durationMs: status.durationMs,
+          });
+        }
+      },
+    });
+    // 先读盘：命中就立即可用，后台重扫只用于增量刷新。
+    const loaded = service.load();
+    logger.info('projectMap.attached', { root, loaded, entries: service.status().entries });
+    const abort = new AbortController();
+    stateRef.projectMap = { root, service, abort };
+    // 后台重扫：不 await、不弹进度条（`withProgress` 的 notification 位在后台任务上
+    // 反复出现只会烦人；「问项目」在扫描未完成时会如实告诉用户「还在建」）。
+    void service.build({ signal: abort.signal }).catch((err: unknown) => {
+      logger.warn('projectMap.build-failed', { error: errorMessage(err) });
+    });
+    return service;
   };
 
   // ── 命令与状态栏：两条路径都要注册（03 §1.3 第 2 步「只注册命令与状态栏」） ──
@@ -1270,6 +1329,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           },
         });
       },
+      // 问项目：自然语言 → 模块 → 两三个入口。候选全部来自本地地图（检索命中 ∪
+      // 结构树下钻），模型只在白名单里挑，编造的路径会被 `parseProjectPicks` 丢弃。
+      // 没配 AI 连接时仍可用——退化成「只显示本地检索结果」，不是错误路径。
+      askProject: async () => {
+        const service = ensureProjectMap();
+        await askProject({
+          logger,
+          statusBar,
+          service,
+          glossary: projectProfileOf() === 'openharmony'
+            ? profileGlossaryOf(stateRef, context.extensionUri.fsPath, logger)
+            : EMPTY_GLOSSARY,
+          budget: stateRef.budget.guard,
+          createComplete: async () => {
+            const snapshot = stateRef.config;
+            const token = await getToken(snapshot);
+            if (token === null) return null;
+            return (options) => createClient(snapshot, token).complete(options);
+          },
+        });
+      },
       // 打开面板只看不抢焦点，并自动拉全四层。**面板的 L0/L1 会先命中共享内存 LRU**：
       // 该镜像就是 `stateRef.sharedMemory`（`:680` 创建，容量 500，与悬停同一实例），
       // 由 `createPanelExplainer({ memory: stateRef.sharedMemory })`（`:427`）交给
@@ -1518,6 +1598,10 @@ export function deactivate(): void {
   // 没人 abort 的 `WebviewPanel`。`dispose()` 会关面板句柄，`onDidDispose` 同步清理
   // 消息订阅；对已经关掉的面板重复调用是空操作。
   state?.editorPanel?.dispose();
+  // 项目地图：abort 后台扫描。`build()` 每一步都检查 signal，abort 后它会在当前
+  // chunk 结束时退出并把已扫部分落盘（`service.ts` 的 try/finally），所以下次激活
+  // 能续建。这里不 await——停用路径只做同步清理。
+  state?.projectMap?.abort.abort();
   // hover 注册：主机制是它已进了 `context.subscriptions`（宿主停用时会逐项 dispose），
   // 这里再同步释放一次是**兜底**，理由有三：
   //   1. C-7 要求「撤销后悬停行为与未安装一致」。只有 subscriptions 一条路时，这条性质

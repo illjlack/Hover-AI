@@ -266,7 +266,7 @@ interface ControllerHarness {
   controller: {
     showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>;
     retry(layer: PanelLayer): Promise<void>;
-    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void;
+    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel'): void;
     dispose(): void;
   };
   posted: { type: string; payload?: unknown }[];

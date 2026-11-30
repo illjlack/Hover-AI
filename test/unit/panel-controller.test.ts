@@ -218,7 +218,7 @@ interface HarnessDeps {
 
 interface Harness {
   controller: Pick<Awaited<typeof panelPromise>['PanelController']['prototype'], 'showCodeAnalysis' | 'selectionChanged'> & {
-    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void;
+    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel'): void;
     showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>;
     retry(layer: PanelLayer): Promise<void>;
     dispose(): void;
@@ -463,35 +463,22 @@ test('缺陷2：视图重建后 ready 会补发内存中的符号与对话历史
   assert.equal((state['turns'] as unknown[] | undefined)?.length, 1, '对话历史必须还在');
 });
 
-test('左右视图共享讲解和请求，关闭主视图后仍更新左侧', async () => {
-  const pending = deferred<LayerState>();
-  const h = await setup({ requestLayer: async () => pending.promise });
-  const mirror = makeView();
-  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
+test('同一视图重复 resolve 不会重复挂载，也没有第二个可解析的 id', async () => {
+  const h = await setup();
+  // 早期版本另有一个镜像视图（`hoverAi-panel-left`）与主视图并行显示。现在只剩一个
+  // 视图，重复 resolve 必须被忽略——否则同一个 id 会挂着两份 attachment，每条消息
+  // 都推两遍、每份请求都被发两次。
+  const extra = makeView();
+  h.controller.resolveWebviewView(extra.view, {}, {}, 'hoverAi-panel');
   await h.controller.showSymbol(sym('shared'), { preserveFocus: true });
-  assert.equal(mirror.latestState(), undefined, '左侧独立等待 ready');
-  mirror.send({ type: 'ready' });
-  assert.deepEqual(mirror.latestState(), h.view.latestState());
-
-  const request = h.controller.retry('L0');
-  await flush();
-  assert.equal(h.layerCalls.length, 1, '两个视图只生成一次');
-  assert.deepEqual(mirror.latestState(), h.view.latestState());
-  h.view.dispose();
-  assert.equal(h.layerCalls[0]?.signal.aborted, false, '另一侧仍在显示请求');
-  pending.resolve({ kind: 'content', text: '同一份讲解', truncated: false });
-  await request;
-  assert.equal(layerOf(mirror.latestState(), 'L0')['text'], '同一份讲解');
-  await h.recreateView();
-  assert.deepEqual(h.view.latestState(), mirror.latestState());
+  assert.equal(extra.latestState(), undefined, '重复 resolve 的视图不应被挂载');
+  assert.ok(h.view.latestState() !== undefined, '已挂载的那个视图照常收到 state');
   h.controller.dispose();
 });
 
-test('选区追问跨视图去重，切换、停止和关闭时丢弃迟到的答案', async () => {
+test('选区追问：同一条消息重复投递只算一次，切换、停止和关闭时丢弃迟到的答案', async () => {
   const h = await setup();
-  const mirror = makeView();
-  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
-  mirror.send({ type: 'ready' });
+  const mirror = h.view;
   const calls: { signal: AbortSignal; result: Deferred<string> }[] = [];
   async function show(selection: string) {
     await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: selection }, [], async () => ({
@@ -524,7 +511,10 @@ test('选区追问跨视图去重，切换、停止和关闭时丢弃迟到的�
   mirror.send({ type: 'stop', analysisId: second });
   assert.equal(calls[1]?.signal.aborted, true);
   h.send(ask(second));
-  h.view.dispose();
+  // 第二个视图在早期版本里是并列的镜像；现在同一个 webview 可能把同一条消息送两次
+  // （例如重放），去重必须让它只产生一次请求。
+  mirror.send(ask(second));
+  assert.equal(calls.length, 3, '重复投递不得再发一次请求');
   assert.equal(calls[2]?.signal.aborted, false);
   calls[0]?.result.resolve('A 的迟到答案');
   calls[1]?.result.resolve('B 的已停止答案');

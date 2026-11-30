@@ -159,6 +159,12 @@ export interface CommandDeps {
    * 未注入时降级为状态栏一句人话，绝不静默。
    */
   gotoFuzzy?: () => Promise<void>;
+
+  /**
+   * 「问项目」的完整实现。与 `gotoFuzzy` 同一装配口径：令牌、配额、LLM 客户端
+   * 与项目地图服务都只有 `extension.ts` 拿得到。命令层只负责「有没有接上」。
+   */
+  askProject?: () => Promise<void>;
 }
 
 /** 里程碑标签。M6b 是笔记功能所在的分段（06 §3.3）；M7 是模糊跳转。 */
@@ -953,11 +959,12 @@ const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHa
  * M7 的命令 id。目前只有模糊跳转一条；写成联合类型是为了与 M3/M5 同一口径：
  * 漏写一条时由 `Record` 在编译期报错。
  */
-type M7CommandId = 'hoverAi.gotoFuzzy';
+type M7CommandId = 'hoverAi.gotoFuzzy' | 'hoverAi.askProject';
 
 /**
- * M7 的命令体。模糊跳转的全部逻辑在 `vscode/fuzzy.ts`，`extension.ts` 负责装配
- * 依赖（令牌、配额、LLM 客户端）；命令层只做「钩子有没有接上」的反馈。
+ * M7 的命令体。模糊跳转的全部逻辑在 `vscode/fuzzy.ts`，问项目的在
+ * `vscode/project-map.ts`；`extension.ts` 负责装配依赖（令牌、配额、LLM 客户端、
+ * 项目地图服务）；命令层只做「钩子有没有接上」的反馈。
  */
 const M7_HANDLERS: Readonly<Record<M7CommandId, (deps: CommandDeps) => CommandHandler>> = {
   'hoverAi.gotoFuzzy': (deps) => async () => {
@@ -968,6 +975,15 @@ const M7_HANDLERS: Readonly<Record<M7CommandId, (deps: CommandDeps) => CommandHa
     }
     deps.logger.info('command.gotoFuzzy', {});
     await deps.gotoFuzzy();
+  },
+  'hoverAi.askProject': (deps) => async () => {
+    if (deps.askProject === undefined) {
+      deps.logger.warn('command.askProject.no-hook', {});
+      deps.statusBar.set('offline', '问项目尚未接入');
+      return;
+    }
+    deps.logger.info('command.askProject', {});
+    await deps.askProject();
   },
 };
 
@@ -1001,6 +1017,7 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
   { id: 'hoverAi.searchNotes', title: '搜索笔记', milestone: 'M6b' },
   { id: 'hoverAi.exportNotes', title: '导出笔记', milestone: 'M6b' },
   { id: 'hoverAi.gotoFuzzy', title: '跳到相关定义…', milestone: 'M7', factory: M7_HANDLERS['hoverAi.gotoFuzzy'] },
+  { id: 'hoverAi.askProject', title: '问项目：从哪开始读', milestone: 'M7', factory: M7_HANDLERS['hoverAi.askProject'] },
 ];
 
 /**
