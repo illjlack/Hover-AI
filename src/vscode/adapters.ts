@@ -21,6 +21,8 @@ import type { PrevLayersStore } from '../core/deep-format.ts';
 import { createPrevLayersStore } from '../core/deep-format.ts';
 import { runFollowup } from '../core/followup.ts';
 import type { FollowupSymbolInput } from '../core/followup.ts';
+import type { AgentTooling } from '../core/agent/types.ts';
+import { createAgentTools } from './agent-tools.ts';
 // `FollowupTurn` 的定义在 prompt 层（`core/followup.ts` 只是 import 未转出），
 // 这里直接认它的唯一来源，不从执行器绕一层。
 import type { FollowupTurn } from '../core/prompt/followup.ts';
@@ -1179,16 +1181,36 @@ export function createFollowupRequester(
       if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
     }
 
-    // 记账点：`runFollowup` 内部还有三条「不碰网关」的早退（已取消 / 空问题 / 跑题），
-    // 它们也会被这一行记上一笔——严格说这三条并没有把请求发出去。取舍：`runFollowup`
-    // 是 core 的、签名固定（不在本次改动范围），而这里的位置无法提前知道那三条判定。
-    // 多记的方向是**少给额度**，对成本护栏是安全的一侧，与 `budget.ts` 清洗计数时
-    // 「宁可多算不可少算」的取向一致。若将来给 `runFollowup` 加一个记账回调，把这一行
-    // 移进它内部「网关调用」那一步即可，行为只会更精确。
-    deps.budget?.record('interactive');
+    // 记账点：单轮路径下 `runFollowup` 内部还有三条「不碰网关」的早退（已取消 / 空问题 /
+    // 跑题），它们也会被这一行记上一笔——严格说这三条并没有把请求发出去。
+    //
+    // 开了追问工具后，**额度判定与记账都改到循环里每轮一次**（`agent.beforeCall`）：
+    // 一次追问可能是 1–5 次真实网关调用，只在入口记一笔会少记中间轮次；更糟的是，
+    // 只在入口 `check` 一次意味着「前几轮把额度用光、后面照发」——护栏对最贵的入口
+    // 形同虚设。`beforeCall` 里做与单轮路径逐字相同的 check + record，循环收到
+    // `BudgetExhaustedError` 就收口，中文消息（点名配置项与重置时间）原样给用户。
+    // 此时入口这一行必须跳过，否则第一轮会被记两次。判定用与建造 toolkit 同一个
+    // `followupTools` 快照值，两处不会漂移。
+    const followupTools = snapshot.followupTools;
+
+    const agent: AgentTooling | undefined = followupTools
+      ? {
+        ...createAgentTools({ syntax: deps.syntax }),
+        ...(deps.budget !== undefined
+          ? {
+            beforeCall: () => {
+              const verdict = deps.budget!.check('interactive');
+              if (!verdict.allowed) throw new BudgetExhaustedError(verdict);
+              deps.budget!.record('interactive');
+            },
+          }
+          : {}),
+      }
+      : undefined;
+    if (agent === undefined) deps.budget?.record('interactive');
 
     const result = await run(
-      { symbol: symbolInput, question, history: turns, signal },
+      { symbol: symbolInput, question, history: turns, signal, ...(agent !== undefined ? { agent } : {}) },
       {
         complete: (options) => (deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token)).complete(options),
         systemPrefix: buildExplainSystem(projectProfileFor(ref)),

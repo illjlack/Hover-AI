@@ -251,7 +251,15 @@ export async function findCallRelationshipsAt(
   };
 }
 
-async function definitionsAt(uri: vscode.Uri, position: vscode.Position): Promise<CallLocation[]> {
+/**
+ * 某个位置上语言服务给出的定义位置。
+ *
+ * 导出是因为追问的工具（`agent-tools.ts` 的 `find_definition`）要复用**同一条**
+ * 定义查询：两处各写一次 `executeDefinitionProvider` 只会在参数形态（`Location`
+ * 与 `LocationLink`）上慢慢分叉。本函数只做形状归一，不校验是否落在工作区内——
+ * 那是调用方的事（`crossFileSelectionDefinitions` 与工具执行器各有自己的边界）。
+ */
+export async function definitionsAt(uri: vscode.Uri, position: vscode.Position): Promise<CallLocation[]> {
   const results = await vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>(
     'vscode.executeDefinitionProvider', uri, position,
   );
