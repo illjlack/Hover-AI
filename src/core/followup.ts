@@ -64,6 +64,9 @@ import {
 } from './prompt/followup.ts';
 import type { FollowupSymbolBlock, FollowupTurn } from './prompt/followup.ts';
 import { sanitizeModelText } from './render.ts';
+import { cleanSessionAnswer, requestSessionAnswer } from './followup-session.ts';
+import { runAgentLoop } from './agent/loop.ts';
+import type { AgentTooling } from './agent/types.ts';
 
 /**
  * 再导出回答字数上限：接线方与测试只需要认识执行器一个模块，不必再记住
@@ -123,6 +126,15 @@ export interface FollowupInput {
   history: readonly FollowupTurn[];
   /** 用户点「停止」或面板超时都会 abort 这个 signal。 */
   signal?: AbortSignal;
+  /**
+   * 可选的「主动查资料」配置（agent 循环）。**缺省即改造前的单轮追问**：一次请求、
+   * 一次解析，行为逐字节不变。
+   *
+   * 传入时，前面的取消 / 空问题 / 跑题三道早退照旧（它们不花网关调用），通过之后
+   * 改走 `runAgentLoop`：模型每轮可以请求一个工具，扩展执行后回填，直到给出答案。
+   * 工具清单与执行器来自 `src/vscode/agent-tools.ts`，`core` 只认形状。
+   */
+  agent?: AgentTooling;
 }
 
 /**
@@ -213,7 +225,7 @@ export const FOLLOWUP_TRUNCATION_NOTE = '（回答过长，已截断）';
 /**
  * 追问回答文本的清洗白名单：**空集**。
  *
- * hover 卡片需要 6 条 `hoverAi.*` 命令（`render.ts` 的 `ALLOWED_COMMANDS`），
+ * hover 卡片需要 `hoverAi.*` 命令（`render.ts` 的 `ALLOWED_COMMANDS`，条数以那里为唯一来源），
  * 因为卡片本身要提供「深入 / 关系 / 提问」入口。追问回答是一段纯说明，它
  * **不该**携带任何可点击命令：模型不该知道这些命令名，读者也不需要从一句
  * 回答里点开面板的另一个功能。传空集意味着 `sanitizeModelText` 会把所有
@@ -291,26 +303,18 @@ function offTopicAnswer(symbol: FollowupSymbolInput): string {
 /**
  * 把回答压到 `FOLLOWUP_ANSWER_CHAR_LIMIT` 以内，超了补中文省略提示。
  *
- * 三个细节都有原因：
- * 1. **按码点切**（`Array.from`）而不是 `.slice`：`.slice` 按 UTF-16 码元切，
- *    切在代理对中间会产出半个字符；追问回答里可能出现扩展区汉字（`04` 的符号名
- *    就可能含生僻字），按码点切是唯一不会切坏字符的方式。
- * 2. **提示计入上限**：`budget = 上限 - 提示长度`，再拼提示。这样面板拿到的
- *    整段文本（正文 + 提示）真的 ≤ 300，而不是「正文 300 + 提示 10」。
- * 3. **`forceTruncate`**：`parseLayerOutput` 已经在 300 处截过一刀并补了 `…`，
- *    此时文本长度恰好等于上限，单看长度会误以为「没截」。`truncatedFields`
- *    包含 `answer` 时必须强制走截断分支，省略提示才不会丢。
- *
- * 截断发生在**清洗之后**：HTML 转义会把 `<b>` 变成 `&lt;b&gt;`（长度变长），
- * 先清洗再计量，最终长度才是真实的。
+ * 算法本身已搬进 `followup-session.ts` 的 `cleanSessionAnswer`（两条追问路径共用
+ * 「清洗 + 按码点截断 + 提示计入上限」这一段）；本函数只保留原签名与原来的参数，
+ * 让调用方与测试引用的常量不变。三个细节（按码点切 / 提示计入上限 / 强制截断）
+ * 的完整说明见 session 文件里 `cleanSessionAnswer` 的注释。
  */
 function clampAnswer(text: string, forceTruncate: boolean): string {
-  const chars = Array.from(text);
-  if (!forceTruncate && chars.length <= FOLLOWUP_ANSWER_CHAR_LIMIT) {
-    return text;
-  }
-  const budget = Math.max(0, FOLLOWUP_ANSWER_CHAR_LIMIT - Array.from(FOLLOWUP_TRUNCATION_NOTE).length);
-  return chars.slice(0, budget).join('') + FOLLOWUP_TRUNCATION_NOTE;
+  return cleanSessionAnswer(text, {
+    allowedCommands: NO_ALLOWED_COMMANDS,
+    charLimit: FOLLOWUP_ANSWER_CHAR_LIMIT,
+    truncationNote: FOLLOWUP_TRUNCATION_NOTE,
+    forceTruncate,
+  });
 }
 
 /**
@@ -424,25 +428,61 @@ export async function runFollowup(
     });
 
     // ── 4. 网关调用 ───────────────────────────────────────────────────
-    const llmStart = nowMs();
-    let completion: CompletionResult;
-    try {
-      completion = await deps.complete({
-        messages: [
-          { role: 'system', content: prompt.system },
-          { role: 'user', content: prompt.user },
-        ],
-        // 按层注入 max_tokens（`01` §2.0）：L4 = 365，再被 config.maxOutputTokens 封顶。
-        layerId: 'L4',
-        jsonMode: true,
-        // `exactOptionalPropertyTypes: false` 下直接传 undefined 也合法，但按
-        // `explain.ts` 的写法条件展开，保证「没 signal」时对象里没有这个键。
-        ...(signal !== undefined ? { signal } : {}),
+    //
+    // 有 `agent` 时通过 session 的钩子改走循环：每轮模型可以要一个工具，扩展执行
+    // 后回填。钩子返回结果就接管本次追问；返回 `undefined` 时 session 照常发单轮
+    // 请求（本路径恒返回结果，所以那条路只在没传 `agent` 时走到）。循环自带取消 /
+    // 网关错误 / 坏格式的收口（见 `agent/loop.ts` 文件头）。
+    const agentHook = input.agent === undefined ? undefined : async (
+      { system, user, signal: hookedSignal }: { system: string; user: string; signal: AbortSignal },
+    ) => {
+      const agentResult = await runAgentLoop(
+        { system, user, signal: hookedSignal },
+        {
+          complete: deps.complete,
+          execute: input.agent!.execute,
+          tools: input.agent!.tools,
+          logger: deps.logger,
+          modelName: deps.config.model,
+          layerId: 'L4',
+          // 每轮都是一次真实网关调用，记账由接线方按次记（不能只在入口记一笔）。
+          ...(input.agent!.beforeCall !== undefined ? { beforeCall: input.agent!.beforeCall } : {}),
+          ...(input.agent!.maxRounds !== undefined ? { maxRounds: input.agent!.maxRounds } : {}),
+          ...(input.agent!.maxToolChars !== undefined ? { maxToolChars: input.agent!.maxToolChars } : {}),
+        },
+      );
+      log(deps, 'info', 'followup.agent', {
+        symbolId: symbolBlock.symbolId,
+        kind: agentResult.kind,
+        ...(agentResult.kind === 'ok' ? { toolCalls: agentResult.toolCalls } : {}),
       });
-    } catch (err) {
-      logCallFailure(deps, input, err, nowMs() - llmStart);
-      return { kind: 'failed', message: failureMessage(err, signal) };
+      return agentResult;
+    };
+
+    const llmStart = nowMs();
+    const outcome = await requestSessionAnswer({
+      system: prompt.system,
+      user: prompt.user,
+      // 按层注入 max_tokens（`01` §2.0）：L4 = 365，再被 config.maxOutputTokens 封顶。
+      layerId: 'L4',
+      jsonMode: true,
+      // `exactOptionalPropertyTypes` 开着，按 `explain.ts` 的写法条件展开，
+      // 保证「没 signal」时对象里没有这个键。
+      ...(signal !== undefined ? { signal } : {}),
+    }, {
+      complete: deps.complete,
+      ...(agentHook !== undefined ? { agent: agentHook } : {}),
+    });
+    if (outcome.kind === 'failed') {
+      // 失败归一（中文文案）与原始错误都在 session 里；日志仍记原始错误，用户只看到中文。
+      logCallFailure(deps, input, outcome.failure.error, nowMs() - llmStart);
+      return { kind: 'failed', message: outcome.failure.message };
     }
+    if (outcome.kind === 'agent') {
+      // 钩子接管时已产出最终回答；与普通成功路径同样走清洗 + 截断，保持输出口径一致。
+      return { kind: 'ok', answer: clampAnswer(outcome.answer, false) };
+    }
+    const completion = outcome.completion;
 
     // ── 5. 解析（`01` §5.1 的 L4 字段：只有一个非空 `answer`）───────────
     let parsed: ReturnType<typeof parseLayerOutput>;
