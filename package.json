@@ -27,6 +27,7 @@
       { "command": "hoverAi.explainSelection", "title": "解释选中代码", "category": "Hover AI" },
       { "command": "hoverAi.explainSelectionHistory", "title": "解释这次提交的改动", "category": "Hover AI" },
       { "command": "hoverAi.openPanel", "title": "打开讲解面板", "category": "Hover AI" },
+      { "command": "hoverAi.openEditorPanel", "title": "在编辑器区打开讲解", "category": "Hover AI" },
       { "command": "hoverAi.setToken", "title": "设置网关令牌", "category": "Hover AI" },
       { "command": "hoverAi.configureConnection", "title": "配置 AI 连接", "category": "Hover AI" },
       { "command": "hoverAi.selectOpenAiModel", "title": "选择 OpenAI 模型", "category": "Hover AI" },
@@ -44,7 +45,8 @@
       { "command": "hoverAi.retryThis", "title": "重试上一次解释", "category": "Hover AI" },
       { "command": "hoverAi.editNote", "title": "编辑笔记", "category": "Hover AI" },
       { "command": "hoverAi.searchNotes", "title": "搜索笔记", "category": "Hover AI" },
-      { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" }
+      { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" },
+      { "command": "hoverAi.gotoFuzzy", "title": "跳到相关定义…", "category": "Hover AI" }
     ],
     "menus": {
       "commandPalette": [
@@ -59,6 +61,7 @@
         { "command": "hoverAi.warmFile", "when": "false" },
         { "command": "hoverAi.warmFolder", "when": "false" },
         { "command": "hoverAi.rebuildIndex", "when": "false" },
+        { "command": "hoverAi.openEditorPanel", "when": "false" },
         { "command": "hoverAi.explainDeeper", "when": "false" },
         { "command": "hoverAi.showRelations", "when": "false" },
         { "command": "hoverAi.askAbout", "when": "false" },
@@ -142,6 +145,11 @@
           "type": "boolean",
           "default": true,
           "description": "在普通 C/C++ 编辑器中选中代码时，自动将选区和相关源码片段发送给当前配置的 AI 服务，并在 Hover AI 侧栏显示讲解。"
+        },
+        "hoverAi.followupTools": {
+          "type": "boolean",
+          "default": true,
+          "description": "追问时允许 AI 主动查资料（读文件、查定义、查调用者、列符号），一轮追问可能产生多次网关请求。关闭后回到单轮追问：只依据已经提供的材料作答，不再读取工作区内的其它代码。"
         },
         "hoverAi.enabledLanguages": {
           "type": "array",
@@ -233,7 +241,12 @@
           "default": 0,
           "minimum": 0,
           "maximum": 30,
-          "description": "悬停卡片最大行数。0 表示按编辑器字号自动计算（03 §7.2 的公式，14px 约 10 行 / 18px 约 8 行）；正数表示显式上限，改小会提前砍掉 why 等字段、把更多内容推到侧边栏。"
+          "description": "悬停卡片最大行数。0 表示按编辑器字号自动计算（03 §7.2 的公式，14px 约 10 行 / 18px 约 8 行）；正数表示显式上限，改小会提前砍掉 why 等字段、把更多内容推到侧边栏。仅在关闭「极简悬停」时生效。"
+        },
+        "hoverAi.hoverCompact": {
+          "type": "boolean",
+          "default": true,
+          "description": "悬停卡片使用极简形态：只显示符号名与种类、一句话结论、定义位置和一条「展开」链接，点「展开」进入分级视图。关闭后回到完整版（L0 + L1 + 术语脚注 + 多条命令链接），并重新受「悬停卡片最大行数」约束。"
         },
         "hoverAi.prefetchDelayMs": {
           "type": "number",
