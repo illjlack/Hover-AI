@@ -141,6 +141,7 @@ const EXPECTED_COMMAND_IDS: readonly string[] = [
   'hoverAi.explainSelection',
   'hoverAi.explainSelectionHistory',
   'hoverAi.openPanel',
+  'hoverAi.openEditorPanel',
   'hoverAi.setToken',
   'hoverAi.configureConnection',
   'hoverAi.selectOpenAiModel',
@@ -159,6 +160,7 @@ const EXPECTED_COMMAND_IDS: readonly string[] = [
   'hoverAi.editNote',
   'hoverAi.searchNotes',
   'hoverAi.exportNotes',
+  'hoverAi.gotoFuzzy',
 ];
 
 /**
@@ -168,6 +170,7 @@ const EXPECTED_PROPERTY_KEYS: readonly string[] = [
   'hoverAi.projectProfile',
   'hoverAi.enabled',
   'hoverAi.autoExplainSelection',
+  'hoverAi.followupTools',
   'hoverAi.enabledLanguages',
   'hoverAi.provider',
   'hoverAi.openAiModel',
@@ -180,6 +183,7 @@ const EXPECTED_PROPERTY_KEYS: readonly string[] = [
   'hoverAi.hoverDelayMs',
   'hoverAi.hardTimeoutMs',
   'hoverAi.hoverMaxLines',
+  'hoverAi.hoverCompact',
   'hoverAi.prefetchDelayMs',
   'hoverAi.dailyCallLimit',
   'hoverAi.monthlyCallLimit',

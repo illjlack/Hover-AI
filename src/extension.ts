@@ -49,8 +49,10 @@ import { captureSelectionAnalysis, codeSelectionKey, historySource, isCpp, isDif
 import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
 import { readSelectionHistory } from './vscode/selection-history.ts';
 import { crossFileSelectionDefinitions, findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition } from './vscode/call-hierarchy.ts';
+import { createAgentTools } from './vscode/agent-tools.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
+import { gotoFuzzy } from './vscode/fuzzy.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './vscode/config.ts';
 import {
@@ -64,6 +66,8 @@ import type { PersistLookup } from './vscode/persist-cache.ts';
 import { createHoverProvider, hoverSelector } from './vscode/hover.ts';
 import type { HoverProviderHandle } from './vscode/hover.ts';
 import { PanelController, PANEL_MIRROR_VIEW_TYPE, PANEL_VIEW_TYPE } from './vscode/panel.ts';
+import type { PanelDeps } from './vscode/panel.ts';
+import { EditorPanelController } from './vscode/editor-panel.ts';
 import { createStatusBar } from './vscode/statusbar.ts';
 import type { HoverAiStatus, StatusBar } from './vscode/statusbar.ts';
 import type { GatewayState, HoverCached } from './core/hover-state.ts';
@@ -133,6 +137,26 @@ interface ExtensionState {
    * 而控制器还需要 `dispose()` 清在途请求，两者分开置 null 才不会漏释放。
    */
   panelRegistration: vscode.Disposable | null;
+  /**
+   * 编辑器区面板控制器（`src/vscode/editor-panel.ts` 的 `EditorPanelController`）。
+   *
+   * **懒建**：用户第一次点「在编辑器区打开讲解」才构造。理由有三——
+   * 1. 假宿主（`extension-host.test.ts` 的 `activate` 用例）没有
+   *    `window.createWebviewPanel` / `ViewColumn`，激活路径不碰它们就不会炸；
+   * 2. 编辑器面板是可选入口，绝大多数会话从不打开它，提前构造只是多一份状态与
+   *    一份 explainer 依赖（explainer 本身是共享的，但控制器对象与它的在途表不是）；
+   * 3. 与 `panel` 同生命周期：`enabled` 关闭 / `deactivate` 时一起 `dispose()` 并置 null。
+   */
+  editorPanel: EditorPanelController | null;
+  /**
+   * 侧栏面板控制器用的同一份依赖。编辑器的懒建需要它（`EditorPanelController` 的构造
+   * 入参与侧栏逐项相同，只是 `mode: 'editor'` 由子类自己补）。
+   *
+   * 为什么不把 `PanelDeps` 塞给命令层：那会把「请求编排在哪个控制器上」泄漏给
+   * `vscode/commands.ts` 的窄钩子接口，命令层只该看到 `(symbol) => Promise<void>`。
+   * 存在扩展级状态里，`unregisterPanel` 与 `editorPanel` 一起置 null。
+   */
+  panelDeps: PanelDeps | null;
   /** 网关探测的取消句柄；`deactivate` 时 abort。M3 只有这一个在途请求。 */
   probeAbort: AbortController | null;
   /** 最近一次配置快照的 clamp 提示；状态栏重绘时要把它带上，不能只在变更那一次显示。 */
@@ -457,7 +481,11 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
   });
 
   const syntax = () => profileSyntaxOf(stateRef, deps.extensionPath, deps.logger);
-  const panel = new PanelController({
+  // 抽成具名常量而不是内联给构造函数：编辑器面板控制器（`EditorPanelController`）
+  // 是**另一份**状态与另一份在途请求表，但请求/定位/复制/提示这些副作用完全相同。
+  // 同一组依赖交给两个控制器，才不会出现「侧栏的 L2 走 explainDeep、编辑器区的 L2
+  // 走了别的路径」这种漂移。
+  const panelDeps: PanelDeps = {
     findCalls: (symbol, signal) => findCallRelationships(symbol, syntax, signal),
     revealCall: (location, signal) => revealCallLocation(location, syntax, signal),
     requestLayer: async (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal): Promise<LayerState> => {
@@ -535,9 +563,11 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // **不传 panelTimeoutMs**：用 `PanelController` 的默认 8000ms（05 §M5 的 U14），
     // 不是 hover 的 hardTimeoutMs=2500。
     extensionUri: deps.extensionUri,
-  });
+  };
 
+  const panel = new PanelController(panelDeps);
   stateRef.panel = panel;
+  stateRef.panelDeps = panelDeps;
   const primaryRegistration = vscode.window.registerWebviewViewProvider(
     PANEL_VIEW_TYPE,
     panel,
@@ -559,9 +589,16 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
 
 /** 撤销面板：先 `dispose()` 控制器（abort 在途请求），再释放注册，最后置 null。 */
 function unregisterPanel(stateRef: ExtensionState, logger: Logger): void {
-  if (stateRef.panelRegistration === null && stateRef.panel === null) return;
+  if (stateRef.panelRegistration === null && stateRef.panel === null && stateRef.editorPanel === null) return;
   stateRef.panel?.dispose();
   stateRef.panel = null;
+  stateRef.panelDeps = null;
+  // 编辑器面板控制器与侧栏同生命周期：`hoverAi.enabled` 关掉时它也必须停（否则
+  // 关掉开关后编辑器区仍能发网关请求，与「撤销后行为等同未安装」相悖）。
+  // `dispose()` 会关掉它持有的 `WebviewPanel`（父类 `editorPanelHandle`），
+  // 面板的 `onDidDispose` 随后同步清理消息订阅，无残留监听。
+  stateRef.editorPanel?.dispose();
+  stateRef.editorPanel = null;
   stateRef.panelRegistration?.dispose();
   stateRef.panelRegistration = null;
   logger.info('panel.unregistered', { reason: 'disabled' });
@@ -737,6 +774,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     sharedMemory: createMemoryLru<HoverCached>({ capacity: 500 }),
     panel: null,
     panelRegistration: null,
+    editorPanel: null,
+    panelDeps: null,
     probeAbort: null,
     notices: snapshot.notices,
     lastStatus: 'starting',
@@ -997,6 +1036,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
     await fn(panel);
   };
+
+  /**
+   * 懒建编辑器面板控制器并执行动作。
+   *
+   * 为什么不在 `registerPanel` 里一并构造：见 `ExtensionState.editorPanel` 的三条理由，
+   * 最硬的一条是假宿主没有 `createWebviewPanel`——激活路径一旦碰它就整体炸掉，
+   * 而编辑器面板本身要到用户第一次点命令/链接时才需要。
+   *
+   * 依赖来自 `stateRef.panel` 的同一份接线：`registerPanel` 把 `PanelDeps` 存进
+   * `stateRef.panel` 之后没有别的出口能拿到它，所以这里用 `PanelController` 不暴露
+   * 的替代方案——在 `registerPanel` 里把 deps 挂到一个扩展级字段上。
+   */
+  const withEditorPanel = async (fn: (panel: EditorPanelController) => Promise<void>): Promise<void> => {
+    const deps = stateRef.panelDeps;
+    if (deps === null) {
+      logger.warn('command.editorPanel.unavailable', { reason: 'disabled' });
+      statusBar.set('offline', '面板未启用：请确认 hoverAi.enabled');
+      return;
+    }
+    stateRef.editorPanel ??= new EditorPanelController(deps);
+    await fn(stateRef.editorPanel);
+  };
   const runCodeAnalysis = async <T>(
     signal: AbortSignal,
     run: (complete: LlmClient['complete']) => Promise<T>,
@@ -1083,7 +1144,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         },
         ask: (explanation, question, turns, signal) => {
           if (definitions.some(({ document, version }) => document.version !== version)) throw new Error('关联源码已变更，请重新选择要解释的代码。');
-          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(input, explanation, question, turns, complete, signal));
+          // 追问工具（读文件 / 查定义 / 查调用者 / 列符号）：开关来自当前配置快照。
+          // **不传 `beforeCall`**：`runCodeAnalysis` 包装的 `complete` 已经对每次真实
+          // 请求判一次额度、记一笔（循环每轮都调它），再传一次会重复记账——这条路径
+          // 的护栏本来就是逐请求生效的。
+          const agent = stateRef.config.followupTools
+            ? createAgentTools({ syntax })
+            : undefined;
+          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(
+            input, explanation, question, turns, complete, signal, agent,
+          ));
         },
         navigate: async (line) => {
           const document = await vscode.workspace.openTextDocument(captured.uri);
@@ -1177,6 +1247,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       },
       settleStatus: () => refreshStatus(stateRef, statusBar, stateRef.lastStatus),
       diagnose: runDiagnose,
+      // 模糊跳转：候选收集 / QuickPick 全在 `vscode/fuzzy.ts`，这里只装配三样扩展级
+      // 依赖——令牌读取器、配额护栏、LLM 客户端工厂。短查询根本不调用
+      // `createComplete`，所以没配 AI 连接时命令仍能本地跳转；长句查询才需要模型，
+      // 拿不到令牌时 `createComplete` 返回 null，主流程自行降级并给中文提示。
+      gotoFuzzy: async () => {
+        await gotoFuzzy({
+          logger,
+          statusBar,
+          budget: stateRef.budget.guard,
+          createComplete: async () => {
+            const snapshot = stateRef.config;
+            const token = await getToken(snapshot);
+            if (token === null) return null;
+            return (options) => createClient(snapshot, token).complete(options);
+          },
+        });
+      },
       // 打开面板只看不抢焦点，并自动拉全四层。**面板的 L0/L1 会先命中共享内存 LRU**：
       // 该镜像就是 `stateRef.sharedMemory`（`:680` 创建，容量 500，与悬停同一实例），
       // 由 `createPanelExplainer({ memory: stateRef.sharedMemory })`（`:427`）交给
@@ -1233,6 +1320,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             logger.warn('command.openPanel.layerFailed', { layer: 'L3', error: errorMessage(err) });
           });
         }),
+      // 编辑器区面板：同一符号只开一个面板、切符号复用并刷新；打开时只请求 L0/L1，
+      // L2/L3 由顶部 L1/L2/L3 分级条按需触发（见 `EditorPanelController.showSymbol`）。
+      openEditorPanel: (symbol) =>
+        withEditorPanel((panel) => panel.showSymbol(symbol, { preserveFocus: true })),
       explainDeeper: (symbol) =>
         withPanel((panel) =>
           panel.showSymbol(symbol, { preserveFocus: false, autoLayer: 'L2' }),
@@ -1264,7 +1355,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     logger.info('config.changed', { enabled: next.enabled, notices: next.notices.length });
     const connectionChanged = previous.runtime.provider !== next.runtime.provider || previous.baseUrl !== next.baseUrl
       || previous.model !== next.model || previous.authMode !== next.authMode;
-    if (connectionChanged) stateRef.panel?.invalidateExplanation();
+    // 连接换了，旧连接的结论（含成本/模型的解释）不再可信：侧栏与编辑器区两块
+    // 承载都要作废。编辑器面板没打开时 `editorPanel` 是 null，这里是空操作。
+    if (connectionChanged) {
+      stateRef.panel?.invalidateExplanation();
+      stateRef.editorPanel?.invalidateExplanation();
+    }
 
     // 只有「开关」或「语言列表」变了才需要动 provider 注册。`editor.fontSize` 也会
     // 触发这里（它影响 hoverMaxLines，但那条在悬停时按配置现算），不动注册。
@@ -1308,7 +1404,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
   const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('hoverAi') || event.affectsConfiguration('editor.fontSize')) {
-      if (event.affectsConfiguration('hoverAi.projectProfile')) stateRef.panel?.invalidateExplanation();
+      if (event.affectsConfiguration('hoverAi.projectProfile')) {
+        stateRef.panel?.invalidateExplanation();
+        stateRef.editorPanel?.invalidateExplanation();
+      }
       if (event.affectsConfiguration('hoverAi.openAiModel')) {
         const selection = selectedModel();
         if (selection !== undefined && readOpenAiModel(vscode.workspace.getConfiguration('hoverAi')) !== selection.userSetting) {
@@ -1328,6 +1427,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         stateRef.panel?.invalidateCodeAnalysis(uri);
         stateRef.panel?.invalidateExplanation(uri);
         stateRef.panel?.invalidateCallLocations(uri);
+        // 编辑器区面板是另一份状态：不通知它，源码改了之后它仍显示旧解释，还把
+        // 「重新解释」的提示留给用户自己去猜。`editorPanel` 为 null 时是空操作。
+        stateRef.editorPanel?.invalidateCodeAnalysis(uri);
+        stateRef.editorPanel?.invalidateExplanation(uri);
+        stateRef.editorPanel?.invalidateCallLocations(uri);
       }
     }));
   }
@@ -1403,6 +1507,11 @@ export function deactivate(): void {
   // 面板：同步 `dispose()`（abort 全部在途请求、关忙闲计时器）。注册本身的释放由
   // `context.subscriptions` 负责，这里只清控制器持有的在途请求，不做任何异步写入。
   state?.panel?.dispose();
+  // 编辑器区面板是另一份控制器、且**不在** `context.subscriptions` 里（它是命令路径
+  // 懒建的），不在这里显式收掉，扩展停用后编辑器区会留一块仍能发消息、且在途请求
+  // 没人 abort 的 `WebviewPanel`。`dispose()` 会关面板句柄，`onDidDispose` 同步清理
+  // 消息订阅；对已经关掉的面板重复调用是空操作。
+  state?.editorPanel?.dispose();
   // hover 注册：主机制是它已进了 `context.subscriptions`（宿主停用时会逐项 dispose），
   // 这里再同步释放一次是**兜底**，理由有三：
   //   1. C-7 要求「撤销后悬停行为与未安装一致」。只有 subscriptions 一条路时，这条性质
