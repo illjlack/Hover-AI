@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "为 C/C++ 提供悬停讲解、侧栏追问和调用关系，支持 OpenAI 与内网网关",
-  "version": "0.3.26",
+  "version": "0.3.29",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
