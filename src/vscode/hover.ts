@@ -17,7 +17,7 @@ import {
   createAnchorLru, createInteractionGate, resolveContentHover, shouldAbortOnCancel,
   symbolFactsMarkdown, type AnchorLru, type HoverCached,
 } from '../core/hover-state.ts';
-import { ALLOWED_COMMANDS, renderHoverModel } from '../core/render.ts';
+import { ALLOWED_COMMANDS, renderHoverCompact, renderHoverModel } from '../core/render.ts';
 import type { Logger } from '../core/log.ts';
 import {
   createAnchorCache, createCoreDeps, definitionUriOf, documentRevisionOf, editorFontSize, explanationRef, hoverFromLines, rememberAnchor,
@@ -76,6 +76,17 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
   // 符号块：不 await 任何 IO，只陈述恒定事实，绝无「正在解释/加载中」（03 §2.3）。
   const symbolProvider: vscode.HoverProvider = {
     provideHover(document, position) {
+      // 极简模式下**让位**：VS Code 对同一位置的多个 HoverProvider 是累加语义
+      // （03 §2.3），符号块的三行（标题 / 种类·位置 / 定位到本行+F12 提示）会和
+      // 极简卡的三行叠成六行，标题与位置各重复一遍——那就不是「默认 3 行」了。
+      //
+      // 让位是安全的：极简卡自带标题、种类与定义位置，并且「展开」链接携带完整符号
+      // 身份，展开后什么都不会少。唯一丢失的是第三行的「F12 转到定义」提示，那属于
+      // 进阶用法，完整版（关掉 `hoverAi.hoverCompact`）里仍然保留。
+      //
+      // `coreDeps === null` 时不让位：那时内容块永远返回 undefined（`:94`），让位会让
+      // 悬停变成空白，比重复更糟。
+      if (coreDeps !== null && deps.getConfig().hoverCompact) return undefined;
       const built = anchorCache.at(document, position);
       if (built === null) return undefined;
       rememberAnchor(anchors, document, position, built.anchor, built.ref);
@@ -109,7 +120,13 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
         maxLines: computeHoverMaxLines(snapshot.hoverMaxLines, editorFontSize()),
         maxWidthPx: HOVER_MAX_WIDTH_PX,
       };
-      return hoverFromLines(renderHoverModel(result.vm, opt), built.anchor.wordRange, ALLOWED_COMMANDS);
+      // 极简形态是默认（`hoverAi.hoverCompact`，默认 true）：它自带 3 行硬上限，与
+      // `hoverMaxLines`（6–14 行）是两套预算，所以不把 `opt` 传进去。关掉开关时
+      // 逐字节回到完整版，`hoverMaxLines` 照旧生效。
+      const lines = snapshot.hoverCompact
+        ? renderHoverCompact(result.vm, { allowedCommands: ALLOWED_COMMANDS })
+        : renderHoverModel(result.vm, opt);
+      return hoverFromLines(lines, built.anchor.wordRange, ALLOWED_COMMANDS);
     },
   };
 

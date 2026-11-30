@@ -533,6 +533,7 @@ test('ALLOWED_COMMANDS：只放行指定的 Hover AI 命令', () => {
     'hoverAi.askAbout',
     'hoverAi.configureConnection',
     'hoverAi.explainDeeper',
+    'hoverAi.openEditorPanel',
     'hoverAi.openPanel',
     'hoverAi.retryThis',
     'hoverAi.setToken',

@@ -105,15 +105,24 @@ export function isLowConfidence(confidence: 'high' | 'low' | null | undefined): 
 }
 
 /**
- * hover 卡片内允许的 command 链接白名单（`03` §3.3，**恰好 6 条，不多不少**）。
+ * hover 卡片内允许的 command 链接白名单（`03` §3.3 的 6 条 + 编辑器区面板入口）。
  *
- * 它只控制 `MarkdownString.isTrusted.enabledCommands`，与命令面板里的 18 条命令总数
+ * 只增不减地列**我们自己的**命令，具体条数由 `test/unit/render.test.ts` 与
+ * `test/unit/hover-compact.test.ts` 的逐条断言锁住（那里才是「有没有多放行」的判据）。
+ * 它只控制 `MarkdownString.isTrusted.enabledCommands`，与命令面板里的命令总数
  * 是两个口径，不要互相校验。`vscode.open` / `workbench.*` / `editor.*` 一律不放：
  * 模型输出里的链接虽然会被 `sanitizeModelText` 清洗，但清洗是「尽力而为」，
  * 权限闸门不能建立在上游一定干净这个假设上。
+ *
+ * `hoverAi.openEditorPanel`（极简卡片的「展开」）由另一条线注册。**它还没注册时也
+ * 必须留在白名单里**：白名单是「允许被点击」的上限，不是「一定存在」的清单；命令
+ * 不存在时 VS Code 只会提示命令未找到，不会执行任何危险动作。真正的优雅降级在
+ * `renderHoverCompact` 里按「命令是否在白名单」决定渲染成链接还是纯文本，覆盖的是
+ * 白名单被收窄（或未来拆分白名单）的情形。
  */
 export const ALLOWED_COMMANDS: readonly string[] = Object.freeze([
   'hoverAi.openPanel', // 打开侧边栏并定位到这个符号
+  'hoverAi.openEditorPanel', // 在编辑器区（Beside）打开讲解，带 L1/L2/L3 分级切换（极简卡的「展开」）
   'hoverAi.explainDeeper', // L2：在面板里请求「深入解释」
   'hoverAi.showRelations', // L3：在面板里请求「调用关系」
   'hoverAi.askAbout', // 打开面板并把光标放到输入框
@@ -125,17 +134,27 @@ export const ALLOWED_COMMANDS: readonly string[] = Object.freeze([
 /**
  * 压缩状态下的 2 字短标签（`01` §5.2 砍序第 4 步：压成「深入」「关系」「提问」）。
  *
- * 文档点名的三个是**举例不是穷举**：六条白名单命令都可能出现在链接行里，缺标签
- * 会让压缩态渲染出长文案、反而更占行，所以六个都给 2 字标签（`面板` / `令牌` /
- * `重试` 是按同一口径补的）。白名单外的命令不会走到这里，`shortenLabel` 另留了
- * 取标签前两字的兜底——白名单外的命令本不该被渲染成链接，这里只是不让渲染层抛错。
+ * 文档点名的三个是**举例不是穷举**：白名单里每条命令都可能出现在链接行里，缺标签
+ * 会让压缩态渲染出长文案、反而更占行，所以每条都给 2 字标签（`面板` / `编辑` /
+ * `令牌` / `连接` / `重试` 按同一口径补的）。白名单外的命令不会走到这里，
+ * `shortenLabel` 另留了取标签前两字的兜底——白名单外的命令本不该被渲染成链接，
+ * 这里只是不让渲染层抛错。
+ *
+ * 与 `ALLOWED_COMMANDS` 必须**同增同减**：白名单加一条命令而这里漏了标签，窄窗口
+ * 压缩时那条链接会按 `shortenLabel` 取标签前两字，长度不可预期、把链接行顶成多行。
+ * 白名单本身的条数与内容由 `test/unit/render.test.ts` 与 `hover-compact.test.ts`
+ * 逐条钉住。
  */
 const SHORT_LABELS: Readonly<Record<string, string>> = Object.freeze({
   'hoverAi.openPanel': '面板',
+  // 悬停卡片里的完整标签是「编辑器区」（`hover-state.ts` 的 `CONTENT_LINK_SPECS`），
+  // 压缩态取「编辑」；极简卡片的「展开」是另一条渲染路径的固定文案，不走这张表。
+  'hoverAi.openEditorPanel': '编辑',
   'hoverAi.explainDeeper': '深入',
   'hoverAi.showRelations': '关系',
   'hoverAi.askAbout': '提问',
   'hoverAi.setToken': '令牌',
+  'hoverAi.configureConnection': '连接',
   'hoverAi.retryThis': '重试',
 });
 
@@ -531,6 +550,185 @@ export function renderHoverModel(vm: HoverViewModel, opt: RenderOptions): string
   if (vm.kind === 'symbol') return renderSymbolBlock(vm);
   if (vm.kind === 'offline') return renderOfflineBlock(vm);
   return renderContentBlock(vm, opt);
+}
+
+/* ------------------------------------------------------------------ */
+/* 3b. 极简悬停（默认形态）                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 极简卡片的总行数硬上限：**3 行正文 + 1 个空行**。
+ *
+ * 为什么单独定一条预算、而不是复用 `hoverMaxLines`（6–14 行）：极简形态存在的意义
+ * 就是把「扫一眼」压到最短——用户默认只想要「这是什么、一句话、想看细节点哪」，
+ * 而按字号自动算出来的 10 行预算是给完整版（L0+L1+术语脚注+命令行）用的。两套形态
+ * 共用一个预算，就等于没有任何一个形态真正「极简」。
+ *
+ * 「3 行」的构成（`renderHoverCompact` 按这个顺序排，缺字段时整行跳过、不占位）：
+ * 1. 标题行：`` `符号名` · 种类 ``；
+ * 2. L0 的一句话；
+ * 3. 定义位置行（副标题里有 `path:line` 时才渲染，**不新增字段**）；
+ * 4. 「展开」命令链接。
+ * 超过 3 行时**先丢定义位置**（它是可选信息），「展开」链接与 L0 不进砍序——
+ * 前者是这一形态的唯一出口，后者是「扫一眼」的全部价值。
+ *
+ * 空行是块间隔（调用方 `join('\n\n')` 的产物），单独计数是为了让测试能精确钉住
+ * 「3 行 + 1 空行」这个契约：3 行正文折成 1 个空行，就是极简卡片在 hover 里的全部高度。
+ */
+export const COMPACT_MAX_LINES = 3;
+
+/** 极简形态里「展开」链接的兜底命令（分级视图那条线还没注册新命令时用它）。 */
+const COMPACT_EXPAND_FALLBACK = 'hoverAi.openPanel';
+
+/** 极简形态里「展开」链接的默认命令（点到编辑器区的分级视图）。 */
+const COMPACT_EXPAND_COMMAND = 'hoverAi.openEditorPanel';
+
+/** 极简形态里「展开」链接的文案（`01` §6.1：hover 里长内容的唯一可靠出口）。 */
+const COMPACT_EXPAND_LABEL = '展开 L1 · L2 · L3';
+
+/**
+ * 退到 `hoverAi.openPanel` 时的文案。
+ *
+ * 为什么不能沿用 `COMPACT_EXPAND_LABEL`：兜底命令打开的是侧边栏面板（今天的完整解释），
+ * 不是分级视图，写「展开 L1 · L2 · L3」会让读者以为那里能逐层看。三种降级文案按
+ * 「实际会打开什么」区分：分级视图 → 完整链路、面板 → 只写「展开」、命令不可点 → 纯文本。
+ */
+const COMPACT_EXPAND_FALLBACK_LABEL = '展开';
+
+/** 两个命令都不在白名单时渲染成的纯文本（不刻意指出「命令不可用」，读者只关心能展开）。 */
+const COMPACT_EXPAND_PLAIN = '展开';
+
+/** 副标题里种类与位置的分隔符（与 `core/hover-state.ts` 的 `symbolSubtitle` 同源）。 */
+const SUBTITLE_SEPARATOR = ' · ';
+
+/** `path:line` 的形态：最后一个冒号后全是数字（路径里允许有冒号，如 Windows 盘符）。 */
+const DEFINITION_RE = /:(\d+)$/;
+
+/**
+ * 极简卡片的渲染选项。
+ *
+ * `allowedCommands` 缺省为 `ALLOWED_COMMANDS`：生产路径由 `hover.ts` 传入同一份白名单
+ * （它同时喂给 `isTrusted.enabledCommands`），单测可以传一个收窄的集合来验证降级。
+ */
+export interface CompactRenderOptions {
+  allowedCommands?: readonly string[];
+}
+
+/**
+ * 从副标题里拆出「种类」与「定义位置」。
+ *
+ * 为什么从副标题拆、而不是给 `HoverViewModel` 加字段：任务明确要求「不要新增字段」，
+ * 而位置信息**本来就在**副标题里——`symbolSubtitle` 统一拼成 `函数 · a.cpp:268`
+ * （没有种类时是 `a.cpp:268`）。再存一份就是同一事实两处来源，迟早漂移。
+ *
+ * 拆法与 `symbolSubtitle` 的拼法严格互逆：
+ * - 最后一个 ` · ` 之前是种类（可选），之后是位置；
+ * - 位置必须匹配 `path:line`（末尾冒号 + 数字），否则视为「没有定义位置」，
+ *   避免把「函数 · 无法定位」这种文案误当成路径渲染出去。
+ *
+ * `subtitle` 是代码构造的（不是模型输出），所以这里不需要走 `sanitizeModelText`；
+ * 但渲染时仍只把它当纯文本拼进行里，不放进链接目标。
+ */
+function splitSubtitle(subtitle: string): { kind: string | null; definition: string | null } {
+  const last = subtitle.lastIndexOf(SUBTITLE_SEPARATOR);
+  const head = last >= 0 ? subtitle.slice(0, last) : '';
+  const tail = (last >= 0 ? subtitle.slice(last + SUBTITLE_SEPARATOR.length) : subtitle).trim();
+  const kind = head.trim() === '' ? null : head.trim();
+  return { kind, definition: DEFINITION_RE.test(tail) ? tail : null };
+}
+
+/** 极简形态的标题行：`code` 格式的符号名 + 类型/种类（不重复文件名与行号）。 */
+function compactTitleLine(vm: HoverViewModel, kind: string | null): string {
+  // 用行内代码（反引号）而不是 `**粗体**`：悬停里代码色带底色，标识符一眼可辨，
+  // 与符号块第三行 `**AI 解释** · \`name\`` 里符号名的写法一致；粗体在灰底悬停框里
+  // 和普通正文的区分度不够。`inlineCode` 是渲染层已有的函数（反引号串长自动兜底），
+  // 这里复用它而不是手写一对反引号，避免符号名里本来就有反引号时把标记弄断。
+  //
+  // 取不到种类时写「符号」而不是留空：第一行的格式是「符号名 + 种类」，空着会让
+  // 读者以为后面还有内容没加载出来。`kindLabel === null` 的两条真实来源是
+  // 「抽取还没拿到种类」与「离线/额度块」，两种都不该让第一行变成半句。
+  return `${inlineCode(vm.title)} · ${kind ?? '符号'}`;
+}
+
+/**
+ * 极简悬停卡片（默认形态）。
+ *
+ * 与 `renderHoverModel` 的关系：**并列的两个入口，不是同一函数的开关**。完整版被
+ * `test/unit/render.test.ts` 逐字节钉住，任何改动都必须让老用例显式变红；极简版是
+ * 新增形态，它有自己的一套契约（3 行上限、缺字段不占位、命令不在白名单时退化成
+ * 纯文本）。把两者做成一个带 `compact` 标志的函数，会让完整版的每个分支都多一层
+ * 「极简时怎么走」的判断，而完整版恰恰是最不能有行为漂移的那一个。
+ *
+ * 行序（见 `COMPACT_MAX_LINES` 的注释）：
+ * 1. 标题行；
+ * 2. L0（为空则整行跳过，**不占位**）；
+ * 3. 定义位置（副标题里没有 `path:line` 就跳过）；
+ * 4. 「展开」链接。
+ *
+ * **总行数硬上限 3**：先丢定义位置（`COMPACT_MAX_LINES` 的说明），L0 与「展开」永不砍。
+ *
+ * 命令降级：首选 `hoverAi.openEditorPanel`；不在白名单时退到 `hoverAi.openPanel`；
+ * 两个都不在时渲染成纯文本「展开」（不带括号、不带命令名）。**这也覆盖「新命令还没
+ * 注册」的过渡期**：白名单是这条路径唯一的输入，调用方可以用它表达「这个命令现在
+ * 不可点」。
+ *
+ * 链接参数：**复用 `vm.links` 里 `openPanel` 那条的身份参数**，不重新构造。理由是
+ * `contentLinks` 已经把「生成这张卡片时」的符号身份（文档 URI / 名称 / 行号）编好了，
+ * 极简卡的展开就是「打开这个符号的分级视图」，两者需要的是同一份身份。让命令在
+ * 点击时再读光标是不行的——用户悬停后可能已经移开（与 `contentLinks` 的注释同一理由）。
+ * 参数只来自代码构造的 `ref`，不含用户可编辑文本，因此不违反「链接目标不得放用户
+ * 输入」这条约束。拿不到身份（`links` 里没有 `openPanel`）时退化为不带参数。
+ */
+export function renderHoverCompact(
+  vm: HoverViewModel,
+  opt: CompactRenderOptions = {},
+): string[] {
+  const allowed = new Set(opt.allowedCommands ?? ALLOWED_COMMANDS);
+
+  // 极简形态只服务于「有内容可看」的内容块。符号块本来就是三行恒定事实，保持原样；
+  // 离线 / 额度块必须自包含（`03` §6.1 的硬要求），砍到三行会把唯一的出路丢掉。
+  if (vm.kind !== 'content') return renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+
+  const { kind, definition } = splitSubtitle(vm.subtitle);
+
+  const title = compactTitleLine(vm, kind);
+  const definitionLine = definition === null ? null : `定义位置：${definition}`;
+
+  // 「展开」是唯一出口：首选命令不在白名单就退到 `openPanel`；两个都没有时降级成
+  // 纯文本。降级后用户仍能看到「这里可以展开」这件事，只是点不动——比整行消失好。
+  const expandCommand = allowed.has(COMPACT_EXPAND_COMMAND)
+    ? COMPACT_EXPAND_COMMAND
+    : allowed.has(COMPACT_EXPAND_FALLBACK) ? COMPACT_EXPAND_FALLBACK : null;
+  // 身份参数取 `contentLinks` 已经挂在 `openPanel` 上的那一份（见函数注释）。
+  const identity = vm.links.find((link) => link.command === COMPACT_EXPAND_FALLBACK)?.args ?? [];
+  const encoded = expandCommand === null ? null : encodeArgs(identity);
+  const target = expandCommand === null
+    ? null
+    : encoded === null ? `command:${expandCommand}` : `command:${expandCommand}?${encoded}`;
+  const expandLine = target === null
+    ? COMPACT_EXPAND_PLAIN
+    : `[${expandCommand === COMPACT_EXPAND_COMMAND ? COMPACT_EXPAND_LABEL : COMPACT_EXPAND_FALLBACK_LABEL}](${target})`;
+
+  // 先按「全都要」排，再按硬上限裁剪。裁剪只允许丢定义位置——标题、L0、「展开」
+  // 一个都不能少，所以这里的顺序就是「谁最不值得占一行」的顺序。
+  //
+  // **L0 必须先压成单行**：`vm.l0` 来自模型输出，`sanitizeModelText` 只删 Markdown
+  // 标记、不折叠换行（`sanitizeField` 只 `trim()`）。模型偶尔会把一句话写成两行，
+  // 那样 `lines.length` 仍然只算 1，渲染出来却多一行——3 行上限就被绕过。压成单行
+  // 是这一形态的契约承担，不是对模型输出的额外改写（完整版 `renderHoverModel` 保留
+  // 原样，那里有 `maxLines` 兜底）。
+  const l0 = normalize(vm.l0);
+  const l0Line = l0 === null ? null : l0.replace(/\s*\n\s*/g, ' ');
+
+  const lines = [title];
+  if (l0Line !== null) lines.push(l0Line);
+  if (definitionLine !== null) lines.push(definitionLine);
+  lines.push(expandLine);
+
+  if (lines.length > COMPACT_MAX_LINES && definitionLine !== null) {
+    lines.splice(lines.indexOf(definitionLine), 1);
+  }
+  return lines;
 }
 
 /* ------------------------------------------------------------------ */

@@ -231,7 +231,7 @@ test('内容块模型：标题/副标题/链接来自常量，kind=content', () 
   assert.equal(vm.subtitle, '函数 · render_service/core/rs_main_thread.cpp:268');
   assert.deepEqual(
     vm.links.map((l) => l.command),
-    ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
+    ['hoverAi.openPanel', 'hoverAi.openEditorPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
   );
 });
 

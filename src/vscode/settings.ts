@@ -41,6 +41,7 @@ export function readHoverSettings(cfg: vscode.WorkspaceConfiguration): {
   // 逐键读为 unknown：这里的类型契约是「读到什么交什么」，校验在 core。
   const { settings, notices } = normalizeHoverSettings({
     enabled: cfg.get<unknown>('enabled'),
+    followupTools: cfg.get<unknown>('followupTools'),
     enabledLanguages: cfg.get<unknown>('enabledLanguages'),
     baseUrl,
     model: cfg.get<unknown>('model'),
@@ -50,6 +51,7 @@ export function readHoverSettings(cfg: vscode.WorkspaceConfiguration): {
     hoverDelayMs: cfg.get<unknown>('hoverDelayMs'),
     hardTimeoutMs: cfg.get<unknown>('hardTimeoutMs'),
     hoverMaxLines: cfg.get<unknown>('hoverMaxLines'),
+    hoverCompact: cfg.get<unknown>('hoverCompact'),
     prefetchDelayMs: cfg.get<unknown>('prefetchDelayMs'),
     dailyCallLimit: cfg.get<unknown>('dailyCallLimit'),
     monthlyCallLimit: cfg.get<unknown>('monthlyCallLimit'),

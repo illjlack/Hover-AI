@@ -236,12 +236,12 @@ async function makeHarness(): Promise<Harness> {
 /* 2. core：链接带身份、URI 编码可逆                                    */
 /* ------------------------------------------------------------------ */
 
-test('contentLinks：四条命令链接都带生成卡片时的符号身份', async () => {
+test('contentLinks：每条命令链接都带生成卡片时的符号身份', async () => {
   const { contentLinks } = await corePromise;
   const links = contentLinks(CARD_REF);
   assert.deepEqual(
     links.map((link) => link.command),
-    ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
+    ['hoverAi.openPanel', 'hoverAi.openEditorPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
   );
   for (const link of links) {
     assert.deepEqual(link.args, [CARD_IDENTITY], `${link.command} 的参数必须是卡片符号身份`);
@@ -277,7 +277,7 @@ test('解析回来能还原同一个符号（relPath + line + name）', async ()
   const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '函数');
   const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
 
-  for (const command of ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout']) {
+  for (const command of ['hoverAi.openPanel', 'hoverAi.openEditorPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout']) {
     const parsed = parseHoverLinkSymbol(argsOf(targetOf(blocks, command)));
     assert.deepEqual(parsed, CARD_IDENTITY, `${command} 的参数解析后应还原卡片符号`);
   }
