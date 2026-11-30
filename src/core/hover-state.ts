@@ -646,16 +646,21 @@ export function parseHoverLinkSymbol(args: readonly unknown[]): HoverLinkSymbol 
  *   实际价值的，删掉它是净损失。
  * - `askAbout` 是本轮补齐的缺口（§68.1）：它此前从未被渲染，`render.ts` 的
  *   `ALLOWED_COMMANDS` 与 `SHORT_LABELS['hoverAi.askAbout']` 因此是**死条目**。
+ * - `editorPanel` 是「把讲解搬到编辑器区」这条需求在悬停卡片上的入口。它不新增
+ *   费用：编辑器面板打开时只请求 L0/L1（且已有内容不重发），L2/L3 等用户点分级条。
+ *   标签写「编辑器区」而不是「编辑器面板」：与左边的「讲解面板」（= 侧栏）形成
+ *   位置对照，读者不用猜哪个是哪个。
  *
  * 渲染层本来就按链接条数自适应（`linkLineCount` / `wrapsLinkLine`：≥3 条且窄窗口
- * 时折 2 行，压缩态回到 1 行），四条不需要改渲染预算。
+ * 时折 2 行，压缩态回到 1 行），五条不需要改渲染预算。
  */
 const CALL_RELATIONS_LINK = { label: '查看调用关系', command: 'hoverAi.showRelations' } as const;
 
 const CONTENT_LINK_SPECS = [
-  // 标签用「讲解面板」而不是「打开讲解面板」：四条并排在 500px 悬停框里（`hover.ts`
+  // 标签用「讲解面板」而不是「打开讲解面板」：几条并排在 500px 悬停框里（`hover.ts`
   // 的 `HOVER_MAX_WIDTH_PX`），省掉「打开」两个字能让链接行更不挤，而含义不变。
   { label: '讲解面板', command: 'hoverAi.openPanel' },
+  { label: '编辑器区', command: 'hoverAi.openEditorPanel' },
   { label: '深入解释', command: 'hoverAi.explainDeeper' },
   CALL_RELATIONS_LINK,
   { label: '问一个问题', command: 'hoverAi.askAbout' },

@@ -64,6 +64,42 @@ body {
   margin-top: 8px;
 }
 
+/* ---------------- 编辑器面板的 L1/L2/L3 分级条 ---------------- */
+
+/*
+ * 只出现在编辑器面板（`PanelState.mode === 'editor'`）；侧栏模式下 `panel.js`
+ * 把整个 `<nav>` 设为 `hidden`，这里再补一条显式规则，避免 `display:flex`
+ * 覆盖 `hidden` 的默认 `display:none`（与 `.panel-archived[hidden]` 同一类坑）。
+ */
+.panel-levels {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+  background: var(--vscode-editor-background, transparent);
+}
+
+.panel-levels[hidden] {
+  display: none;
+}
+
+.panel-level {
+  background: transparent;
+  border-color: transparent;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-level.is-active {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  font-weight: 600;
+}
+
+.panel-level:hover {
+  color: var(--vscode-foreground);
+}
+
 .panel-reading-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

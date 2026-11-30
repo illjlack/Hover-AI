@@ -572,6 +572,10 @@ export function emptyPanelState(): Record<string, unknown> {
     presets: [],
     busy: false,
     busyElapsedMs: 0,
+    // 与 `initialState()` 的默认值同口径：侧栏 + L1（形状漂移由 panel-execution
+    // 的「默认状态与 initialState 一致」用例兜住）。
+    mode: 'sidebar',
+    activeLevel: 'L1',
   };
 }
 

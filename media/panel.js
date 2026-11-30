@@ -40,6 +40,15 @@
   };
   /** 与 `panel-model.ts` 的 `PANEL_LAYERS` 顺序一致。 */
   var LAYER_ORDER = ['L0', 'L1', 'L2', 'L3'];
+  /**
+   * 编辑器面板顶部分级条的顺序与文案（`panel-model.ts` 的 `PanelLevel` 只含
+   * L1/L2/L3；L0 是公共头部，不参与切换，所以这里也没有 L0）。
+   *
+   * 文案与 `SECTION_TITLE` 刻意不同：分级条是「看哪一层」的开关，用短词（角色 /
+   * 原因 / 关系）比整段标题（「在这里的角色」）更省一行宽；分区标题仍用 `SECTION_TITLE`。
+   */
+  var LEVEL_ORDER = ['L1', 'L2', 'L3'];
+  var LEVEL_LABELS = { L1: '角色', L2: '原因', L3: '关系' };
   /** 与 `panel-model.ts` 的 `DEFAULT_COLLAPSED` 一致：只有 L3 默认折叠。 */
   var DEFAULT_COLLAPSED = { L0: false, L1: false, L2: false, L3: true };
   /** 与 `panel-model.ts` 的 `PANEL_TOOLS` 一致。 */
@@ -91,6 +100,9 @@
       '  <div class="panel-subtitle" id="subtitle"></div>' +
       '  <div class="panel-tools" id="tools"></div>' +
       '</header>' +
+      // 编辑器面板顶部的 L1/L2/L3 分级条。侧栏模式下一直 hidden（`render()` 控制），
+      // 因此侧栏布局与引入分级条之前完全一致——多出的空 `<nav>` 不占高度。
+      '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
       '  <section id="code-analysis" hidden aria-live="polite"></section>' +
       '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
@@ -130,6 +142,7 @@
       title: root.querySelector('#title'),
       subtitle: root.querySelector('#subtitle'),
       tools: root.querySelector('#tools'),
+      levels: root.querySelector('#levels'),
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
       chat: root.querySelector('.panel-chat'),
@@ -252,6 +265,10 @@
       archived: next.archived,
       presets: next.presets,
       busy: next.busy,
+      // 编辑器模式与当前分级会改变顶栏与可见分区：必须进签名，否则只切分级时
+      // 计时轮询会把它当成「只差忙碌时长」的推送而跳过整页重画。
+      mode: next.mode,
+      activeLevel: next.activeLevel,
     });
   }
 
@@ -281,6 +298,7 @@
     var analyzing = Boolean(next.codeAnalysis);
     var changedAnalysis = previous && next.codeAnalysis?.id !== previous.codeAnalysis?.id;
     if (changedAnalysis) dom.input.value = '';
+    renderLevels(next, analyzing);
     renderCallSection(dom.callers, next.incomingCalls, '谁调用了它', true);
     renderCallSection(dom.callees, next.outgoingCalls, '它调用谁', false);
     dom.sections.hidden = analyzing;
@@ -356,6 +374,42 @@
     return function () {
       postAction({ type: 'jump-to-call', id: id });
     };
+  }
+
+  /**
+   * 编辑器面板顶部的 L1/L2/L3 分级条。侧栏模式（`next.mode !== 'editor'`）一直 hidden，
+   * 侧栏 DOM 与引入分级条之前逐字相同。
+   *
+   * 只做两件事：把当前级别标成 `aria-current`（给样式与读屏器），以及点击时发
+   * `{type:'set-level', level}`。**不在本地改状态**：状态归扩展侧，点击后等 `state`
+   * 推送回来再重画（与其它按钮同一口径，避免本地状态与扩展侧状态分叉）。
+   *
+   * 选区/历史讲解（`codeAnalysis`）没有分层概念，分级条在这时也隐藏。
+   */
+  function renderLevels(next, analyzing) {
+    var editor = next.mode === 'editor';
+    dom.levels.textContent = '';
+    dom.levels.hidden = !editor || analyzing;
+    if (dom.levels.hidden) return;
+    var active = next.activeLevel || 'L1';
+    for (var i = 0; i < LEVEL_ORDER.length; i++) {
+      (function (level) {
+        var b = button(LEVEL_LABELS[level], 'panel-button panel-level');
+        b.setAttribute('data-level', level);
+        if (level === active) {
+          b.className += ' is-active';
+          b.setAttribute('aria-current', 'true');
+        } else {
+          b.setAttribute('aria-current', 'false');
+        }
+        b.addEventListener('click', function () {
+          if (level === active) return;
+          // 只发消息，不预请求：扩展侧只请求被点的那一层，已有内容则复用。
+          vscode.postMessage({ type: 'set-level', level: level });
+        });
+        dom.levels.appendChild(b);
+      })(LEVEL_ORDER[i]);
+    }
   }
 
   function renderHeader(next) {
@@ -556,10 +610,20 @@
       return;
     }
     var narrow = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)').matches;
+    // 编辑器面板：只画顶部选中的那一级，外加公共的 L0（一句话是讲解的入口，任何
+    // 分级下都显示）。侧栏（`mode !== 'editor'`）仍画全部四层——侧栏没有分级条，
+    // 藏掉任何一层都会让内容凭空消失。没有这一条时，编辑器面板点 L2 只是把顶部
+    // 按钮换了个高亮，正文四层照旧全铺，与「点哪个看哪个」的交互承诺不符。
+    var editor = next.mode === 'editor';
+    var activeLevel = next.activeLevel || 'L1';
 
     for (var i = 0; i < LAYER_ORDER.length; i++) {
       (function (layer) {
-        var open = isSectionOpen(next, layer);
+        if (editor && layer !== 'L0' && layer !== activeLevel) return;
+        // 编辑器面板里这两层必须展开：L3 的默认折叠（`DEFAULT_COLLAPSED`）是为侧栏
+        // 四层并排设计的，搬到「只画一级」的编辑器面板上会让用户点完 L3 只看到一行
+        // 折叠标题，还要再点一次才见内容。侧栏保持原有展开态语义。
+        var open = editor ? true : isSectionOpen(next, layer);
         var host = narrow ? document.createElement('details') : el('section', 'panel-section');
         host.className = 'panel-section';
         host.setAttribute('data-layer', layer);
@@ -736,7 +800,10 @@
       current.appendChild(response);
       dom.turns.appendChild(current);
     }
-    if (chat) dom.archived.hidden = true;
+    // 归档区是侧栏专属：编辑器面板在侧栏里本来也看不到它，显示只会让人以为
+    // 「这个 panel 也能切到别的符号的会话」。`renderArchived` 内部同样会检查
+    // `mode`，两处都挡是为了 `chat` 分支不走后者时也不会残留上一次的可见状态。
+    if (chat || next.mode === 'editor') dom.archived.hidden = true;
     else renderArchived(next);
   }
 
@@ -803,7 +870,9 @@
   function renderArchived(next) {
     var entries = Array.isArray(next.archived) ? next.archived : [];
     dom.archived.textContent = '';
-    if (entries.length === 0) {
+    // 编辑器面板不显示归档区（侧栏专属）。先清空再判：否则从侧栏切到编辑器模式时，
+    // 上一次渲染留下的按钮会继续挂在隐藏区里，切回时可能显示过期条目。
+    if (next.mode === 'editor' || entries.length === 0) {
       dom.archived.hidden = true;
       return;
     }

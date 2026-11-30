@@ -137,6 +137,29 @@ function panelSubtitleOf(relPath: string, line: number, kind: string | undefined
 /** 面板承载的四层内容。L0/L1 来自缓存，L2/L3 是惰性请求（01 §1.2 的五层定义里 L4 是对话）。 */
 export type PanelLayer = 'L0' | 'L1' | 'L2' | 'L3';
 
+/**
+ * 面板所在的区域。
+ *
+ * - `'sidebar'`：侧栏 `WebviewView`（默认；行为与引入编辑器面板之前完全一致）；
+ * - `'editor'`：编辑器区的 `WebviewPanel`（`ViewColumn.Beside`），顶部多一条
+ *   L1/L2/L3 分级切换条，且不显示「其他符号的对话」归档区。
+ *
+ * **为什么是状态字段而不是两份 webview 脚本**：两种面板的讲解正文、追问区与
+ * 层状态完全同构，差异只有「顶部分级条」与「归档区」两处。把模式写进
+ * `PanelState`，`media/panel.js` 只按一个字段分支，就不会出现两份逐渐漂移的
+ * 渲染代码（复制 webview 代码是本任务明确要避免的）。
+ */
+export type PanelMode = 'sidebar' | 'editor';
+
+/**
+ * 编辑器面板顶部的分级：**只允许 L1/L2/L3**。
+ *
+ * 为什么不含 L0：L0 是一句话结论，任何分级下都该显示（它是讲解的入口），因此不参与
+ * 切换。点哪个分级就**只请求该层**，不预请求其余层——预请求会把「点哪个看哪个」
+ * 变成「点一个、付三次钱」。
+ */
+export type PanelLevel = 'L1' | 'L2' | 'L3';
+
 /** 一层内容的状态：骨架 / 有内容 / 失败 / 不支持（ArkTS 的 L3 置灰，01 §6.5 第 3 条）。 */
 export type LayerState =
   | { kind: 'skeleton' }
@@ -244,6 +267,22 @@ export interface PanelState {
   busy: boolean;
   /** 本次请求已用时长（ms），用于 8s 上限的进度提示 */
   busyElapsedMs: number;
+  /**
+   * 面板所在区域：侧栏（默认）或编辑器区。
+   *
+   * 侧栏的 `initialState()` 永远是 `'sidebar'`，于是 `media/panel.js` 的编辑器分支
+   * （顶部分级条、隐藏归档区）对侧栏是死代码——侧栏行为逐像素不变。编辑器面板
+   * 在发起状态时显式覆盖成 `'editor'`（见 `src/vscode/editor-panel.ts`）。
+   */
+  mode: PanelMode;
+  /**
+   * 编辑器面板当前展示到哪一级（`L1` / `L2` / `L3`）。侧栏恒为 `'L1'`（不读它）。
+   *
+   * 它只是**展示选择**，不是请求状态：`set-level` 消息改这个字段，控制器据此只
+   * 请求对应层。已请求过的层不会被「降级」成骨架，切回去时直接复用已到的内容
+   * （`LayerState.content` 是幂等的，`setLayer` 拒绝 content→skeleton）。
+   */
+  activeLevel: PanelLevel;
 }
 
 /* ------------------------------------------------------------------ */
@@ -342,6 +381,10 @@ export function initialState(): PanelState {
     presets: [],
     busy: false,
     busyElapsedMs: 0,
+    // 默认侧栏：侧栏 `initialState()` 的调用方一个字段都不用改，行为逐字不变。
+    mode: 'sidebar',
+    // 默认 L1：编辑器面板首屏显示一句话 + 角色段；切到 L2/L3 才发对应请求。
+    activeLevel: 'L1',
   };
 }
 
@@ -388,6 +431,13 @@ export function switchSymbol(state: PanelState, next: PanelSymbol): PanelState {
     presets: [],
     busy: false,
     busyElapsedMs: 0,
+    // `mode` / `activeLevel` 必须显式保留：这里返回的是**新对象字面量**，漏写就丢字段。
+    // `switchSymbol` 的语义是「换符号」，不是「换面板区域」或「重置分级」：这个纯函数
+    // 自身不判断「该不该拨回 L1」。是否拨回由调用方决定——编辑器面板在**符号身份
+    // 变了**时显式 `setActiveLevel(…, 'L1')`（旧符号选中的 L2/L3 已是骨架），
+    // 同一符号重开则保留用户的选择。
+    mode: state.mode,
+    activeLevel: state.activeLevel,
   };
 }
 
@@ -494,6 +544,21 @@ export function setPresets(state: PanelState, presets: readonly string[]): Panel
 /** 预置问题上限（`03` §4.4：「取前 3 条」）。 */
 const PRESET_LIMIT = 3;
 
+/**
+ * 切到某个分级（编辑器面板顶部 L1/L2/L3）。
+ *
+ * 纯状态变换：只改 `activeLevel`，**不请求**、不碰 `layers`。请求由控制器发
+ * （`PanelController.setLevel`），这样「是否已有内容、要不要重发」的判定与其它
+ * 层请求走同一套 `requestLayer`（包括它自带的去重、符号校验与超时）。
+ *
+ * 已经是该级别时返回**同一个引用**（`Object.is` 相等），避免每点一次都触发一次
+ * 无意义的 webview 重画——`media/panel.js` 的 `signatureOf` 会因对象不同而整页重绘。
+ */
+export function setActiveLevel(state: PanelState, level: PanelLevel): PanelState {
+  if (state.activeLevel === level) return state;
+  return { ...state, activeLevel: level };
+}
+
 /** 两个字符串数组是否逐项相等。 */
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -585,7 +650,15 @@ export type PanelInboundMessage =
   | { type: 'retry-code-analysis' }
   /** 用户点了「停止」：abort 全部在途请求。无字段，幂等。 */
   | { type: 'stop' }
-  | { type: 'expand-archived'; symbolId: string };
+  | { type: 'expand-archived'; symbolId: string }
+  /**
+   * 编辑器面板顶部的分级切换：只允许 `L1` / `L2` / `L3`。
+   *
+   * `L0` 不在协议里：一句话是所有分级的公共头部，不参与切换；把它放进协议会让
+   * webview 能请求一个「没有任何差异」的状态。非法值一律在 `parseInboundMessage`
+   * 返回 null（不抛错），由调用方记日志后丢弃。
+   */
+  | { type: 'set-level'; level: PanelLevel };
 
 export type PanelOutboundMessage =
   | { type: 'state'; payload: PanelState }
@@ -601,6 +674,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** 是否是四个合法层号之一。 */
 function isPanelLayer(value: unknown): value is PanelLayer {
   return value === 'L0' || value === 'L1' || value === 'L2' || value === 'L3';
+}
+
+/**
+ * 是否是编辑器分级切换允许的级别（**不含 L0**，理由见 {@link PanelLevel}）。
+ *
+ * 单独一个谓词而不是复用 `isPanelLayer`：后者认 L0，直接复用它会让 `{type:'set-level',
+ * level:'L0'}` 通过校验，而 webview 端并不画 L0 的分级按钮——那是一条永远对不上 UI
+ * 的协议入口。
+ */
+function isPanelLevel(value: unknown): value is PanelLevel {
+  return value === 'L1' || value === 'L2' || value === 'L3';
 }
 
 /**
@@ -666,6 +750,13 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'jump-to-selection-line': {
       const line = raw['line'];
       return typeof line === 'number' && Number.isInteger(line) && line > 0 ? { type, line } : null;
+    }
+
+    case 'set-level': {
+      // 严格校验：level 必须是 L1/L2/L3 三个字面量之一。L0、数字、缺字段、多余类型
+      // 一律 null；不在这里「帮用户改成 L1」——静默纠正会让前端 bug 永远看不见。
+      const level = raw['level'];
+      return isPanelLevel(level) ? { type: 'set-level', level } : null;
     }
 
     default:
