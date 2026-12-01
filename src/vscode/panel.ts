@@ -22,6 +22,10 @@ import * as vscode from 'vscode';
 import { presetsForSymbol } from '../core/prompt/presets.ts';
 import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
 import type { CallLocation, CallRelationships } from './call-hierarchy.ts';
+import { toReadingGraph } from '../core/project/graph.ts';
+import type { GraphCallSite } from '../core/project/graph.ts';
+import type { CallGraphState } from '../core/panel-model.ts';
+import { relativePathOf } from './adapters.ts';
 
 import {
   appendTurn,
@@ -715,8 +719,9 @@ export class PanelController {
     this.callNavigation?.abort();
     this.callNavigation = undefined;
     this.callLocations = new Map();
-    if (this.state.incomingCalls !== undefined || this.state.outgoingCalls !== undefined) {
-      this.state = { ...this.state, incomingCalls: undefined, outgoingCalls: undefined };
+    if (this.state.incomingCalls !== undefined || this.state.outgoingCalls !== undefined
+      || this.state.callGraph !== undefined) {
+      this.state = { ...this.state, incomingCalls: undefined, outgoingCalls: undefined, callGraph: undefined };
     }
   }
 
@@ -737,19 +742,60 @@ export class PanelController {
       const result = await this.withTimeout(find(controller.signal), controller);
       if (this.callRequest !== controller) return;
       this.callLocations = result.locations;
-      this.state = { ...this.state, incomingCalls: result.incoming, outgoingCalls: result.outgoing };
-      this.deps.log('panel.calls.loaded', { count: this.callLocations.size });
+      this.state = {
+        ...this.state,
+        incomingCalls: result.incoming,
+        outgoingCalls: result.outgoing,
+        callGraph: this.buildCallGraph(result),
+      };
+      this.deps.log('panel.calls.loaded', {
+        count: this.callLocations.size,
+        graphEdges: this.state.callGraph?.kind === 'ready' ? this.state.callGraph.graph.edges.length : 0,
+      });
     } catch (err) {
       if (this.callRequest !== controller) return;
       this.deps.log('panel.calls.failed', { error: errorText(err) });
       const message = { kind: 'message', message: '调用关系查询失败或超时，请等待 C++ 索引后刷新。' } as const;
-      this.state = { ...this.state, incomingCalls: message, outgoingCalls: message };
+      this.state = { ...this.state, incomingCalls: message, outgoingCalls: message, callGraph: undefined };
     } finally {
       if (this.callRequest === controller) {
         this.callRequest = undefined;
         this.pushState();
       }
     }
+  }
+
+  /**
+   * 由刚拿到的调用关系造一张小图（`core/project/graph.ts`）。
+   *
+   * 证据翻译在这层做：`toReadingGraph` 拿不到 `vscode.Uri`，而 `callLocations`
+   * 里存的是绝对路径。相对路径按工作区根算（`relativePathOf`），与地图、阅读路径
+   * 同一个口径——三处若各算各的，同一个文件在图里与在地图里会是两个不同的字符串。
+   *
+   * 没有图的合法情形（缺 clangd、只有调用组但没有位置）返回 `undefined`，webview
+   * 据此不显示图区，而不是显示一个空框。
+   */
+  private buildCallGraph(result: CallRelationships): CallGraphState | undefined {
+    const symbol = this.state.symbol;
+    if (symbol === null) return undefined;
+    const site = (id: string): GraphCallSite | null => {
+      const location = result.locations.get(id);
+      if (location === undefined) return null;
+      return { relPath: relativePathOf(location.uri), line: location.range.start.line + 1 };
+    };
+    const graph = toReadingGraph({
+      subject: {
+        symbolId: symbol.symbolId,
+        name: symbol.name,
+        relPath: symbol.relPath,
+        line: symbol.line,
+        ...(symbol.kind !== undefined ? { kind: symbol.kind } : {}),
+      },
+      incoming: result.incoming,
+      outgoing: result.outgoing,
+      site,
+    });
+    return graph === null ? undefined : { kind: 'ready', graph };
   }
 
   private async jumpToCall(id: string): Promise<void> {
@@ -761,6 +807,36 @@ export class PanelController {
     try {
       await this.withTimeout(this.deps.revealCall(location, controller.signal), controller);
       if (this.callNavigation === controller) this.deps.log('panel.calls.jump', { kind: location.definition ? 'definition' : 'site' });
+    } catch (err) {
+      if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
+    } finally {
+      if (this.callNavigation === controller) this.callNavigation = undefined;
+    }
+  }
+
+  /**
+   * 小图节点 → 源码。节点只有「相对路径 + 1-based 行号」，没有 `CallLocation`，
+   * 所以不能走 `jumpToCall`。路径在这里再校验一次（`parseInboundMessage` 已经挡过
+   * 绝对路径与 `..`）：这一层是真正拼 `Uri` 的地方，多一道检查的成本只有一次正则。
+   */
+  private async jumpToGraphNode(path: string, line: number): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (folders.length !== 1 || folders[0] === undefined) {
+      this.notifyUser('工作区不是单一目录，无法从图里定位。', 'warning');
+      return;
+    }
+    this.callNavigation?.abort();
+    const controller = new AbortController();
+    this.callNavigation = controller;
+    try {
+      const uri = vscode.Uri.joinPath(folders[0].uri, ...path.split('/'));
+      const document = await vscode.workspace.openTextDocument(uri);
+      controller.signal.throwIfAborted();
+      const lineIndex = Math.max(0, Math.min(line - 1, document.lineCount - 1));
+      const range = document.lineAt(lineIndex).range;
+      const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
+      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+      if (this.callNavigation === controller) this.deps.log('panel.graph.jump', { path, line });
     } catch (err) {
       if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
     } finally {
@@ -933,6 +1009,7 @@ export class PanelController {
       if (message.type === 'clear-chat') this.clearChat();
       if (message.type === 'refresh-calls') void this.loadCalls();
       if (message.type === 'jump-to-call') void this.jumpToCall(message.id);
+      if (message.type === 'jump-to-graph-node') void this.jumpToGraphNode(message.path, message.line);
       const actions = this.codeAnalysisActions;
       const review = this.state.codeAnalysis;
       let task: Promise<void> | undefined;
@@ -959,6 +1036,11 @@ export class PanelController {
         return;
       case 'jump-to-call':
         void this.jumpToCall(message.id);
+        return;
+      case 'jump-to-graph-node':
+        // 小图也在「代码解读」模式下可见，而那条分支在上面已经 return；两条通道
+        // 都要处理，否则在解读区点节点没反应。侧栏普通模式走这里。
+        void this.jumpToGraphNode(message.path, message.line);
         return;
       case 'copy':
         void this.copyAll();

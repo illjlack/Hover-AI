@@ -105,6 +105,9 @@
       '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
       '  <section id="code-analysis" hidden aria-live="polite"></section>' +
+      // 小图排在调用清单之前：图里的每个节点与证据都按钮化，清单仍是「全量列表」，
+      // 图只是同一条关系的更短说法（见 `core/project/graph.ts` 文件头）。
+      '  <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
       '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
       '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
@@ -152,6 +155,7 @@
       composerContext: root.querySelector('#composer-context'),
       callers: root.querySelector('#callers'),
       callees: root.querySelector('#callees'),
+      graph: root.querySelector('#graph'),
       send: root.querySelector('#send'),
       stop: root.querySelector('#stop'),
       elapsed: root.querySelector('#elapsed'),
@@ -259,6 +263,9 @@
       codeAnalysis: next.codeAnalysis,
       incomingCalls: next.incomingCalls,
       outgoingCalls: next.outgoingCalls,
+      // 图由调用关系派生，但 `callGraph` 是独立字段：将来加「跨两跳」时它会在调用
+      // 分组没变的情况下变化，不进签名就会永远显示旧图。
+      callGraph: next.callGraph,
       layers: next.layers,
       turns: next.turns,
       // 归档区也是可见数据：切符号/展开归档时即使 turns 恰好没变也要重画。
@@ -301,6 +308,7 @@
     renderLevels(next, analyzing);
     renderCallSection(dom.callers, next.incomingCalls, '谁调用了它', true);
     renderCallSection(dom.callees, next.outgoingCalls, '它调用谁', false);
+    renderCallGraph(next.callGraph);
     dom.sections.hidden = analyzing;
     dom.chat.hidden = analyzing && !next.codeAnalysis.chat;
     dom.composer.hidden = dom.chat.hidden;
@@ -373,6 +381,89 @@
   function jumpToCallSite(id) {
     return function () {
       postAction({ type: 'jump-to-call', id: id });
+    };
+  }
+
+  /**
+   * 小图渲染（`core/project/graph.ts` 的 `ReadingGraph`）。
+   *
+   * 不画 SVG：窄到 320px 的侧栏里坐标布局只剩几像素的呼吸空间，而「谁调用谁」本来
+   * 就是有方向的几层列表——用缩进 + 箭头字符表达方向，比在 canvas 里算布局更稳，
+   * 也没有 `createElementNS` 的兼容问题（测试用的 mini-dom 就没有）。
+   *
+   * 结构：
+   * - 上游（调用者）一层，每条边一行「调用者 ——调用→ 当前符号」，行首按钮跳调用点；
+   * - 当前符号一行，加粗；
+   * - 下游（被调用者）一层，每条边一行「当前符号 ——调用→ 被调用者」。
+   *
+   * 证据等级不是 `static` 时在标题旁写一句，避免读者把推断的边当成 clangd 的事实。
+   */
+  function renderCallGraph(graph) {
+    if (!dom || !dom.graph) return;
+    var section = dom.graph;
+    section.textContent = '';
+    section.hidden = !graph || graph.kind !== 'ready';
+    if (section.hidden) return;
+    var data = graph.graph;
+    if (!data || !Array.isArray(data.edges) || data.edges.length === 0) {
+      section.hidden = true;
+      return;
+    }
+
+    var header = el('div', 'panel-callers-head');
+    header.appendChild(el('h2', 'panel-section-title', '调用关系图'));
+    if (data.evidence !== 'static') {
+      header.appendChild(el('span', 'panel-graph-badge',
+        data.evidence === 'partial' ? '部分边为推断' : '关系为推断'));
+    }
+    section.appendChild(header);
+
+    var byId = {};
+    for (var node of data.nodes || []) byId[node.id] = node;
+
+    var upstream = el('ul', 'panel-graph-list');
+    var downstream = el('ul', 'panel-graph-list');
+    for (var edge of data.edges) {
+      if (edge.to === data.root) upstream.appendChild(graphEdgeRow(edge, byId, true));
+      else if (edge.from === data.root) downstream.appendChild(graphEdgeRow(edge, byId, false));
+    }
+
+    var root = byId[data.root];
+    if (upstream.childNodes.length > 0) {
+      section.appendChild(el('div', 'panel-graph-label', '调用者'));
+      section.appendChild(upstream);
+    }
+    if (root) {
+      var rootRow = el('div', 'panel-graph-root');
+      rootRow.appendChild(el('span', 'panel-graph-name', root.name));
+      section.appendChild(rootRow);
+    }
+    if (downstream.childNodes.length > 0) {
+      section.appendChild(el('div', 'panel-graph-label', '被调用'));
+      section.appendChild(downstream);
+    }
+  }
+
+  /** 一行边：端点名字 + 方向 + 证据位置按钮（没有证据就只写推断）。 */
+  function graphEdgeRow(edge, byId, incoming) {
+    var row = el('li', 'panel-graph-edge');
+    var other = byId[incoming ? edge.from : edge.to];
+    var name = el('span', 'panel-graph-name', other ? other.name : (incoming ? edge.from : edge.to));
+    name.title = other ? other.path + ':' + other.line : '';
+    row.appendChild(name);
+    row.appendChild(el('span', 'panel-graph-verb', edge.label || '调用'));
+    if (edge.evidence) {
+      var link = button(edge.evidence.path + ':' + edge.evidence.line, 'panel-call-site panel-graph-evidence');
+      link.title = '跳到支撑这条关系的代码';
+      link.addEventListener('click', jumpToGraphNode(edge.evidence.path, edge.evidence.line));
+      row.appendChild(link);
+    }
+    return row;
+  }
+
+  function jumpToGraphNode(path, line) {
+    return function () {
+      postAction({ type: 'jump-to-graph-node', path: path, line: line });
     };
   }
 

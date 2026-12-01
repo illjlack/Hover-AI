@@ -25,7 +25,8 @@ import type { AgentTooling } from '../core/agent/types.ts';
 import { createAgentTools } from './agent-tools.ts';
 // `FollowupTurn` 的定义在 prompt 层（`core/followup.ts` 只是 import 未转出），
 // 这里直接认它的唯一来源，不从执行器绕一层。
-import type { FollowupTurn } from '../core/prompt/followup.ts';
+import type { FollowupTrailStep, FollowupTurn } from '../core/prompt/followup.ts';
+import type { TrailFrom } from '../core/project/types.ts';
 import { langFromPath } from '../core/cache/key.ts';
 import { extractSymbol } from '../core/parse/extract.ts';
 import type { TagIndex } from '../core/index/ctags.ts';
@@ -576,6 +577,14 @@ export interface ExplainerOptions {
    */
   budget?: BudgetGuard;
   /**
+   * 阅读路径（`core/project/trail.ts`）：这次阅读里**当前符号之前**看过的位置。
+   *
+   * 只给追问（L4）用：`createFollowupRequester` 在拼 prompt 前按当前符号取一次快照。
+   * 做成函数而不是快照，是因为路径在面板生命周期里一直在变、而本函数只建一次。
+   * 缺省即「没有路径」，追问 prompt 与引入这一项之前逐字节相同。
+   */
+  trailFor?: (symbol: PanelSymbol) => readonly FollowupTrailStep[];
+  /**
    * tags 索引（`core/index/ctags.ts`），**可选**。悬停与面板的 L0–L3 共用这一份。
    *
    * 传入时 `extract` 会拿到它：`callees` 每条边带真实定义位置、跨文件限定名按
@@ -615,6 +624,17 @@ export interface ExplainerOptions {
    * `extension.ts` 在注册悬停/面板时打开它，生产路径才有这条能力，测试与 CLI 不受影响。
    */
   definitionLookup?: boolean;
+  /**
+   * 本文件所属模块的一句话角色（`{{module_role}}` 的值），**可选**。
+   *
+   * 缺省时 `ctx.moduleRole` 保持 `extract` 的 `null`，prompt 与 `content_key` 都与
+   * 引入这一项之前逐字节相同。传入时角色既写进 L0/L1 的 user 段，也参与
+   * `project_ctx_version` 派生（见 `core/prompt/version.ts`）。
+   *
+   * 为什么是回调而不是一次查表：地图在后台建，同一激活内会从「未就绪」变成「就绪」，
+   * 每次解释时现查才能拿到最新值；做成快照会让先后的解释用不同的版本口径。
+   */
+  moduleRoleFor?: (ref: SymbolRef) => string | null;
 }
 
 function createExplainerRuntime(opts: ExplainerOptions): ExplainerRuntime {
@@ -737,6 +757,8 @@ export interface L0L1ExplainerDeps {
    * 不启动 VS Code 也能覆盖「探测结果如何进入 prompt」。
    */
   definitionProbeFor?: (ref: SymbolRef, signal: AbortSignal) => Promise<DefinitionProbe>;
+  /** 所属模块的一句话角色；与 `ExplainerOptions.moduleRoleFor` 同一含义。 */
+  moduleRoleFor?: (ref: SymbolRef) => string | null;
 }
 
 /**
@@ -853,6 +875,9 @@ export function createL0L1Explainer(
       // 定义探测只在 L1 发生；缺省时不带这个键（`explain.ts` 据此保持改造前的 prompt
       // 与 `degraded` 逐字节不变）。
       ...(definitionProbe !== undefined ? { definitionProbe } : {}),
+      // 所属模块角色：缺省时不带这个键，`ctx.moduleRole` 保持 `extract` 的 null，
+      // prompt 与 key 都与改造前逐字节相同。
+      ...(deps.moduleRoleFor !== undefined ? { moduleRoleFor: deps.moduleRoleFor } : {}),
     };
 
     // 到这里所有「发不出去」的前置条件都过了，这次 `run` 一定会走到网关（或在其内部
@@ -898,6 +923,7 @@ function makeL0L1Explainer(
   tagIndex?: TagIndex,
   tagIndexFor?: (ref: SymbolRef) => TagIndex | undefined,
   definitionLookup = false,
+  moduleRoleFor?: (ref: SymbolRef) => string | null,
 ): ReturnType<typeof createL0L1Explainer> {
   return createL0L1Explainer({
     source: resolveDocumentText,
@@ -912,6 +938,7 @@ function makeL0L1Explainer(
     ...(tagIndex !== undefined ? { tagIndex } : {}),
     ...(tagIndexFor !== undefined ? { tagIndexFor } : {}),
     ...(definitionLookup ? { definitionProbeFor: probeDefinitionForRef } : {}),
+    ...(moduleRoleFor !== undefined ? { moduleRoleFor } : {}),
   });
 }
 
@@ -944,6 +971,7 @@ export function createHoverExplainer(opts: ExplainerOptions): ReturnType<typeof 
     opts.tagIndex,
     opts.tagIndexFor,
     opts.definitionLookup === true,
+    opts.moduleRoleFor,
   );
 }
 
@@ -1130,6 +1158,16 @@ const FOLLOWUP_DETAIL = 'full' as const;
  */
 const L1_SECTION_TITLES: readonly string[] = Object.freeze(['做什么', '为什么']);
 
+/** 阅读路径的来源 → 给模型看的中文说法。未知值原样保留（不吞掉信息）。 */
+const TRAIL_FROM_LABELS: Readonly<Record<TrailFrom, string>> = Object.freeze({
+  hover: '从悬停卡片打开',
+  panel: '从命令或链接打开',
+  fuzzy: '模糊跳转',
+  graph: '从关系图点进来',
+  project: '从「问项目」挑的入口',
+  selection: '从选中代码打开',
+});
+
 /** `langFromPath` 的 `lang` → prompt 的 `languageId` 标签（`prompt/followup.ts` 的 `LANGUAGE_LABELS` 认这套值）。 */
 const LANGUAGE_ID_BY_LANG: Readonly<Record<'cpp' | 'c' | 'ets' | 'ts', string>> = Object.freeze({
   cpp: 'cpp',
@@ -1178,6 +1216,18 @@ export interface FollowupRequesterDeps {
    * 缺省不做额度判定。
    */
   budget?: BudgetGuard;
+  /**
+   * 阅读路径：这次阅读里，**当前符号之前**看过的位置（从早到晚）。
+   *
+   * 追问时用它让模型知道「我们正在研究哪条路径」，而不是把每个新符号当孤立对象解释
+   * （见 `core/project/trail.ts`）。返回空数组即「没有路径或当前符号是起点」——此时
+   * prompt 与加入这一项之前逐字节相同。
+   *
+   * 为什么是查询函数而不是快照：阅读路径在面板生命周期里一直在变（每次 `showSymbol`
+   * 都会走一步），而 `createFollowupRequester` 只建一次。传函数让它每次追问都读到
+   * 当时的值，不必在每次切符号时重建请求器。
+   */
+  trailFor?: (symbol: PanelSymbol) => readonly FollowupTrailStep[];
 }
 
 /**
@@ -1294,8 +1344,25 @@ export function createFollowupRequester(
       : undefined;
     if (agent === undefined) deps.budget?.record('interactive');
 
+    // 阅读路径：只取**当前符号之前**的步骤，并把 `from` 翻成中文说法（prompt 是给
+    // 模型读的，「fuzzy」不如「模糊跳转」清楚）。空数组时不传键，`runFollowup` 与
+    // `buildFollowupPrompt` 都会落到「没有路径」的分支。
+    const trail: FollowupTrailStep[] = (deps.trailFor?.(symbol) ?? []).map((step) => ({
+      name: step.name,
+      relPath: step.relPath,
+      line: step.line,
+      ...(step.from !== undefined ? { from: TRAIL_FROM_LABELS[step.from as TrailFrom] ?? step.from } : {}),
+    }));
+
     const result = await run(
-      { symbol: symbolInput, question, history: turns, signal, ...(agent !== undefined ? { agent } : {}) },
+      {
+        symbol: symbolInput,
+        question,
+        history: turns,
+        signal,
+        ...(trail.length > 0 ? { trail } : {}),
+        ...(agent !== undefined ? { agent } : {}),
+      },
       {
         complete: (options) => (deps.createClient?.(snapshot, token) ?? new LlmClient(snapshot.runtime, token)).complete(options),
         systemPrefix: buildExplainSystem(projectProfileFor(ref)),
@@ -1399,6 +1466,7 @@ export function createPanelExplainer(opts: ExplainerOptions): {
     opts.tagIndex,
     opts.tagIndexFor,
     opts.definitionLookup === true,
+    opts.moduleRoleFor,
   );
 
   // L2/L3 与 L0/L1 共用同一份 prev 缓存：前者读、后者在成功后写（写入由调用方完成，
@@ -1455,6 +1523,7 @@ export function createPanelExplainer(opts: ExplainerOptions): {
     logger: opts.logger,
     prev,
     ...(opts.budget !== undefined ? { budget: opts.budget } : {}),
+    ...(opts.trailFor !== undefined ? { trailFor: opts.trailFor } : {}),
   });
 
   return { explain, explainDeep, followup, prev };

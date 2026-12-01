@@ -330,3 +330,39 @@ test('explain: ordinal 参与 key —— 仅改 ordinal 会让 key 变', async (
   const k1 = contentKey({ ...base, ordinal: 1 });
   assert.notEqual(k0, k1, 'ordinal 变化必须让 key 变');
 });
+
+test('explain: moduleRoleFor 返回角色时写进 ctx.moduleRole，并改变 key（模块角色进缓存键）', async () => {
+  const base = makeDeps({
+    extraction: makeCtx(),
+    client: { complete: async () => makeResult('{"text":"x"}') },
+  });
+  // `explain()` 会原地写 `ctx.degraded` / `ctx.moduleRole`；测试替身必须每次返回新对象，
+  // 否则第一次调用写进的角色会留在同一个对象上、污染第二次（与生产里 `extractSymbol`
+  // 每次新建 context 的行为一致）。
+  const fresh: ExplainDeps = { ...base, extractSymbol: () => makeCtx() };
+  const withRole: ExplainDeps = { ...fresh, moduleRoleFor: () => '渲染服务进程的服务端实现' };
+  const withoutRole: ExplainDeps = { ...fresh, moduleRoleFor: () => null };
+
+  const a = await explain(makeRef(), 'src', withRole, makeOpts({ dryRun: true }));
+  const b = await explain(makeRef(), 'src', withoutRole, makeOpts({ dryRun: true }));
+
+  assert.equal(a.ctx.moduleRole, '渲染服务进程的服务端实现');
+  assert.equal(b.ctx.moduleRole, null, '回调返回 null 时不填，保持 extract 的值');
+  assert.notEqual(a.key, b.key, '同一符号在有/无模块角色时必须是两个 key，否则缓存会用旧答案命中');
+  // 角色出现在 L0 的 user 段（模板里的「所在模块的角色：」那一行）。
+  assert.match(a.prompt.user, /所在模块的角色：渲染服务进程的服务端实现/);
+  assert.match(b.prompt.user, /所在模块的角色：所属模块未知/);
+});
+
+test('explain: 不传 moduleRoleFor 时 prompt 与 key 与传入「返回 null」完全一致', async () => {
+  const base = makeDeps({
+    extraction: makeCtx(),
+    client: { complete: async () => makeResult('{"text":"x"}') },
+  });
+  const fresh: ExplainDeps = { ...base, extractSymbol: () => makeCtx() };
+  const absent = await explain(makeRef(), 'src', fresh, makeOpts({ dryRun: true }));
+  const withNull = await explain(makeRef(), 'src', { ...fresh, moduleRoleFor: () => null }, makeOpts({ dryRun: true }));
+
+  assert.equal(absent.key, withNull.key);
+  assert.equal(absent.prompt.user, withNull.prompt.user);
+});

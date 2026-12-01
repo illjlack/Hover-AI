@@ -55,6 +55,9 @@ import type { BudgetStore } from './vscode/budget-store.ts';
 import { gotoFuzzy } from './vscode/fuzzy.ts';
 import { askProject, projectMapServiceFor, workspaceRootForMap } from './vscode/project-map.ts';
 import type { ProjectMapService } from './core/project/service.ts';
+import { moduleRoleOf } from './core/project/module-role.ts';
+import type { Trail } from './core/project/trail.ts';
+import { EMPTY_TRAIL, pushTrail, trailForPrompt } from './core/project/trail.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './vscode/config.ts';
 import {
@@ -211,6 +214,16 @@ interface ExtensionState {
     /** 后台扫描的取消句柄；`deactivate` 时 abort。建图完成后仍保留（幂等 abort）。 */
     abort: AbortController;
   } | null;
+  /**
+   * 阅读路径：用户这次阅读里看过哪些符号、按什么顺序（从早到晚）。
+   *
+   * 追问时把最近几步写进 prompt，模型才知道「我们正在研究哪条路径」，而不是把每个
+   * 新符号当孤立对象解释。**跨符号**，所以不属于 `PanelState`（那个换符号就重建），
+   * 也不落盘：阅读路径的生命周期是「这次阅读」，重启后从头开始是合理的。
+   *
+   * 纯函数在 `core/project/trail.ts`；这里只持有当前值。
+   */
+  trail: Trail;
 }
 
 /** 当前激活实例的状态。`deactivate` 置空。 */
@@ -271,6 +284,8 @@ interface HoverDeps {
   createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
   gateway(): GatewayState;
   hasToken(): boolean | null;
+  /** 本文件所属模块的一句话角色（项目地图就绪后才有值）。悬停与面板共用同一份。 */
+  moduleRoleFor(ref: SymbolRef): string | null;
 }
 
 /**
@@ -384,6 +399,9 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
     // 悬停的 L1 补「定义位置」：一次带 150ms 硬上限的定义查询，失败静默、不发额外
     // 网关请求。L0 不做（一句话简介不需要），由 `createL0L1Explainer` 按层判定。
     definitionLookup: true,
+    // 所属模块：从已经建好的项目地图里取「最近的有摘要目录」的一句话。地图未就绪时
+    // 返回 null，prompt 写「所属模块未知」，与引入这一项之前逐字节相同。
+    moduleRoleFor: deps.moduleRoleFor,
   });
   // ── 持久缓存层：内存 LRU（core 内）→ 持久缓存（本层）→ 网关（baseExplainer） ──
   // 内存命中在 `resolveContentHover` 的 `decide()` 里就返回了，根本走不到这里；本层
@@ -400,6 +418,7 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
       ? profileGlossaryOf(stateRef, deps.extensionPath, deps.logger)
       : EMPTY_GLOSSARY,
     tagIndexFor,
+    moduleRoleFor: deps.moduleRoleFor,
     logger: deps.logger,
   });
   // SQLite 的 files.rel_path 在库内唯一，多根工作区不能共用该库。
@@ -458,6 +477,8 @@ interface PanelDepsCtx {
   extensionPath: string;
   getToken: ReadConnectionToken;
   createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
+  /** 所属模块的一句话角色（与 `HoverDeps.moduleRoleFor` 同一个回调）。 */
+  moduleRoleFor: (ref: SymbolRef) => string | null;
 }
 
 /** 由 `relPath` 定位符号所在文档的 URI：先找已打开文档，再按工作区文件夹拼绝对路径。 */
@@ -503,6 +524,13 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // 面板的 L1 也补「定义位置」（与悬停同一份探测）：面板里看到的 L1 与悬停里的
     // 应由同一套材料生成，否则同一符号两处内容会不一致。
     definitionLookup: true,
+    // 所属模块：与悬停同一个回调，同一符号在两处拿到同一角色（见 `moduleRoleForRef`）。
+    moduleRoleFor: deps.moduleRoleFor,
+    // 阅读路径：追问时把「这次阅读此前看过、且不是当前符号」的最近几步拼进 prompt，
+    // 模型才知道「我们正在研究哪条路径」（`core/project/trail.ts`）。
+    // 每次追问现取快照：请求发出后再切符号会改掉那个数组，而这次问题的上下文应当
+    // 定格在发问那一刻。
+    trailFor: (symbol) => trailForPrompt(stateRef.trail, symbol.symbolId),
   });
 
   const syntax = () => profileSyntaxOf(stateRef, deps.extensionPath, deps.logger);
@@ -836,6 +864,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     },
     profileInputs: { syntax: null, glossary: null },
     projectMap: null,
+    trail: EMPTY_TRAIL,
   };
   state = stateRef;
 
@@ -874,6 +903,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       refreshStatus(stateRef, statusBar, 'ready', snapshot.runtime.provider === 'openai' ? 'OpenAI 已连接' : undefined);
     });
   };
+  // ── 所属模块的一句话角色（`{{module_role}}`）────────────────────────────────
+  // 材料来自项目地图：自底向上找最近的、带摘要的目录条目，取摘要首句。
+  // 地图尚未建立（用户还没跑过「问项目」、或扫描未完成）时返回 null，讲解照常生成，
+  // 只是这一行写「所属模块未知」。**不为了填这一行去触发一次全仓扫描**：悬停是热路径，
+  // 它在后台扫 20 万目录的代价远大于一句模块定位；扫描由「问项目」按需发起。
+  //
+  // 悬停与面板共用这一个回调（`HoverDeps.moduleRoleFor` / `ExplainerOptions.moduleRoleFor`）：
+  // 两处若取到不同角色，同一个符号在悬停与面板里会算出不同的 `content_key`。
+  const moduleRoleForRef = (ref: SymbolRef): string | null => {
+    const service = stateRef.projectMap?.service;
+    if (service === undefined || !service.ready) return null;
+    return moduleRoleOf(service.moduleForPath(ref.relPath));
+  };
+
   const hoverDeps: HoverDeps = {
     logger,
     statusBar,
@@ -882,6 +925,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     createClient,
     gateway: () => live.gatewayState,
     hasToken: () => live.hasTokenFlag,
+    moduleRoleFor: moduleRoleForRef,
   };
   // 面板和悬停共享凭据与实际请求的连接结论。
   const panelDeps: PanelDepsCtx = {
@@ -890,6 +934,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     extensionPath: context.extensionUri.fsPath,
     getToken: hoverDeps.getToken,
     createClient,
+    moduleRoleFor: hoverDeps.moduleRoleFor,
   };
 
   // ── 「问项目」的地图服务：先读盘，再后台增量重扫 ────────────────────────────
@@ -1427,6 +1472,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }),
         ),
       clearPanelChat: () => withPanel(async (panel) => panel.clearChat()),
+      // 记一步阅读路径。命令层在**打开讲解**时调用它（`explainDeeper` / `showRelations`
+      // 等「从当前符号继续」的命令不记，见 `commands.ts` 的 `trailFrom`）。
+      // 只改扩展级状态，不做任何 IO、不推 webview：路径是追问的输入，不是界面元素。
+      recordTrail: (symbol, from) => {
+        stateRef.trail = pushTrail(stateRef.trail, symbol, from);
+        logger.info('trail.push', { symbolId: symbol.symbolId, from, steps: stateRef.trail.length });
+      },
     }),
   );
 

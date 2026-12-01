@@ -465,6 +465,23 @@ test('parseInboundMessage：多余字段被忽略（不抛错、不夹带）', (
   assert.deepEqual(parsed, { type: 'locate' });
 });
 
+test('parseInboundMessage：jump-to-graph-node 只接受工作区内相对路径与正整数行号', () => {
+  assert.deepEqual(parseInboundMessage({ type: 'jump-to-graph-node', path: 'src/a.cpp', line: 12 }), {
+    type: 'jump-to-graph-node',
+    path: 'src/a.cpp',
+    line: 12,
+  });
+  // 绝对路径、反斜杠、盘符/协议冒号、`..` 段一律拒绝——这些都是拼 `Uri` 时能指到
+  // 工作区之外的写法。
+  for (const path of ['/etc/passwd', 'src\\a.cpp', 'C:/a.cpp', 'file:///a.cpp', '../a.cpp', 'src/../a.cpp', '', '  ']) {
+    assert.equal(parseInboundMessage({ type: 'jump-to-graph-node', path, line: 1 }), null, path);
+  }
+  for (const line of [0, -1, 1.5, '12', null, undefined]) {
+    assert.equal(parseInboundMessage({ type: 'jump-to-graph-node', path: 'src/a.cpp', line }), null, String(line));
+  }
+  assert.equal(parseInboundMessage({ type: 'jump-to-graph-node', path: 'src/a.cpp' }), null);
+});
+
 /* ------------------------------------------------------------------ */
 /* toRenderTree                                                        */
 /* ------------------------------------------------------------------ */

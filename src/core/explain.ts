@@ -45,7 +45,7 @@ import { extractSymbol } from './parse/extract.ts';
 import type { TagIndex } from './index/ctags.ts';
 import type { SyntaxHandle } from './parse/treesitter.ts';
 import { contentKey, langFromPath } from './cache/key.ts';
-import { PROMPT_VERSIONS } from './prompt/version.ts';
+import { PROMPT_VERSIONS, projectCtxVersionWith } from './prompt/version.ts';
 import { buildGlossaryBlock } from './prompt/glossary.ts';
 import type { GlossaryEntry } from './prompt/glossary.ts';
 import { buildExplainPrompt } from './prompt/explain.ts';
@@ -162,6 +162,19 @@ export interface ExplainDeps {
    * 为什么不在 `ExplainOptions` 里：它是随符号而来的宿主事实，不是某次调用的选项。
    */
   definitionProbe?: DefinitionProbe;
+  /**
+   * 补充 7：本文件所属模块的一句话角色（`{{module_role}}` 的值）。
+   *
+   * 为什么是回调而不是让 `extract` 去查：模块归属来自**项目地图**（`core/project/`），
+   * 而 `extractSymbol` 只认源码与索引，两者是不同的数据源。做成窄回调，core 不必知道
+   * 「地图怎么建、存在哪」，宿主（`src/vscode/adapters.ts`）从已经建好的地图里取一次。
+   *
+   * 传了且返回非空时：写进 `ctx.moduleRole`，并且 `content_key` 的 `project_ctx_version`
+   * 段改用 `projectCtxVersionWith(role)`——不这么做，地图就绪前后生成的同一符号内容会
+   * 撞在同一个 key 上（详见 `prompt/version.ts`）。缺省 / 返回 `null` 时 `ctx.moduleRole`
+   * 保持 `extract` 给的值（当前恒为 `null`），prompt 与 key 都与改造前**逐字节相同**。
+   */
+  moduleRoleFor?: (ref: SymbolRef) => string | null;
 }
 
 /**
@@ -235,7 +248,9 @@ function computeContentKey(
     signature: ctx.signature ?? '',
     body: ctx.codeBody ?? '',
     glossaryVersion: versions.glossary,
-    projectCtxVersion: versions.projectCtx,
+    // 角色进 key：`{{module_role}}` 是 user 段的一部分，地图就绪前后同一符号的
+    // 内容不同。没有角色时与 `versions.projectCtx` 完全相同（见 `projectCtxVersionWith`）。
+    projectCtxVersion: projectCtxVersionWith(versions.projectCtx, ctx.moduleRole),
     explanationIdentity,
   });
 }
@@ -333,6 +348,16 @@ export async function explain(
     ctx.degraded = { ...ctx.degraded, clangd: probe.clangd };
   }
   const definition = probe?.definition ?? undefined;
+
+  // ── 1.6 模块角色回填（可选）─────────────────────────────────────────────
+  // 只在宿主传了回调、且返回非空时生效；缺省时 `ctx.moduleRole` 与 prompt 都逐字节
+  // 不变。角色同时进 `content_key`（见 `computeContentKey`），理由在
+  // `ExplainDeps.moduleRoleFor` 与 `projectCtxVersionWith` 的注释里。
+  const roleFor = deps.moduleRoleFor;
+  if (roleFor !== undefined) {
+    const role = roleFor(ref);
+    if (role !== null && role !== '') ctx.moduleRole = role;
+  }
 
   // ── 2. 缓存键 ──────────────────────────────────────────────────────────
   const key = computeContentKey(ctx, opts.layer, deps.versions, deps.explanationIdentity);

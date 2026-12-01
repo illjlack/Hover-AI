@@ -18,6 +18,7 @@
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
 import type { CodeAnalysisKind, CodeAnalysisResult } from './code-analysis.ts';
+import type { ReadingGraph } from './project/types.ts';
 
 /* ------------------------------------------------------------------ */
 /* 一、数据结构（03 §4.2 / §4.3 / §4.4）                                */
@@ -242,6 +243,17 @@ export type CallSectionState =
   | { kind: 'message'; message: string }
   | { kind: 'ready'; groups: CallGroup[] };
 
+/**
+ * 小图在面板上的三种形态。
+ *
+ * `graph` 里的节点 id 与 `CallSite.id` 无关（那是调用点，这是符号位置），所以点节点
+ * 走的是另一条消息 `jump-to-graph-node`，由控制器把 `path:line` 翻成真位置。
+ */
+export type CallGraphState =
+  | { kind: 'loading' }
+  | { kind: 'message'; message: string }
+  | { kind: 'ready'; graph: ReadingGraph };
+
 export type PanelCodeAnalysis = { id: number; kind: CodeAnalysisKind; subtitle: string; sourceLine?: number; canShowCalls?: boolean } & (
   | { status: 'loading' }
   | ({ status: 'ready'; chat?: {
@@ -256,6 +268,14 @@ export interface PanelState {
   codeAnalysis?: PanelCodeAnalysis;
   incomingCalls?: CallSectionState;
   outgoingCalls?: CallSectionState;
+  /**
+   * 调用关系的小图（`core/project/graph.ts`）。只在**有证据的边**存在时出现——
+   * `null` / 缺省即「这张图不值得画」，webview 不显示图区。
+   *
+   * 与 `incomingCalls`/`outgoingCalls` 同源（同一份调用关系），但用途不同：那两个是
+   * 清单（每一处调用都列出来），这张图是**一条路径的骨架**（只看「谁调谁」）。
+   */
+  callGraph?: CallGraphState;
   layers: Record<PanelLayer, LayerState>;
   /** 追问历史（按时间正序） */
   turns: ChatTurn[];
@@ -643,6 +663,15 @@ export type PanelInboundMessage =
   | { type: 'locate' }
   | { type: 'refresh-calls' }
   | { type: 'jump-to-call'; id: string }
+  /**
+   * 点了小图上的节点：`path` 是相对工作区根的路径，`line` 是 1-based 行号。
+   *
+   * 为什么不复用 `jump-to-call`：那里传的是扩展侧发出去时才知道的 site id，
+   * 而小图的节点来自 `ReadingGraph`（已翻译成相对路径），webview 手上没有 id，
+   * 只有它正在显示的那份位置。让 webview 把位置原样传回来，扩展侧再校验路径
+   * 是否真在工作区里——不信任 webview 给的字符串直接拼 `Uri`。
+   */
+  | { type: 'jump-to-graph-node'; path: string; line: number }
   | { type: 'copy' }
   | { type: 'clear-chat' }
   | { type: 'close-code-analysis' }
@@ -698,6 +727,22 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 /**
+ * 小图节点回传的路径：只接受**工作区内的相对路径**。
+ *
+ * 拒绝绝对路径、反斜杠、盘符/协议里的冒号与 `..` 段——这几类拼进
+ * `vscode.Uri.joinPath` 就能指到工作区之外。webview 是不可信输入，校验放在这里，
+ * 与 `workspaceDocumentUri` 对命令链接的口径一致。
+ */
+function graphNodePath(value: unknown): string | null {
+  const path = nonEmptyString(value);
+  if (path === null) return null;
+  if (path.startsWith('/') || /[\\:]/.test(path)) return null;
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
+  return path;
+}
+
+/**
  * 解析来自 webview 的消息。非法消息返回 null（**不抛错**，webview 是不可信输入）。
  *
  * 来源与依据：
@@ -746,6 +791,12 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'jump-to-call': {
       const id = nonEmptyString(raw['id']);
       return id === null ? null : { type, id };
+    }
+    case 'jump-to-graph-node': {
+      const path = graphNodePath(raw['path']);
+      const line = raw['line'];
+      if (path === null || typeof line !== 'number' || !Number.isInteger(line) || line <= 0) return null;
+      return { type, path, line };
     }
     case 'jump-to-selection-line': {
       const line = raw['line'];

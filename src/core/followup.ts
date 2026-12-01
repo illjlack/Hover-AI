@@ -62,7 +62,7 @@ import {
   buildFollowupPrompt,
   looksOffTopic,
 } from './prompt/followup.ts';
-import type { FollowupSymbolBlock, FollowupTurn } from './prompt/followup.ts';
+import type { FollowupSymbolBlock, FollowupTrailStep, FollowupTurn } from './prompt/followup.ts';
 import { sanitizeModelText } from './render.ts';
 import { cleanSessionAnswer, requestSessionAnswer } from './followup-session.ts';
 import { runAgentLoop } from './agent/loop.ts';
@@ -126,6 +126,13 @@ export interface FollowupInput {
   history: readonly FollowupTurn[];
   /** 用户点「停止」或面板超时都会 abort 这个 signal。 */
   signal?: AbortSignal;
+  /**
+   * 阅读路径上、**当前符号之前**看过的位置（从早到晚）。
+   *
+   * 缺省即「没有路径」：prompt 与加入这一项之前逐字节相同（`prompt/followup.ts` 的
+   * `renderTrailBlock` 在空数组时不打印任何段标题）。
+   */
+  trail?: readonly FollowupTrailStep[];
   /**
    * 可选的「主动查资料」配置（agent 循环）。**缺省即改造前的单轮追问**：一次请求、
    * 一次解析，行为逐字节不变。
@@ -424,6 +431,7 @@ export async function runFollowup(
       symbol: symbolBlock,
       history: input.history,
       question,
+      ...(input.trail !== undefined && input.trail.length > 0 ? { trail: input.trail } : {}),
       promptVersion: FOLLOWUP_PROMPT_VERSION,
     });
 

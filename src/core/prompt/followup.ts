@@ -48,6 +48,17 @@ export const FOLLOWUP_ANSWER_CHAR_LIMIT = 300;
 const MAX_HISTORY_TURNS = 2;
 
 /**
+ * 阅读路径在 prompt 里的上限。
+ *
+ * 与存储上限（`core/project/types.ts` 的 `MAX_TRAIL_STEPS` = 8）分开：那 8 步是给界面
+ * 显示「我走过哪」的，prompt 只引用最近 5 步——再多会把符号材料的字数预算挤掉，
+ * 而更早的步骤对「这里」的指代已经没用了。
+ *
+ * **唯一定义**在这里，`core/project/types.ts` 与 `trail.ts` 都引用它，不各写一份。
+ */
+export const TRAIL_PROMPT_STEPS = 5;
+
+/**
  * 一轮完成的问答。
  *
  * 只存文本，不存时间戳 / id：拼 prompt 只需要这两段文本，别的字段在本模块用不上
@@ -87,8 +98,30 @@ export interface FollowupPromptInput {
   history: readonly FollowupTurn[];
   /** 本轮问题。 */
   question: string;
+  /**
+   * 阅读路径：这次阅读里在此之前看过、且**不是**当前符号的位置（从早到晚）。
+   *
+   * 缺省 / 空数组时 prompt 与本字段加入之前**逐字节相同**（不打印路径标题、不留空行）。
+   */
+  trail?: readonly FollowupTrailStep[];
   /** prompt 版本，写进 `PromptParts.meta` 供日志。 */
   promptVersion: number;
+}
+
+/**
+ * 阅读路径上的一步（prompt 只需要这四样）。
+ *
+ * 与 `core/project/types.ts` 的 `TrailStep` 结构兼容；这里单独声明是为了让 prompt 层
+ * 不依赖项目地图模块——CLI 与测试可以只给这四字段。
+ */
+export interface FollowupTrailStep {
+  name: string;
+  /** 相对工作区根的路径。 */
+  relPath: string;
+  /** 1-based 行号。 */
+  line: number;
+  /** 怎么来到这一步的（中文说法，由调用方翻译好）。 */
+  from?: string;
 }
 
 /** 组装结果。 */
@@ -101,6 +134,8 @@ export interface FollowupPromptParts {
     promptVersion: number;
     /** 实际带了几轮历史。 */
     historyTurns: number;
+    /** 实际带了几步阅读路径。 */
+    trailSteps: number;
     /** 本轮的字符预算（`FOLLOWUP_ANSWER_CHAR_LIMIT`）。 */
     charBudget: number;
   };
@@ -149,6 +184,24 @@ function renderSymbolBlock(symbol: FollowupSymbolBlock): string {
 }
 
 /**
+ * 阅读路径块。没有路径时返回空数组（调用方据此不打印段标题，保证逐字节不变）。
+ *
+ * 为什么值得占 prompt 的字数：用户问「这里为什么要把这个对象传下去」时，「这里」
+ * 指的是**当前符号**，而「这个对象」的来源往往在上一步读过的函数里。只看当前符号，
+ * 模型只能就代码论代码；知道前面读过谁，它才能说「上一步 `Foo::run` 里创建了它」。
+ */
+function renderTrailBlock(trail: readonly FollowupTrailStep[]): string[] {
+  if (trail.length === 0) return [];
+  const lines = ['', '【阅读路径（在这之前看过的位置，从早到晚）】'];
+  trail.forEach((step, index) => {
+    const from = step.from === undefined || step.from === '' ? '' : `（${step.from}）`;
+    lines.push(`${index + 1}. ${step.name} — ${step.relPath}:${step.line}${from}`);
+  });
+  lines.push('路径的最后一项是当前符号；用户说「这里」指的就是它。');
+  return lines;
+}
+
+/**
  * 组装追问 prompt（`03` §4.4）。
  *
  * `system` 原样返回 `input.systemPrefix`；所有随符号变化的内容都进 `user`。
@@ -157,9 +210,11 @@ export function buildFollowupPrompt(input: FollowupPromptInput): FollowupPromptP
   // 兜底截断：取最后 2 轮，保持时间正序。用 slice(-N) 而不是 reverse，
   // 因为历史是时间正序的数组，slice 天然保住顺序；reverse 再 reverse 容易写错。
   const history = input.history.slice(-MAX_HISTORY_TURNS);
+  const trail = (input.trail ?? []).slice(-TRAIL_PROMPT_STEPS);
 
   const lines: string[] = [
     renderSymbolBlock(input.symbol),
+    ...renderTrailBlock(trail),
     '',
     '【已有对话（最近 2 轮，按时间正序）】',
   ];
@@ -197,6 +252,7 @@ export function buildFollowupPrompt(input: FollowupPromptInput): FollowupPromptP
     meta: {
       promptVersion: input.promptVersion,
       historyTurns: history.length,
+      trailSteps: trail.length,
       charBudget: FOLLOWUP_ANSWER_CHAR_LIMIT,
     },
   };

@@ -667,6 +667,42 @@ test('窄视图（<320px）：分区变成 <details>，L3 默认折叠、L0–L2
 /* 十、协议一致性：webview 发出的每一种消息都能被扩展侧解析              */
 /* ------------------------------------------------------------------ */
 
+test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-node', async () => {
+  const h = await startPanel();
+  await h.pushState({
+    symbol: sym(),
+    callGraph: { kind: 'ready', graph: {
+      title: 'RSMainThread::Init',
+      root: 'src/rs_main_thread.cpp:268:RSMainThread::Init',
+      nodes: [
+        { id: 'src/rs_main_thread.cpp:268:RSMainThread::Init', name: 'RSMainThread::Init', path: 'src/rs_main_thread.cpp', line: 268, kind: 'function' },
+        { id: 'src/main.cpp:40:main', name: 'main', path: 'src/main.cpp', line: 40, kind: 'function' },
+        { id: 'src/loop.cpp:12:Loop::Run', name: 'Loop::Run', path: 'src/loop.cpp', line: 12, kind: 'function' },
+      ],
+      edges: [
+        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', evidence: { path: 'src/main.cpp', line: 44 } },
+        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', evidence: { path: 'src/rs_main_thread.cpp', line: 300 } },
+      ],
+      evidence: 'static',
+    } },
+  });
+  const graph = h.byId('graph');
+  assert.equal(graph.hidden, false);
+  assert.match(graph.textContent, /RSMainThread::Init/);
+  assert.match(graph.textContent, /main/);
+  assert.match(graph.textContent, /Loop::Run/);
+
+  // 证据按钮：点击把「支撑这条关系的代码位置」传回扩展侧。
+  graph.querySelector('.panel-graph-evidence')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-graph-node', path: 'src/main.cpp', line: 44 });
+});
+
+test('小图：没有可画的关系时整块 hidden，不占空间', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  assert.equal(h.byId('graph').hidden, true, '没有 callGraph 时不应显示图区');
+});
+
 test('协议：面板发出的全部消息都能被 parseInboundMessage 接受', async () => {
   const h = await startPanel();
   await h.pushState({ symbol: sym(), busy: true, busyElapsedMs: 0 });

@@ -147,8 +147,13 @@ export type TrailFrom = 'hover' | 'panel' | 'fuzzy' | 'graph' | 'project' | 'sel
 /** 阅读路径最多保留几步。多余的最旧步骤被丢弃。 */
 export const MAX_TRAIL_STEPS = 8;
 
-/** 追问 prompt 里最多引用几步（比存储上限少，避免挤占符号材料的字数预算）。 */
-export const TRAIL_PROMPT_STEPS = 5;
+/**
+ * 追问 prompt 里最多引用几步（比存储上限少，避免挤占符号材料的字数预算）。
+ *
+ * **唯一定义在 `core/prompt/followup.ts`**（prompt 层），这里只是转出，方便项目地图
+ * 一侧的调用方就近取用——两处各写一个 5 一定会漂移。
+ */
+export { TRAIL_PROMPT_STEPS } from '../prompt/followup.ts';
 
 /**
  * 小图的一个节点。`id` 与 `TrailStep.symbolId` 同构，点节点即可定位。
@@ -184,6 +189,14 @@ export interface GraphEdge {
 /** 一张小图。节点与边都不追求全，只收「值得读」的那些。 */
 export interface ReadingGraph {
   title: string;
+  /**
+   * 当前符号的节点 id。
+   *
+   * 为什么要显式给：webview 只拿得到节点清单，若靠「出现在入边终点、出边起点」去
+   * 猜根节点，一条边都没有的根（理论上不会出现）或将来多根图就会猜错，把「谁调用
+   * 谁」的方向画反。造图时根 id 是确定的，顺手带出去比让渲染层反推可靠。
+   */
+  root: string;
   nodes: readonly GraphNode[];
   edges: readonly GraphEdge[];
   /**

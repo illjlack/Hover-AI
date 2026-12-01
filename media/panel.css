@@ -398,6 +398,64 @@ body {
   color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
 }
 
+/* 小图：不画 SVG，用缩进列表表达「调用者 → 当前 → 被调用」。
+   列表本身与调用清单共用 `.panel-call-site`，点击行为一致。 */
+.panel-graph-badge {
+  flex: 0 0 auto;
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+  border-radius: 8px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-label {
+  margin: 6px 0 2px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-root {
+  margin: 6px 0;
+  padding: 3px 8px;
+  border-inline-start: 3px solid var(--vscode-focusBorder);
+  background: var(--vscode-editor-background);
+  overflow-wrap: anywhere;
+}
+
+.panel-graph-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.panel-graph-edge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 0 2px 10px;
+  overflow-wrap: anywhere;
+}
+
+.panel-graph-name {
+  font-weight: 600;
+}
+
+.panel-graph-verb {
+  flex: 0 0 auto;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-verb::before {
+  content: '→ ';
+}
+
+.panel-graph-evidence {
+  font-size: 0.85em;
+}
+
 .panel-content {
   white-space: pre-wrap;
   word-break: break-word;

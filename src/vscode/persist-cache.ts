@@ -50,7 +50,7 @@ import { extractSymbol } from '../core/parse/extract.ts';
 import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import type { GlossaryEntry } from '../core/prompt/glossary.ts';
 import { KIND_NOUNS } from '../core/prompt/presets.ts';
-import { glossaryVersion, PROJECT_CTX_VERSION, PROMPT_VERSIONS } from '../core/prompt/version.ts';
+import { glossaryVersion, PROJECT_CTX_VERSION, projectCtxVersionWith, PROMPT_VERSIONS } from '../core/prompt/version.ts';
 import type { SymbolKind, SymbolRef } from '../core/types.ts';
 
 /**
@@ -686,6 +686,14 @@ export interface ProfileBuilderOptions {
    * 缺省时与 `explain()` 不传索引时的行为、且同样不参与复用校验。
    */
   tagIndex?: TagIndex;
+  /**
+   * 本文件所属模块的一句话角色（与 `ExplainDeps.moduleRoleFor` 同一个回调）。
+   *
+   * 必须传同一个：画像算出的 `project_ctx_version` 要能被 `explain()` 的 `content_key`
+   * 命中。两边只要一边带角色、一边不带，查缓存时与写缓存时就是两个 key——命中率掉到 0，
+   * 而且两张表里会出现同一个符号的两份内容。
+   */
+  moduleRoleFor?: (ref: SymbolRef) => string | null;
   logger?: Logger;
 }
 
@@ -742,6 +750,9 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
     const glossary = typeof opts.glossary === 'function' ? opts.glossary(ref) : opts.glossary;
     const glossaryV = glossaryVersions.get(glossary) ?? glossaryVersion([...glossary]);
     glossaryVersions.set(glossary, glossaryV);
+    // 角色进画像的 projectCtxVersion：与 `core/explain.ts` 的 `computeContentKey` 同一个
+    // 派生函数，否则「查」与「写」算出的 key 不同（见 `ProfileBuilderOptions.moduleRoleFor`）。
+    const role = opts.moduleRoleFor?.(ref) ?? null;
     const profile: HoverContentProfile = {
       relPath: ctx.relPath,
       name: ctx.name,
@@ -753,7 +764,7 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
       kind: ctx.kind,
       line: ref.line,
       glossaryVersion: glossaryV,
-      projectCtxVersion: PROJECT_CTX_VERSION,
+      projectCtxVersion: projectCtxVersionWith(PROJECT_CTX_VERSION, role),
       ...(ref.documentUri === undefined ? {} : {
         explanationIdentity: memoryKeyOf(ref),
       }),

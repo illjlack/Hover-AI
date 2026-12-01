@@ -29,6 +29,7 @@ import { GatewayError } from '../core/llm/errors.ts';
 import type { Logger } from '../core/log.ts';
 import { layerStateForUnsupported, panelSymbolOfRef } from '../core/panel-model.ts';
 import type { PanelSymbol } from '../core/panel-model.ts';
+import type { TrailFrom } from '../core/project/types.ts';
 import { buildAnchor, documentRevisionOf, findOpenDocument, panelSymbolOf, relativePathOf, WORD_PATTERN } from './adapters.ts';
 import type { AnchorInDocument } from './adapters.ts';
 import { isCpp } from './code-analysis.ts';
@@ -152,6 +153,17 @@ export interface CommandDeps {
   askAbout?: (symbol: PanelSymbol) => Promise<void> | void;
   /** 清空当前符号的对话（`clearChat`）。不需要符号：清的是面板「当前」会话。 */
   clearPanelChat?: () => Promise<void> | void;
+  /**
+   * 记一步阅读路径（`core/project/trail.ts`）。
+   *
+   * 由 `extension.ts` 注入——阅读路径是扩展级的、跨面板状态，命令层不持有它。
+   * 未注入即「没有阅读路径」：追问 prompt 与引入这一项之前逐字节相同。
+   *
+   * `from` 说明用户是**怎么**来到这个符号的，决定路径里那一步的说明文字。只有命令层
+   * 知道这件事：同一个 `openPanel` 钩子既服务「悬停卡片点进来」也服务「命令面板 +
+   * 光标」，两者对读者是不同的入口，而钩子本身分不清。
+   */
+  recordTrail?: (symbol: PanelSymbol, from: TrailFrom) => void;
 
   /**
    * 模糊跳转（`gotoFuzzy`）的完整实现。由 `extension.ts` 装配——只有它持有令牌
@@ -872,6 +884,16 @@ function m5Handler(
     return true;
   };
 
+  /**
+   * 这一条命令对应「怎么来到这个符号」。只影响阅读路径里那一步的说明文字。
+   *
+   * - `explainDeeper` / `showRelations` / `askAbout` 都是**从当前符号继续**，不是
+   *   跳到新位置，所以不记路径——记了会让路径里出现同一个符号的重复步（`pushTrail`
+   *   虽会去重，但「再点一次深入解释」不该被算作一次移动）。
+   * - 悬停链接与光标两种来源对 `openPanel` 来说是同一个动作（打开讲解），都记 `panel`。
+   */
+  const trailFrom: TrailFrom | null = hook === 'openPanel' || hook === 'openEditorPanel' ? 'panel' : null;
+
   return async (...args: unknown[]) => {
     if (deps[hook] === undefined) {
       deps.logger.warn(`command.${hook}.no-hook`, {});
@@ -895,6 +917,7 @@ function m5Handler(
         name: symbol.name,
         source: 'hover-link',
       });
+      if (trailFrom !== null) deps.recordTrail?.(symbol, trailFrom);
       await deps[hook]?.(symbol);
       return;
     }
@@ -913,6 +936,7 @@ function m5Handler(
       name: resolved.symbol.name,
       source: 'cursor',
     });
+    if (trailFrom !== null) deps.recordTrail?.(resolved.symbol, trailFrom);
     await deps[hook]?.(resolved.symbol);
   };
 }
