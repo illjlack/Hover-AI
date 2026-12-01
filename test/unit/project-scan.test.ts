@@ -270,6 +270,44 @@ test('scanProject：收 bundle / target / readme / dir 四类条目，摘要来�
   assert.equal(dir.summary, '图形子系统 2D 渲染组件');
 });
 
+test('scanProject：bundle 描述只是目录名的拷贝时，目录摘要改用 README 首段', () => {
+  // 真实仓库里的情形：`bundle.json` 的 description 就是组件名，而 README 写着职责。
+  // 不排除这种值时，排在 README 前面的「graphic_3d」会把有信息量的那一段挤掉。
+  const root = tempDir();
+  writeFile(root, 'foundation/graphic/graphic_3d/bundle.json', JSON.stringify({
+    name: 'graphic_3d',
+    description: 'graphic_3d',
+  }));
+  writeFile(root, 'foundation/graphic/graphic_3d/README.md', '# AGP\n\nAGP is a cross-platform real-time 3D engine.');
+  // 只差分隔符的写法同样是名字拷贝：`graphic_surface` vs `"graphic surface"`。
+  writeFile(root, 'foundation/graphic/graphic_surface/bundle.json', JSON.stringify({
+    name: 'graphic_surface',
+    description: 'graphic surface',
+  }));
+  writeFile(root, 'foundation/graphic/graphic_surface/README.md', '# Surface\n\nA surface manages and transfers shared memory of graphics and media.');
+  const { map } = scanProject({ root });
+  const dir = map.entries.find((entry) => entry.kind === 'dir' && entry.path === 'foundation/graphic/graphic_3d');
+  assert.ok(dir !== undefined);
+  assert.match(dir.summary, /real-time 3D engine/u);
+  const surface = map.entries.find((entry) => entry.kind === 'dir' && entry.path === 'foundation/graphic/graphic_surface');
+  assert.ok(surface !== undefined);
+  assert.match(surface.summary, /shared memory of graphics and media/u);
+});
+
+test('scanProject：bundle 描述是有内容的一句话时仍然优先于英文 README', () => {
+  // 排除的只是「名字拷贝」，真正的描述不该被这条规则误伤。
+  const root = tempDir();
+  writeFile(root, 'foundation/graphic/graphic_2d/bundle.json', JSON.stringify({
+    name: '@ohos/graphic_2d',
+    description: '2D rendering component of the graphic subsystem',
+  }));
+  writeFile(root, 'foundation/graphic/graphic_2d/README.md', '# Graphic\n\nA much longer readme paragraph that should lose to the bundle description.');
+  const { map } = scanProject({ root });
+  const dir = map.entries.find((entry) => entry.kind === 'dir' && entry.path === 'foundation/graphic/graphic_2d');
+  assert.ok(dir !== undefined);
+  assert.equal(dir.summary, '2D rendering component of the graphic subsystem');
+});
+
 test('scanProject：没有任何标记文件的深层目录不产生 dir 条目；浅层仍收', () => {
   const root = makeTree();
   writeFile(root, 'a/b/c/d/e/deep.txt', 'x');

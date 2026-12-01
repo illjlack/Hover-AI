@@ -240,6 +240,16 @@ function lastSegment(relPath: string): string {
   return at === -1 ? relPath : relPath.slice(at + 1);
 }
 
+/**
+ * 比较名字用的归一键：小写，去掉空白、下划线与连字符。
+ *
+ * `graphic_surface` 与 `"graphic surface"` 是同一个名字的两种写法；判「描述是不是
+ * 只是把名字重复一遍」时必须把它们看作相等，否则这种描述会挡掉真正的 README 首段。
+ */
+function nameKey(text: string): string {
+  return text.toLowerCase().replace(/[\s_-]+/gu, '');
+}
+
 /** 相对根的深度：根是 0，`a/b` 是 2。 */
 function depthOf(relPath: string): number {
   if (relPath === '') return 0;
@@ -496,11 +506,23 @@ function scanDir(
   // 只有后者。英文 README 排在 bundle 之后，因为 bundle 描述通常是作者专门为组件
   // 写的、比 README 首段更聚焦。
   // 目录名本身已是最好的线索之一，所以全都缺失时不编一句废话（空串）。
+  //
+  // **和名字一样的描述不算描述**：不少 `bundle.json` 的 `description` 就是组件名的
+  // 拷贝（`graphic_3d` 的描述是 `"graphic_3d"`，`graphic_surface` 的是
+  // `"graphic surface"`——只差把下划线换成空格）。这种值排在中英文 README 前面时
+  // 会把真正写着职责的那段挤掉，而它自己不含任何信息。判定口径与上面 bundle 条目
+  // 一致（`description !== name`），另外排除「去掉分隔符后等于目录名」这一种。
   const dirName = relPath === '' ? lastSegment(root) : lastSegment(relPath);
+  const bundleSummary = bundle?.description !== undefined
+    && bundle.description !== ''
+    && bundle.description !== bundle.name
+    && nameKey(bundle.description) !== nameKey(dirName)
+    ? oneLine(bundle.description)
+    : '';
   const summary = chineseReadme?.summary !== undefined && chineseReadme.summary !== ''
     ? oneLine(chineseReadme.summary)
-    : bundle?.description !== undefined && bundle.description !== ''
-      ? oneLine(bundle.description)
+    : bundleSummary !== ''
+      ? bundleSummary
       : (readme?.summary ?? '');
   entries.push({
     path: relPath,

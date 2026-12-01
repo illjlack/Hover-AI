@@ -55,7 +55,7 @@ import type { BudgetStore } from './vscode/budget-store.ts';
 import { gotoFuzzy } from './vscode/fuzzy.ts';
 import { askProject, projectMapServiceFor, workspaceRootForMap } from './vscode/project-map.ts';
 import type { ProjectMapService } from './core/project/service.ts';
-import { moduleRoleOf } from './core/project/module-role.ts';
+import { moduleRoleForPath } from './core/project/module-role.ts';
 import type { Trail } from './core/project/trail.ts';
 import { EMPTY_TRAIL, pushTrail, trailForPrompt } from './core/project/trail.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
@@ -914,7 +914,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const moduleRoleForRef = (ref: SymbolRef): string | null => {
     const service = stateRef.projectMap?.service;
     if (service === undefined || !service.ready) return null;
-    return moduleRoleOf(service.moduleForPath(ref.relPath));
+    return moduleRoleForPath(service, ref.relPath);
   };
 
   const hoverDeps: HoverDeps = {
