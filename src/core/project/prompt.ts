@@ -32,6 +32,10 @@
  */
 
 import type { MapEntry, MapSearchResult } from './types.ts';
+import { scopePromptBlock, isInScope } from './scope.ts';
+import type { ProjectScope } from './scope.ts';
+import { renderSymbolCandidates } from './symbols.ts';
+import type { ProjectSymbolCandidate } from './symbols.ts';
 
 /** 送进 prompt 的候选上限（用户面前最终只留 2–3 个，候选多留一些给模型挑）。 */
 export const MAX_PROMPT_CANDIDATES = 24;
@@ -93,6 +97,21 @@ export interface ProjectPromptInput {
   projectShape?: string;
   /** 上次人工确认过的入口（`learned` 映射），用于提示模型优先沿用。 */
   learned?: readonly MapEntry[];
+  /**
+   * 本会话的范围（上一问确认过的模块）。
+   *
+   * 缺省 / `null` 时输出与改造前**逐字节相同**，不影响现有快照测试与网关前缀缓存。
+   */
+  sessionScope?: ProjectScope | null;
+  /**
+   * 范围内可选的**源码符号**候选（类定义、函数实现）。
+   *
+   * 为什么必须有这一路：项目地图只收「有标记文件的目录」，**不扫 `.h/.cpp`**
+   * （见 `scan.ts` 文件头）。所以「渲染节点这块呢」这类追问，候选白名单里根本
+   * 没有任何符号可给——模型想推荐 `RSRenderNode` 也没有合法 id。这些候选由
+   * `symbols.ts` 在范围内现场扫出来，补上「模块 → 具体类/函数」这一步。
+   */
+  symbolCandidates?: readonly ProjectSymbolCandidate[];
 }
 
 /** prompt 两段 + 元信息。 */
@@ -110,6 +129,10 @@ export interface ProjectPromptParts {
     outlineListed: number;
     /** 因为检索命中最多而被多展开一层的子树根（空表示没下钻）。 */
     drilled: readonly string[];
+    /** 本轮是否带了会话范围（进日志，用于观测「追问是否沿用范围」）。 */
+    scoped: boolean;
+    /** 列进 prompt 的源码符号候选数。 */
+    symbolsListed: number;
   };
 }
 
@@ -213,12 +236,18 @@ function shortPath(path: string): string {
   return `${segments.slice(0, 2).join('/')}/…/${segments.slice(-2).join('/')}`;
 }
 
-/** 一条候选在 prompt 里的渲染：`- <id> | <kind> | <path> | <name> | <summary>`。 */
-function renderEntry(entry: MapEntry): string {
+/**
+ * 一条候选在 prompt 里的渲染：`- <id> | <kind> | <path> | <name> | <summary>`。
+ *
+ * 带会话范围时，范围外的条目在末尾补一个 `范围外` 标记——`scopePromptBlock` 的
+ * 第二行就是这么向模型承诺的。标记只在**有范围**时出现，没有范围时输出逐字节不变。
+ */
+function renderEntry(entry: MapEntry, scope?: ProjectScope | null): string {
   const summary = Array.from(entry.summary).slice(0, PROMPT_SUMMARY_CHARS).join('');
   const parts = [`- ${candidateId(entry)}`, entry.kind, shortPath(entry.path)];
   if (entry.kind !== 'dir') parts.push(entry.name);
   if (summary !== '') parts.push(summary.replace(/\s+/gu, ' '));
+  if (scope !== undefined && scope !== null && !isInScope(entry.path, scope)) parts.push('范围外');
   return parts.join(' | ');
 }
 
@@ -528,6 +557,10 @@ export function buildProjectPrompt(input: ProjectPromptInput): ProjectPromptPart
   if (input.projectShape !== undefined && input.projectShape !== '') {
     lines.push(`项目概况：${input.projectShape}`, '');
   }
+  // 会话范围**紧跟问题**：它是「这一问在哪说」的限定词，必须在候选列表之前出现，
+  // 模型读候选时才知道哪些在范围内。没有范围时这段为空，输出与改造前逐字节相同。
+  const scopeBlock = input.sessionScope == null ? '' : scopePromptBlock(input.sessionScope);
+  if (scopeBlock !== '') lines.push(scopeBlock, '');
   if (input.learned !== undefined && input.learned.length > 0) {
     lines.push('用户之前确认过的入口（优先沿用）：');
     for (const entry of input.learned.slice(0, 5)) lines.push(renderEntry(entry));
@@ -537,13 +570,15 @@ export function buildProjectPrompt(input: ProjectPromptInput): ProjectPromptPart
   if (listed.length === 0) {
     lines.push('（无候选：本地检索没有命中任何目录）');
   } else {
-    for (const entry of listed) lines.push(renderEntry(entry));
+    for (const entry of listed) lines.push(renderEntry(entry, input.sessionScope));
   }
   if (truncated) {
     lines.push('', `注：本地检索命中 ${total} 条，这里按相关度只列出前 ${listed.length} 条。`);
   }
 
   lines.push(...renderOutlineBlock(outline.lines, outline.roots));
+  // 源码符号候选排在结构树之后：先「这块在哪」，再「这块里有哪些类」。
+  lines.push(...renderSymbolCandidates(input.symbolCandidates ?? []));
 
   return {
     system: SYSTEM_PROMPT,
@@ -554,6 +589,8 @@ export function buildProjectPrompt(input: ProjectPromptInput): ProjectPromptPart
       truncated,
       outlineListed: outline.lines.length,
       drilled: outline.roots,
+      scoped: input.sessionScope != null,
+      symbolsListed: input.symbolCandidates?.length ?? 0,
     },
   };
 }

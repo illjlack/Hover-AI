@@ -110,6 +110,10 @@ export interface FollowupSymbolInput {
   l0: string | null;
   /** L1 段标题（只要标题）；没有为 `[]`。 */
   l1Titles: readonly string[];
+  /** 符号起始列号，0-based；缺省按 0（与 `panelSymbolOfRef` 的身份公式一致）。 */
+  character?: number;
+  /** 这一轮是怎么来到当前符号的（中文说法，由调用方翻好）。 */
+  from?: string;
   /** 符号唯一标识；省略时按 `relPath|name` 派生。 */
   symbolId?: string;
 }
@@ -283,6 +287,13 @@ function log(
 function toSymbolBlock(symbol: FollowupSymbolInput): FollowupSymbolBlock {
   return {
     symbolId: symbol.symbolId ?? `${symbol.relPath}|${symbol.name}`,
+    // 锚点身份：名字与坐标单独给一份，模型才有可核对的「谁是这里」，
+    // 而不是只能整体比对 `symbolId` 那个 JSON 串（见 `prompt/followup.ts`）。
+    name: symbol.name,
+    relPath: symbol.relPath,
+    line: symbol.line,
+    ...(symbol.character !== undefined ? { character: symbol.character } : {}),
+    ...(symbol.from !== undefined ? { from: symbol.from } : {}),
     signature: symbol.signature,
     codeBody: symbol.codeBody,
     l0: symbol.l0,

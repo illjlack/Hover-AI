@@ -78,6 +78,10 @@ const KIND_BONUS: Readonly<Record<MapEntry['kind'], number>> = Object.freeze({
   bundle: 0.03,
   target: 0.02,
   readme: 0.01,
+  // 源码符号候选**不来自地图**（`symbols.ts` 现场扫出来），也就不会进 `searchMapIndex`
+  // 的候选池。留 0 是为了让 `Record<MapEntryKind, …>` 保持穷尽——将来真的把符号并进
+  // 检索时，这里的 0 会立刻暴露成「它从不被加分」，而不是一个默认分支。
+  symbol: 0,
 });
 
 /** 浅层加成：越靠顶层，越可能是用户想找的「子框架」而不是某个实现细节。 */

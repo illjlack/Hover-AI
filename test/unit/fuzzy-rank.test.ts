@@ -10,8 +10,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_CANDIDATES, identifierTokens, isCandidatePath, parsePicks, rankCandidates,
-  scanDefinitions, scoreCandidate, type FuzzyCandidate,
+  MAX_CANDIDATES, identifierTokens, isCandidatePath, parsePicks, qualifiedNameSuffixes,
+  rankCandidates, scanDefinitions, scoreCandidate, type FuzzyCandidate,
 } from '../../src/core/fuzzy.ts';
 
 /** 造一条候选；未给的字段用与名字一致的安全默认值。 */
@@ -251,4 +251,89 @@ test('scanDefinitions: 单文件上限生效，未知扩展名与空上限返回
   assert.equal(scanDefinitions(source, 'a.cpp', 3).length, 3);
   assert.equal(scanDefinitions('x', 'a.cpp', 0).length, 0);
   assert.deepEqual(scanDefinitions('int Foo();', 'a.md'), []);
+});
+
+test('scanDefinitions: 折行的函数签名也能识别（真实 L2 代码的形态）', () => {
+  // 用户报障时看的 `rs_main_thread.cpp:1301` 就是这种写法：名字和参数分行。
+  const source = [
+    'void RSMainThread::CheckAndUpdateTransactionIndex(',
+    '    std::shared_ptr<TransactionDataMap>& transactionDataEffective,',
+    '    bool& releaseRes)',
+    '{',
+    '    return;',
+    '}',
+  ].join('\n');
+  const defs = scanDefinitions(source, 'rs_main_thread.cpp');
+  const hit = defs.find((def) => def.name === 'RSMainThread::CheckAndUpdateTransactionIndex');
+  assert.ok(hit !== undefined, `折行签名应被识别，实际扫到 ${defs.map((def) => def.name).join(', ')}`);
+  assert.equal(hit?.kind, 'function');
+  assert.equal(hit?.line, 1, '行号应指向签名的第一行');
+});
+
+test('scanDefinitions: 折行不会把调用点 / return 语句误认成定义', () => {
+  const source = [
+    'void Caller()',
+    '{',
+    '    SomeObject->DoSomething(',
+    '        arg1,',
+    '        arg2);',
+    '    return;',
+    '}',
+  ].join('\n');
+  const defs = scanDefinitions(source, 'a.cpp');
+  assert.deepEqual(defs.map((def) => def.name), ['Caller']);
+});
+
+test('scanDefinitions: 单文件默认上限覆盖 1300 行之后的定义', () => {
+  // 旧上限 40 让 `rs_main_thread.cpp`（5335 行 / 260 个定义）里 1301 行的
+  // `CheckAndUpdateTransactionIndex` 永远进不了候选 —— 正是用户报障的另一半。
+  // 真实 TU 的形状：文件很长但定义稀疏（5335 行里 260 个定义），所以上限应按
+  // 「一个 TU 的定义数」定，而不是按行数。这里用注释行把定义推到第 1301 行。
+  const filler = Array.from({ length: 1300 }, () => '// filler');
+  const source = [...filler, 'void RSMainThread::CheckAndUpdateTransactionIndex()', '{', '}'].join('\n');
+  const defs = scanDefinitions(source, 'rs_main_thread.cpp');
+  const hit = defs.find((def) => def.name === 'RSMainThread::CheckAndUpdateTransactionIndex');
+  assert.ok(hit !== undefined, `第 1301 行的定义必须能扫到，实际扫到 ${defs.length} 条：${defs.map((d) => d.name).join(', ')}`);
+  assert.equal(hit?.line, 1301);
+});
+
+test('rankCandidates: 权威定义（pinned）永远排在非权威之前，哪怕分数更低', () => {
+  const pinned = { ...candidate({ name: 'SetTransactionFlags', path: 'src/frame_rate_vote.cpp', line: 52 }), pinned: true };
+  const byName = candidate({ name: 'SetTransactionFlags', path: 'src/other.cpp', line: 7 });
+  // 中文查询对两者都打 0 分；模拟「名字完全相等」的高分候选压过权威定义。
+  const exact = candidate({ name: '这个函数在哪定义', path: 'src/z.cpp', line: 9 });
+  const ordered = rankCandidates([byName, exact, pinned], '这个函数在哪定义', 10);
+  assert.equal(ordered[0]?.path, 'src/frame_rate_vote.cpp', '权威定义必须排第一');
+  assert.equal(ordered[0]?.pinned, true);
+});
+
+/* ------------------------------------------------------------------ */
+/* 限定名后缀：光标停在调用点上时 WORD_PATTERN 抓到的是 `类::方法`         */
+/* ------------------------------------------------------------------ */
+
+test('qualifiedNameSuffixes: A::B::f → B::f、f（从长到短），裸名返回空', () => {
+  assert.deepEqual(qualifiedNameSuffixes('RSMainThread::CheckAndUpdateTransactionIndex'), [
+    'CheckAndUpdateTransactionIndex',
+  ]);
+  assert.deepEqual(qualifiedNameSuffixes('OHOS::Rosen::RSMainThread::CheckAndUpdate'), [
+    'Rosen::RSMainThread::CheckAndUpdate',
+    'RSMainThread::CheckAndUpdate',
+    'CheckAndUpdate',
+  ]);
+  assert.deepEqual(qualifiedNameSuffixes('ReadConfig'), [], '裸名没有后缀，调用方已按整串查过');
+  assert.deepEqual(qualifiedNameSuffixes('Rosen::Node::~Node'), ['Node::~Node', '~Node']);
+  assert.deepEqual(qualifiedNameSuffixes('~RSRenderNode'), []);
+});
+
+test('scoreCandidate: 限定名查询命中裸名候选（tags 索引里的方法与字段就是这样登记的）', () => {
+  // 真机形态：光标停在 `RSMainThread::CheckAndUpdateTransactionIndex` 调用上，
+  // 索引里登记的是裸名 + scope 字段。旧实现短查询只按整串查 → 0 分 → 被过滤。
+  const query = 'RSMainThread::CheckAndUpdateTransactionIndex';
+  const bare = candidate({ name: 'CheckAndUpdateTransactionIndex', kind: 'function' });
+  assert.ok(scoreCandidate(bare, query) > 0, '限定名查询必须能命中裸名');
+  assert.ok(
+    scoreCandidate(bare, query) < scoreCandidate(bare, 'CheckAndUpdateTransactionIndex'),
+    '后缀命中的分数应低于整名命中',
+  );
+  assert.equal(scoreCandidate(candidate({ name: 'SomethingElse' }), query), 0, '无关名字仍是 0 分');
 });

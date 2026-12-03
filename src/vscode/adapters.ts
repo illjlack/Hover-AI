@@ -26,7 +26,9 @@ import { createAgentTools } from './agent-tools.ts';
 // `FollowupTurn` 的定义在 prompt 层（`core/followup.ts` 只是 import 未转出），
 // 这里直接认它的唯一来源，不从执行器绕一层。
 import type { FollowupTrailStep, FollowupTurn } from '../core/prompt/followup.ts';
+import type { TrailStep as TrailStepForPrompt } from '../core/project/types.ts';
 import type { TrailFrom } from '../core/project/types.ts';
+import { ANCHOR_SOURCE_LABELS } from '../core/project/anchor.ts';
 import { langFromPath } from '../core/cache/key.ts';
 import { extractSymbol } from '../core/parse/extract.ts';
 import type { TagIndex } from '../core/index/ctags.ts';
@@ -43,7 +45,7 @@ import type { Logger } from '../core/log.ts';
 import { initSyntax } from '../core/parse/treesitter.ts';
 import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import type { ChatTurn, LayerState, PanelSymbol } from '../core/panel-model.ts';
-import { panelSymbolOfRef } from '../core/panel-model.ts';
+import { panelSymbolOfRef, SECTION_TITLE } from '../core/panel-model.ts';
 import { termFootnotes } from '../core/render.ts';
 import { loadGlossary } from '../core/prompt/glossary.ts';
 import { buildExplainSystem } from '../core/prompt/project-profile.ts';
@@ -119,9 +121,10 @@ export function toSymbolRef(
  * 行内定位的 `file:///...#L268` 链接（`03` §2.5 的 symbolProvider 内容）。
  *
  * **只做行内定位，不做定义解析**：用当前文档 URI 拼 fragment，跳到「本行」是恒成立的
- * 事实，不会指错；但「本行」不等于「定义处」——真定义要靠 clangd / 索引配对（M3 的
- * 350ms 超时路径不做这件事，见 `03` §2.2 第 3 步）。因此**调用方展示的文案必须与此
- * 一致，不能叫「定义在此」**（§74.40）——标签写「定位到本行」，并旁注 F12 查定义。
+ * 事实，不会指错；但「本行」不等于「定义处」——真定义要靠 clangd / 索引配对（见
+ * `definition.ts` 的 `probeDefinition`）。因此**调用方展示的文案必须与此一致，不能叫
+ * 「定义在此」**（§74.40）——没有真定义时标签写「定位到本行」；有真定义时由
+ * `symbolFactsMarkdown` 改用 `DefinitionProbe.uri` 拼另一条链接。
  */
 export function definitionUriOf(document: vscode.TextDocument, line1Based: number): string {
   return `${document.uri.toString()}#L${line1Based}`;
@@ -268,10 +271,12 @@ export interface AnchorCache {
   /**
    * 用文档符号提供者纠正过的锚点覆盖缓存项（可选接线）。
    *
-   * 只在**同一个** `(uri, version, 行, 列)` 已经有锚点时覆盖，且只换 `wordRange` /
-   * `word` 这两个字段；`ref` 里其余字段（`character`、`documentVersion` 等）保持
-   * 首次构造时的值。为什么不做「换一个更窄的范围」：`ref.character` 是抽取符号用的
-   * 光标列，`Hover.range` 是悬停高亮范围，两者不必相等；改 `ref` 会让定位悄悄漂移。
+   * 只在**同一个** `(uri, version, 行, 列)` 已经有锚点时覆盖。名字被纠正时
+   * （`Application::init` → `init`），`ref` 里的 `word` / `character` 必须**一起换**：
+   * 它们参与共享镜像的键（`memoryKeyOf` 用 `character`），内容块写镜像用的是纠正后的
+   * 身份；只换 `wordRange` 的话，第二次悬停的符号块会拿旧键去查定义与置信度，永远
+   * 查不到——读者看到的是「第一次有定义链接、第二次消失」。名字没变时不动
+   * `character`：`ref.character` 是抽取用的光标列，与悬停高亮范围不必相等。
    *
    * 两个 provider 都走 `anchorCache.at`，覆盖之后**后到的那个**也会拿到新范围，
    * 因此 `Hover.range` 仍然逐字符相同（`03` §2.3 的硬要求）。
@@ -305,7 +310,13 @@ export function createAnchorCache(capacity = 8): AnchorCache {
       const hit = map.get(key);
       // 没有首次锚点时不造一个：`ref` 的其余字段只有 `buildAnchor` 知道怎么填。
       if (hit === undefined) return;
-      map.set(key, { anchor, ref: hit.ref });
+      // 名字被纠正时同步换 `ref.word` / `ref.character`（见接口注释）：
+      // `character` 取纠正后范围在**光标所在行**上的起点。
+      const renamed = anchor.word !== null && anchor.word !== hit.ref.word;
+      const ref: SymbolRef = renamed
+        ? { ...hit.ref, word: anchor.word, character: anchor.wordRange.start.character }
+        : hit.ref;
+      map.set(key, { anchor, ref });
     },
     clear: () => map.clear(),
   };
@@ -407,6 +418,41 @@ export function explanationRef(ref: SymbolRef, config: HoverAiConfigSnapshot): S
   };
 }
 
+/**
+ * 从共享镜像里取该符号已探测到的真定义位置（符号块同步路径用）。
+ *
+ * 为什么单拆出来：`hover.ts` 是薄壳，本应只多一行；取定义的键计算（`explanationRef`
+ * 补 `cacheScope` + `memoryKeyOf`）放在那里会掺进判断与两处 import。放在本文件只是
+ * 复用已有的键口径，口径不另立一份。
+ *
+ * 缺省即「这个符号还没有抽取结果」——符号块照旧只写「定位到本行」，行为与改造前相同。
+ */
+export function definitionFromMemory(
+  memory: MemoryLike,
+  ref: SymbolRef,
+  config: HoverAiConfigSnapshot,
+): { path: string; line: number; uri: string } | null {
+  return memory.get(memoryKeyOf(explanationRef(ref, config)))?.definition ?? null;
+}
+
+/**
+ * 从共享镜像里取同一符号已算出的符号定位置信度（`HoverCached.confidence`）。
+ *
+ * 与 {@link definitionFromMemory} 同一口径、同一把键：符号块是**同步**返回的，那一刻
+ * 还没有这次悬停的抽取结果；能拿到的只有「同一符号已有抽取结果」（第二次悬停、或面板
+ * 先生成过）。`low` 一旦存在就必须让读者看见——它是「符号范围可能判错、由它派生的
+ * 调用关系也可能错」的唯一提示，`core/render.ts` 的 `LOW_CONFIDENCE_NOTE` 是它的落点。
+ *
+ * 缺省即「没有抽取结果」或「抽取判定为 high」，两者都不提示（返回 `null`）。
+ */
+export function confidenceFromMemory(
+  memory: MemoryLike,
+  ref: SymbolRef,
+  config: HoverAiConfigSnapshot,
+): 'low' | null {
+  return memory.get(memoryKeyOf(explanationRef(ref, config)))?.confidence === 'low' ? 'low' : null;
+}
+
 export function panelExplanationKey(symbol: PanelSymbol, config: HoverAiConfigSnapshot): string {
   return symbol.documentUri === undefined ? symbol.symbolId : memoryKeyOf(explanationRef(symbolRefOf(symbol), config));
 }
@@ -460,6 +506,14 @@ export function toHoverCached(
   result: ExplainResult,
   layer: 'L0' | 'L1',
   glossaryEntries?: readonly GlossaryEntry[],
+  /**
+   * 本次探测到的真定义位置（`{path,line,uri}`），**可选**。
+   *
+   * 缺省时不产生 `definition` 键：`toHoverCached` 是纯函数、被单测直接调用，输出必须
+   * 与引入这一项之前逐字节相同。生产调用方（`createL0L1Explainer`）只在探测真的
+   * 命中时传入它。
+   */
+  definition?: { path: string; line: number; uri: string } | null,
 ): HoverCached {
   const parsed = result.layer;
   if (parsed === null) return { l0: null, l1: null };
@@ -484,16 +538,20 @@ export function toHoverCached(
     ? undefined
     : resolveTerms(parsed.terms, glossaryEntries);
   const termFacts = terms !== undefined && terms.length > 0 ? { terms } : {};
+  // 真定义是**符号级**事实（与 `kind` / `signature` 同源），两层成功时都带上：
+  // 极简卡只有 L0 时也要能画「定义」链接。`null` / 缺省都不产生键——「不知道定义在
+  // 哪」只有一种形状，下游不必区分「没带」与「带了空值」。
+  const definitionFacts = definition === undefined || definition === null ? {} : { definition };
   if (layer === 'L0') {
     const text = parsed.fields['text'];
     return typeof text === 'string' && text !== ''
-      ? { l0: text, l1: null, kindLabel, ...facts, ...termFacts }
+      ? { l0: text, l1: null, kindLabel, ...facts, ...definitionFacts, ...termFacts }
       : { l0: null, l1: null };
   }
   const what = parsed.fields['what'] ?? '';
   const why = parsed.fields['why'] ?? '';
   if (what === '' || why === '') return { l0: null, l1: null };
-  return { l0: null, l1: { what, why }, kindLabel, ...facts, ...termFacts };
+  return { l0: null, l1: { what, why }, kindLabel, ...facts, ...definitionFacts, ...termFacts };
 }
 
 /**
@@ -583,7 +641,7 @@ export interface ExplainerOptions {
    * 做成函数而不是快照，是因为路径在面板生命周期里一直在变、而本函数只建一次。
    * 缺省即「没有路径」，追问 prompt 与引入这一项之前逐字节相同。
    */
-  trailFor?: (symbol: PanelSymbol) => readonly FollowupTrailStep[];
+  trailFor?: (symbol: PanelSymbol) => readonly TrailStepForPrompt[];
   /**
    * tags 索引（`core/index/ctags.ts`），**可选**。悬停与面板的 L0–L3 共用这一份。
    *
@@ -615,8 +673,11 @@ export interface ExplainerOptions {
    */
   crossFileCallers?: (self: SymbolContext) => CrossFileCallLookup;
   /**
-   * 「定义位置」探测开关，**可选**。缺省 `false`：不调 `probeDefinition`，L1 prompt
+   * 「定义位置」探测开关，**可选**。缺省 `false`：不调 `probeDefinition`，L0/L1 prompt
    * 与 `degraded` 保持改造前逐字节不变。
+   *
+   * 打开后**每一层**都探测（L0 也要：极简卡首屏只有 L0，「定义」链接必须在首屏出现）。
+   * 探测结果同时折进 `HoverCached.definition`，供卡片与符号块渲染可点的跳转。
    *
    * 为什么用布尔开关而不是直接在这里 import `probeDefinition`：`createL0L1Explainer`
    * 的单测在纯 Node 下跑，顶层的 `vscode` 是空桩；每层解释都调一个依赖
@@ -751,8 +812,11 @@ export interface L0L1ExplainerDeps {
   /**
    * 「定义位置」探测，**可选**（`definition.ts` 的 `probeDefinition`）。
    *
-   * 只在 L1 且确定要发请求时调用一次，150ms 硬上限、失败静默。缺省时
-   * `ExplainDeps.definitionProbe` 不出现，prompt 与 `degraded` 与改造前逐字节相同。
+   * L0 与 L1 在确定要发请求时各调用一次（并发进行，不叠加到用户等待上），150ms 硬上限、
+   * 失败静默。L0 也探测是因为极简卡首屏只有 L0；结果同时折进 `HoverCached.definition`
+   * 供卡片渲染「定义」链接，进 prompt 的那部分是另一回事（`buildExplainPrompt` 只在
+   * L1 渲染「定义位置」材料）。缺省时 `ExplainDeps.definitionProbe` 不出现，prompt 与
+   * `degraded` 与改造前逐字节相同。
    * 做成依赖而不是在函数体里直接 import，是为了让 `createL0L1Explainer` 的单测
    * 不启动 VS Code 也能覆盖「探测结果如何进入 prompt」。
    */
@@ -821,12 +885,12 @@ export function createL0L1Explainer(
     const syntax = await deps.syntax();
     if (syntax === null) return empty;
 
-    // 定义探测与下面的令牌/客户端准备**并发**发起：它最多占用 150ms，串行会把这
-    // 150ms 直接加在用户等待上。`signal` 是 L0 的取消信号；L1 传进来的 signal 不受
-    // 悬停离开影响（`shouldAbortOnCancel('L1') === false` 的 controller），因此这里
-    // 用它既能让 L0 随取消放弃，又不会误杀后台 L1 的探测。
-    //
-    // 只探测 L1：L0 是一句话简介，不渲染「定义位置」，探测纯属浪费。
+    // **L0 与 L1 都探测**：极简卡首屏只有 L0，如果只在 L1 探测，「定义」这一行就要等
+    // 用户第二次悬停才出现，而它恰恰是首屏最想看到的跳转目标。代价是每次真正发请求的
+    // L0 会多一次 ≤150ms 的定义查询。它**与令牌/客户端准备并发**（两者先后启动、同时
+    // 等待），但`await` 发生在 `run()` 之前，所以若命令真的挂满 150ms，这一层的首屏
+    // 最多多等一个探测超时——这是「首屏就有定义」换来的确定代价，不是零成本。
+    // 命中共享镜像时不会走到这里，重复悬停不为它多付。
     //
     // 用 `Promise.resolve().then(...)` 包一层：`probeDefinitionForRef` 虽然是 async，
     // 但同步抛错（例如桩里的 `Position` 冻结）会在这一行就炸掉整次解释；包一层后它
@@ -837,7 +901,7 @@ export function createL0L1Explainer(
     // 一旦 reject 就是 unhandled rejection，会把扩展宿主日志刷脏。挂在这里保证它
     // 永远有处理者。
     const probeFor = deps.definitionProbeFor;
-    const probePromise: Promise<DefinitionProbe> | null = layer === 'L1' && probeFor !== undefined
+    const probePromise: Promise<DefinitionProbe> | null = probeFor !== undefined
       ? Promise.resolve()
         .then(() => probeFor(ref, signal))
         .catch((): DefinitionProbe => ({ definition: null, clangd: 'timeout' }))
@@ -872,8 +936,9 @@ export function createL0L1Explainer(
       // 与本次 `opts.detail` 不一致」这种静默错误。`core/explain.ts` 还会再按 relPath +
       // 索引身份校验，不满足则不采用（它自行抽取，行为与改造前一致）。
       ...(reuse !== undefined ? { preExtracted: { [layer === 'L0' ? 'brief' : 'full']: reuse } } : {}),
-      // 定义探测只在 L1 发生；缺省时不带这个键（`explain.ts` 据此保持改造前的 prompt
-      // 与 `degraded` 逐字节不变）。
+      // 定义探测已在 L0/L1 都做过；缺省时不带这个键（`explain.ts` 据此保持改造前的
+      // prompt 与 `degraded` 逐字节不变）。L0 的探测同样交给 prompt 层：`buildExplainPrompt`
+      // 只在 L1 渲染「定义位置」材料，所以 L0 多带这一项不改变它的 prompt。
       ...(definitionProbe !== undefined ? { definitionProbe } : {}),
       // 所属模块角色：缺省时不带这个键，`ctx.moduleRole` 保持 `extract` 的 null，
       // prompt 与 key 都与改造前逐字节相同。
@@ -901,7 +966,14 @@ export function createL0L1Explainer(
       deps.logger.warn('hover.explain-failed', { symbol: ref.word ?? '', error: messageOf(err) });
       return empty;
     }
-    const converted = toHoverCached(result, layer, glossary);
+    // 探测结果只在三项都成立时才折成 `definition`：查到了位置、且宿主给了 `uri`。
+    // 少了 `uri` 就画不成可点的链接，与其带一个 `path`/`line` 让下游猜 URI，不如按
+    // 「不知道」处理（`probeDefinition` 的失败分支本来就不带 `uri` 键）。
+    const probeDefinition = definitionProbe?.definition ?? null;
+    const definition = probeDefinition === null || definitionProbe?.uri === undefined
+      ? null
+      : { path: probeDefinition.path, line: probeDefinition.line, uri: definitionProbe.uri };
+    const converted = toHoverCached(result, layer, glossary, definition);
     // 成功的那一层合并回共享镜像（保留另一层；失败的层不写，避免冲掉旧值）。
     if (deps.memory !== undefined) mergeLayerIntoMemory(deps.memory, key, layer, converted);
     return converted;
@@ -948,6 +1020,9 @@ function makeL0L1Explainer(
  * 只认**已打开**的文档（`findOpenDocument`）：悬停/面板面对的就是编辑器里的这份
  * 内容，磁盘上那份可能落后。拿不到文档、拿不到工作区文件夹、或 clangd 不在场时
  * 返回 `unavailable` / 空结果——**不打开新文档**，也不抛错。
+ *
+ * `probeDefinition` 已把目标 `file:` URI 拼好（`DefinitionProbe.uri`），这里原样
+ * 透传，不改写也不校验：拼 URI 需要工作区信息，是宿主的职责，core 只消费。
  */
 async function probeDefinitionForRef(ref: SymbolRef, signal: AbortSignal): Promise<DefinitionProbe> {
   const document = findOpenDocument(ref);
@@ -1158,15 +1233,15 @@ const FOLLOWUP_DETAIL = 'full' as const;
  */
 const L1_SECTION_TITLES: readonly string[] = Object.freeze(['做什么', '为什么']);
 
-/** 阅读路径的来源 → 给模型看的中文说法。未知值原样保留（不吞掉信息）。 */
-const TRAIL_FROM_LABELS: Readonly<Record<TrailFrom, string>> = Object.freeze({
-  hover: '从悬停卡片打开',
-  panel: '从命令或链接打开',
-  fuzzy: '模糊跳转',
-  graph: '从关系图点进来',
-  project: '从「问项目」挑的入口',
-  selection: '从选中代码打开',
-});
+/**
+ * 阅读路径的来源 → 给模型看的中文说法。
+ *
+ * **唯一来源在 `core/project/anchor.ts`**（`ANCHOR_SOURCE_LABELS`）：同一个来源在阅读
+ * 路径里和在追问锚点里必须叫同一个名字，否则模型会把「从悬停卡片打开」和「hover」
+ * 当成两回事。原来这里自己有一份，`panel` 的文案已经漂移过（「从命令或链接打开」与
+ * 「从讲解面板打开」），本次合并成一份。
+ */
+const TRAIL_FROM_LABELS: Readonly<Record<TrailFrom, string>> = ANCHOR_SOURCE_LABELS;
 
 /** `langFromPath` 的 `lang` → prompt 的 `languageId` 标签（`prompt/followup.ts` 的 `LANGUAGE_LABELS` 认这套值）。 */
 const LANGUAGE_ID_BY_LANG: Readonly<Record<'cpp' | 'c' | 'ets' | 'ts', string>> = Object.freeze({
@@ -1227,7 +1302,7 @@ export interface FollowupRequesterDeps {
    * 都会走一步），而 `createFollowupRequester` 只建一次。传函数让它每次追问都读到
    * 当时的值，不必在每次切符号时重建请求器。
    */
-  trailFor?: (symbol: PanelSymbol) => readonly FollowupTrailStep[];
+  trailFor?: (symbol: PanelSymbol) => readonly TrailStepForPrompt[];
 }
 
 /**
@@ -1294,6 +1369,9 @@ export function createFollowupRequester(
       kind: ctx.kind,
       relPath: ref.relPath,
       line: ref.line,
+      // 列号进锚点段：同名重载可能落在同一行，只有 `line:character` 一起才能和人
+      // 在编辑器里看到的位置对上（`prompt/followup.ts` 的 `anchorLocationLine`）。
+      ...(symbol.character !== undefined ? { character: symbol.character } : {}),
       languageId: languageIdOf(ref.relPath),
       signature: ctx.signature,
       codeBody: ctx.codeBody,
@@ -1351,6 +1429,10 @@ export function createFollowupRequester(
       name: step.name,
       relPath: step.relPath,
       line: step.line,
+      // 符号身份必须随步骤一起传下去：prompt 层用它做最后一层防御——若某一步
+      // 就是当前符号，说明调用方把锚点误放进了历史，该步会被丢弃（问题 4）。
+      // 不含 `symbolId` 的步骤不会被过滤，所以缺字段等价于「不知道，保留」。
+      ...(step.symbolId !== undefined ? { symbolId: step.symbolId } : {}),
       ...(step.from !== undefined ? { from: TRAIL_FROM_LABELS[step.from as TrailFrom] ?? step.from } : {}),
     }));
 
@@ -1582,11 +1664,14 @@ function messageOf(err: unknown): string {
 export function hoverCachedToLayerState(layer: 'L0' | 'L1', cached: HoverCached): LayerState {
   if (layer === 'L0') {
     return cached.l0 === null
-      ? { kind: 'failed', message: '未能生成 L0 内容（检查网关与令牌）' }
+      // 文案用用户看的档位名（`SECTION_TITLE`），不写内部层号：面板协议 key 仍是
+      // L0/L1，但「L0 内容」这种话对用户没有意义（`panel-model.ts` 的 `SECTION_TITLE`
+      // 已经承诺「内部编号不给用户看」）。同一句也会进 `layerPlainText` 的复制文本。
+      ? { kind: 'failed', message: `未能生成「${SECTION_TITLE.L0}」（检查网关与令牌）` }
       : { kind: 'content', text: withTermFootnotes(cached.l0, cached.terms), truncated: false };
   }
   return cached.l1 === null
-    ? { kind: 'failed', message: '未能生成 L1 内容（检查网关与令牌）' }
+    ? { kind: 'failed', message: `未能生成「${SECTION_TITLE.L1}」（检查网关与令牌）` }
     : {
       kind: 'content',
       text: withTermFootnotes(`${cached.l1.what}\n\n${cached.l1.why}`, cached.terms),

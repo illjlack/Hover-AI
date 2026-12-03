@@ -242,7 +242,10 @@ function createFakeHost(): FakeHost {
       return new Uri('file', fsPath, fsPath);
     }
     static joinPath(uri: UriLike, ...segments: string[]): Uri {
-      return Uri.file(join(uri.fsPath, ...segments));
+      // 真实宿主**保留原 scheme**（`vscode.Uri.joinPath(vscode.Uri.file(x), 'y')` 仍是
+      // `file`，`joinPath(vscode-userdata:…)` 仍是 `vscode-userdata`）。早先这里硬编码成
+      // `Uri.file()`，会让 `logDirOf()` 在非 file scheme 的上下文里算出错误的落点。
+      return new Uri(uri.scheme, join(uri.path, ...segments), join(uri.fsPath, ...segments));
     }
   }
 
@@ -398,8 +401,14 @@ function createFakeHost(): FakeHost {
       showQuickPick(_choices: readonly unknown[]) {
         return Promise.resolve(undefined);
       },
-      withProgress(_options: unknown, run: () => Promise<unknown>) {
-        return run();
+      withProgress(_options: unknown, run: (progress: unknown, token: unknown) => Promise<unknown>) {
+        // 真实宿主总是给一个 `CancellationToken`（至少要有 `onCancellationRequested`）。
+        // 早先这里不带参数调用，`askProject` 的「等待建图」分支会以
+        // 「Cannot read properties of undefined (reading 'onCancellationRequested')」炸掉。
+        return run(
+          { report() {} },
+          { isCancellationRequested: false, onCancellationRequested() { return new Disposable(); } },
+        );
       },
       showInputBox() {
         return Promise.resolve(undefined);
@@ -2561,6 +2570,80 @@ test('authMode=env：探测使用 ANTHROPIC_AUTH_TOKEN 环境变量', async (t) 
   const probe = seen.find((s) => s.url.endsWith('/v1/models'));
   assert.ok(probe !== undefined, `authMode=env 时必须用环境变量的令牌探测网关，实际请求：${JSON.stringify(seen.map((s) => s.url))}`);
   assert.equal(probe.authorization, `Bearer ${envToken}`, 'authMode=env 必须使用 ANTHROPIC_AUTH_TOKEN');
+});
+
+/**
+ * 本地桌面窗口的 `globalStorageUri.scheme` 是 `vscode-userdata`（实测 VS Code 1.148.0）。
+ *
+ * 回归：`globalStorageFilePath()` 曾只认 `'file'`，于是本地桌面窗口里「问项目」永远
+ * 回「当前没有打开的项目文件夹，无法建立项目地图。」，持久缓存也永久降级——而
+ * Remote-SSH 下 scheme 是 `file`，该缺陷在真机日常使用中完全不可见。
+ *
+ * 断言点在**日志**上：`projectMap.attached` 只有 `ensureProjectMap()` 成功建出服务
+ * 后才写，`askProject` 之后还会写 `command.askProject.goto`（用户取消 QuickPick 时
+ * 没有）。两个事件同时出现，就证明「地图服务被建起来了、命令没有走空服务分支」。
+ */
+test('globalStorageUri 是 vscode-userdata（本地桌面窗口）：问项目仍能建立项目地图', async (t) => {
+  const restoreFetch = installFetchTrap();
+  t.after(restoreFetch);
+  freshHost();
+  const folder = mkdtempSync(join(tmpdir(), 'hover-ai-userdata-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  // 与真实 `graphic_2d` 同构：一个带 README 的组件目录，问「图形子框架」时检索命中它。
+  mkdirSync(join(folder, 'foundation/graphic/graphic_2d'), { recursive: true });
+  writeFileSync(join(folder, 'foundation/graphic/graphic_2d/README_zh.md'), '# 图形 2D\n\n2D 渲染组件。\n');
+  const workspace = HOST.api['workspace'] as {
+    workspaceFolders?: { uri: UriLike }[];
+  };
+  const UriApi = HOST.api['Uri'] as { file(path: string): UriLike };
+  const previousFolders = workspace.workspaceFolders;
+  workspace.workspaceFolders = [{ uri: UriApi.file(folder) }];
+  t.after(() => { workspace.workspaceFolders = previousFolders; });
+  // 假宿主的 `activeTextEditor` 是 `undefined`；但 `askProject` 会先看它有没有选区。
+  // 保留为 undefined 会走到 `delete editSessions` 之外的另一条崩溃路径，这里只让
+  // 输入框给出问题（而不是编辑器选区）。
+  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = undefined;
+
+  const ext = await loadExtension();
+  const storage = join(folder, 'storage');
+  // 关键：把 scheme 换成桌面窗口真实用的那一个，fsPath 仍是可写本地路径。
+  const context = HOST.createContext();
+  context.globalStorageUri = {
+    scheme: 'vscode-userdata',
+    path: join(storage, 'globalStorage', 'liushisheng.hover-ai'),
+    fsPath: join(storage, 'globalStorage', 'liushisheng.hover-ai'),
+    toString: () => `vscode-userdata:${join(storage, 'globalStorage', 'liushisheng.hover-ai')}`,
+    with: (change: { path?: string }) => {
+      const next = change.path ?? '';
+      return { scheme: 'vscode-userdata', path: next, fsPath: next, toString: () => `vscode-userdata:${next}`, with: () => { throw new Error('不需要'); } };
+    },
+  };
+  await ext.activate(context);
+  t.after(() => ext.deactivate());
+
+  const handler = HOST.commands.get('hoverAi.askProject');
+  assert.equal(typeof handler, 'function', '前置：askProject 命令必须已注册');
+  // 输入框返回一句话；QuickPick 选第一项——走到 `learn` / `scopeFromAnswer` / `openEntry`
+  // 这一整段，日志里才会出现 `command.askProject.goto`。
+  t.mock.method(HOST.api['window'] as { showInputBox(): unknown }, 'showInputBox', async () => '图形子框架');
+  t.mock.method(
+    HOST.api['window'] as { showQuickPick(items: readonly unknown[]): unknown },
+    'showQuickPick',
+    async (items: readonly unknown[]) => items[0],
+  );
+  await handler?.();
+
+  const logDir = join(context.globalStorageUri.fsPath, 'logs');
+  const logFile = readdirSync(logDir).filter((name) => name.endsWith('.jsonl')).pop();
+  assert.ok(logFile !== undefined, `必须写出日志文件，实际目录：${logDir}`);
+  const events = readFileSync(join(logDir, logFile), 'utf8')
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string });
+  const names = events.map((entry) => entry.event);
+  assert.ok(names.includes('projectMap.attached'),
+    `vscode-userdata 下也必须建出项目地图服务（日志事件：${names.join(',')}）`);
+  assert.ok(names.includes('command.askProject.goto'),
+    `地图建起来后命令必须走到「打开入口」那一步（日志事件：${names.join(',')}）`);
+  assert.ok(!names.includes('command.askProject.no-hook'), '前置：钩子必须已注入');
 });
 
 /* 钩子只在进程内注册一次；测试结束注销，避免影响同进程后续加载。 */

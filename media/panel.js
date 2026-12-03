@@ -7,7 +7,7 @@
  * `payload` 是 `src/core/panel-model.ts` 的 **`PanelState`**（不是渲染树）。
  * webview 不能 import TS，所以这里直接按 `PanelState` 渲染；分区标题、`collapsed`
  * 默认值、stale 判定、8s 提示这些口径必须与 `panel-model.ts` 保持同步：
- * - 分区顺序与标题：`SECTION_TITLE`（一句话 / 在这里的角色 / 为什么这么写 / 关联与数据流）；
+ * - 分区顺序与标题：`SECTION_TITLE`（一句话概括 / 详细解释 / 深入解释 / 相关调用）；
  * - L3 默认折叠（`DEFAULT_COLLAPSED`）；
  * - stale：`turn.bodyHash !== symbol.bodyHash`；
  * - 8s 提示：`busyElapsedMs > 8000`（05 §M5 的 U14，不是 hover 的 2500ms）。
@@ -31,12 +31,12 @@
   /** 窄面板断点，从 `<meta name="hover-ai-narrow">` 读，默认 320（03 §4.3 要点 5）。 */
   var narrowPx = readNarrowBreakpoint();
 
-  /** 与 `panel-model.ts` 的 `SECTION_TITLE` 逐字一致。 */
+  /** 与 `panel-model.ts` 的 `SECTION_TITLE` 逐字一致（用户可见文案；层号只是内部 key）。 */
   var SECTION_TITLE = {
-    L0: '一句话',
-    L1: '在这里的角色',
-    L2: '为什么这么写',
-    L3: '关联与数据流',
+    L0: '一句话概括',
+    L1: '详细解释',
+    L2: '深入解释',
+    L3: '相关调用',
   };
   /** 与 `panel-model.ts` 的 `PANEL_LAYERS` 顺序一致。 */
   var LAYER_ORDER = ['L0', 'L1', 'L2', 'L3'];
@@ -44,11 +44,13 @@
    * 编辑器面板顶部分级条的顺序与文案（`panel-model.ts` 的 `PanelLevel` 只含
    * L1/L2/L3；L0 是公共头部，不参与切换，所以这里也没有 L0）。
    *
-   * 文案与 `SECTION_TITLE` 刻意不同：分级条是「看哪一层」的开关，用短词（角色 /
-   * 原因 / 关系）比整段标题（「在这里的角色」）更省一行宽；分区标题仍用 `SECTION_TITLE`。
+   * 文案与 `SECTION_TITLE` 的分区标题**逐字相同**（详细解释 / 深入解释 / 相关调用）：
+   * 分级条就是这四个分区的开关，按钮和它要展开的分区叫同一个名字，读者不用做第二次
+   * 映射。早先这里用「角色 / 原因 / 关系」三个短词，省下的宽度不足一行，却让同一个
+   * 分区在按钮上和标题上各叫一个名字。
    */
   var LEVEL_ORDER = ['L1', 'L2', 'L3'];
-  var LEVEL_LABELS = { L1: '角色', L2: '原因', L3: '关系' };
+  var LEVEL_LABELS = { L1: '详细解释', L2: '深入解释', L3: '相关调用' };
   /** 与 `panel-model.ts` 的 `DEFAULT_COLLAPSED` 一致：只有 L3 默认折叠。 */
   var DEFAULT_COLLAPSED = { L0: false, L1: false, L2: false, L3: true };
   /** 与 `panel-model.ts` 的 `PANEL_TOOLS` 一致。 */
@@ -100,7 +102,8 @@
       '  <div class="panel-subtitle" id="subtitle"></div>' +
       '  <div class="panel-tools" id="tools"></div>' +
       '</header>' +
-      // 编辑器面板顶部的 L1/L2/L3 分级条。侧栏模式下一直 hidden（`render()` 控制），
+      // 编辑器面板顶部的分级条（详细解释 / 深入解释 / 相关调用）。侧栏模式下一直
+      // hidden（`render()` 控制），
       // 因此侧栏布局与引入分级条之前完全一致——多出的空 `<nav>` 不占高度。
       '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
@@ -237,11 +240,13 @@
   }
 
   /**
-   * 折叠开关在「折叠态」下的文案。L3 用设计里已有的「调用关系」（03 §4.3 示意图），
-   * 其余层用通用的「展开」——硬套「调用关系」会让 L0「一句话」下的按钮名不副实。
+   * 折叠开关在「折叠态」下的文案，一律「展开」。
+   *
+   * 曾经 L3 单独写「调用关系」：那时分区标题叫「关联与数据流」，两者不同词才有区分。
+   * 标题改成「相关调用」后按钮再写一遍就成了「相关调用「相关调用」」，所以统一回「展开」。
    */
-  function toggleLabelOf(layer) {
-    return layer === 'L3' ? '调用关系' : '展开';
+  function toggleLabelOf() {
+    return '展开';
   }
 
   /**
@@ -468,7 +473,8 @@
   }
 
   /**
-   * 编辑器面板顶部的 L1/L2/L3 分级条。侧栏模式（`next.mode !== 'editor'`）一直 hidden，
+   * 编辑器面板顶部的分级条（详细解释 / 深入解释 / 相关调用）。侧栏模式
+   * （`next.mode !== 'editor'`）一直 hidden，
    * 侧栏 DOM 与引入分级条之前逐字相同。
    *
    * 只做两件事：把当前级别标成 `aria-current`（给样式与读屏器），以及点击时发
@@ -524,7 +530,11 @@
         postAction({ type: 'close-code-analysis' });
       });
       dom.tools.appendChild(close);
-      if (review.canShowCalls && !next.incomingCalls) {
+      // 按钮只在「有结果可看」时隐藏；**失败/失效后的 message 状态下仍然显示**，
+      // 否则用户点了刷新、查询失败（或源码变了被清空），就再也没有入口重新加载了。
+      // 旧条件是 `!next.incomingCalls`，把 message 当成「已加载」一并隐藏。
+      var callsReady = next.incomingCalls && next.incomingCalls.kind === 'ready';
+      if (review.canShowCalls && !callsReady) {
         var calls = button('调用关系');
         calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
         dom.tools.appendChild(calls);
@@ -701,7 +711,7 @@
       return;
     }
     var narrow = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)').matches;
-    // 编辑器面板：只画顶部选中的那一级，外加公共的 L0（一句话是讲解的入口，任何
+    // 编辑器面板：只画顶部选中的那一级，外加公共的 L0（一句话概括是讲解的入口，任何
     // 分级下都显示）。侧栏（`mode !== 'editor'`）仍画全部四层——侧栏没有分级条，
     // 藏掉任何一层都会让内容凭空消失。没有这一条时，编辑器面板点 L2 只是把顶部
     // 按钮换了个高亮，正文四层照旧全铺，与「点哪个看哪个」的交互承诺不符。
@@ -733,13 +743,13 @@
         var title = el(narrow ? 'summary' : 'h2', 'panel-section-title', SECTION_TITLE[layer]);
         host.appendChild(title);
 
-        // 折叠开关只给默认折叠的层（即 L3）：03 §4.3 的示意图里 `[调用关系]` 只属于
-        // 「关联与数据流」一行，L0/L1 本来就在首屏、给它挂个按钮只会挤占一行且文案
-        // 无话可说（「调用关系」铺在「一句话」上就是文不对题）。用户手动折叠过的层
-        // 也保留开关，否则折起来就再也打不开了。
+        // 折叠开关只给默认折叠的层（即 L3 相关调用）：03 §4.3 的示意图里
+        // `[调用关系]` 只属于「相关调用」一行，L0/L1 本来就在首屏、给它挂个按钮只会
+        // 挤占一行且文案无话可说（「相关调用」铺在「一句话概括」上就是文不对题）。
+        // 用户手动折叠过的层也保留开关，否则折起来就再也打不开了。
         if (!narrow && (DEFAULT_COLLAPSED[layer] === true || !open)) {
-          // 按钮文案按层给：L3 用设计里的「调用关系」，其它层用「展开」，展开后
-          // 一律是「收起」。旧实现文案恒为「调用关系」，铺在 L0/L1 上名不副实。
+          // 按钮文案统一「展开」/「收起」。曾经 L3 单独写「调用关系」，标题改成
+          // 「相关调用」后两者撞词，于是统一回「展开」（见 `toggleLabelOf`）。
           var toggle = button(open ? '收起' : toggleLabelOf(layer), 'panel-button panel-toggle');
           // 无障碍：按钮名「收起」单看不知道收的是哪一层。
           var toggleLabel = function (isOpen) {

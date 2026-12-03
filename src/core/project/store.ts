@@ -55,10 +55,10 @@ export const MAP_STORE_VERSION = 2;
 
 /** 条目种类在落盘时压成单字符（5 万条目 × 每条约 10 字节的分类开销，值得压）。 */
 const KIND_CODE: Readonly<Record<MapEntryKind, string>> = Object.freeze({
-  dir: 'd', readme: 'r', bundle: 'b', target: 't',
+  dir: 'd', readme: 'r', bundle: 'b', target: 't', symbol: 's',
 });
 const CODE_KIND: Readonly<Record<string, MapEntryKind>> = Object.freeze({
-  d: 'dir', r: 'readme', b: 'bundle', t: 'target',
+  d: 'dir', r: 'readme', b: 'bundle', t: 'target', s: 'symbol',
 });
 
 /**

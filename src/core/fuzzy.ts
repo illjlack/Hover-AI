@@ -29,8 +29,21 @@ export const MAX_CANDIDATES = 60;
 /** 一次最多扫描多少个源文件。 */
 export const MAX_SCANNED_FILES = 400;
 
-/** 单个文件最多提取多少个定义（防止一个巨型头文件吃满候选位）。 */
-export const MAX_DEFINITIONS_PER_FILE = 40;
+/**
+ * 单个文件最多提取多少个定义（防止一个巨型头文件吃满候选位）。
+ *
+ * **不要按「前 N 个定义就够了」理解这个数。** 它只防「巨型生成文件吃满候选位」，
+ * 但一个 5000 行的正常源文件里，前 40 个定义往往全是文件头部的常量和 extern
+ * 声明，真正要找的那个函数在第 1300 行。实测 `rs_main_thread.cpp`（5335 行，
+ * 260 个定义）：上限 40 时 `ProcessCommandForUniRender` 与
+ * `CheckAndUpdateTransactionIndex` **都扫不到**，于是用户在这个文件里按
+ * 「跳到相关定义」得到「没有找到匹配的定义」。
+ *
+ * 取值按「一个正常 TU 的定义数」而不是「候选位」来定：候选池最终只留
+ * `MAX_CANDIDATES` 条，多扫出来的定义只是多花几十毫秒正则时间，不会撑爆 QuickPick；
+ * 而漏扫一个定义，用户就完全搜不到它——这是两种完全不对称的代价。
+ */
+export const MAX_DEFINITIONS_PER_FILE = 400;
 
 /** 读取单个源文件的大小上限（字节）。超过就当读不到，不把巨型生成文件读进内存。 */
 export const MAX_FILE_BYTES = 512 * 1024;
@@ -83,12 +96,60 @@ export interface FuzzyCandidate {
   line: number;
   /** 1-based 列号；缺省时按 1 处理。 */
   column?: number;
+  /** 语言服务提供的单行选区结束列（1-based，不包含）。 */
+  endColumn?: number;
   /** 一行签名（扫描得到的是定义行原文，符号 provider 得到的是名字/容器名）。 */
   signature: string;
   /** 是否与当前编辑的文件同一个文件（打分时给一点加成）。 */
   sameFile?: boolean;
   /** 绝对文件路径（仅 vscode 层跳转用，core 不依赖它）。 */
   fsPath?: string;
+  /** tags 的行号可能滞后于源码，且没有符号列号。 */
+  fromTagIndex?: boolean;
+  /**
+   * 权威候选：来自语言服务对**当前光标位置**的定义解析，不是名字匹配猜出来的。
+   *
+   * 为什么必须有这个字段：`rankCandidates` 按名字相似度打分，而「光标停在 `foo()`
+   * 上按跳到定义」这个最常用场景里，用户真正要的是**语义上的**那一份定义——哪怕
+   * 查询是「这个函数在哪定义」这种不含任何标识符的中文句子（与任何名字都打 0 分）。
+   * 只靠打分会出现「0 分的权威定义排在末尾、甚至被短查询的 minScore 过滤掉」。
+   * 排序时 `pinned` 永远在非 `pinned` 之前，见 `rankCandidates`。
+   */
+  pinned?: boolean;
+}
+
+/** 一次按名字查询 tags 索引最多取几条候选（同名定义通常 1–5 条，67 条是极端）。 */
+export const MAX_INDEX_CANDIDATES_PER_NAME = 24;
+
+/**
+ * ctags 的单字母 `kind` → 项目内的 kind 字符串（`core/prompt/presets.ts` 的 KIND_NOUNS 认这套值）。
+ *
+ * 为什么在 core 而不是 vscode 层：`.reading-index` / `.codeindex` 的查询都发生在
+ * core 能覆盖的位置，而映射本身是纯粹的字符串表，放这里两条路径共用。
+ * 认不出的字母返回 `'symbol'`——宁可少一个标签，不要猜错种类。
+ */
+const CTAGS_KIND_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  f: 'function',
+  m: 'method',
+  c: 'class',
+  s: 'struct',
+  u: 'union',
+  n: 'namespace',
+  e: 'enumerator',
+  g: 'enum',
+  v: 'constant',
+  d: 'macro',
+  t: 'typedef',
+  p: 'field',
+});
+
+/** ctags 单字母 kind → 项目内 kind 字符串。 */
+export function ctagsKindName(kind: string, file = ''): string {
+  if (EXTENSION_FAMILY[extensionOf(file)] === 'cpp') {
+    if (kind === 'm') return 'field';
+    if (kind === 'p') return 'function';
+  }
+  return CTAGS_KIND_NAMES[kind] ?? 'symbol';
 }
 
 /**
@@ -187,6 +248,12 @@ function scoreName(name: string, query: string): number {
   return 0;
 }
 
+/** 按从长到短返回限定名后缀，保留析构函数名中的 ~。 */
+export function qualifiedNameSuffixes(name: string): string[] {
+  const parts = name.split('::').map((part) => part.trim()).filter(Boolean);
+  return parts.slice(1).map((_, i) => parts.slice(i + 1).join('::'));
+}
+
 /**
  * 查询里的标识符 token（供长句使用）。
  *
@@ -247,6 +314,12 @@ export function scoreCandidate(candidate: FuzzyCandidate, query: string): number
       if (scored > best) best = scored;
     }
   }
+  if (best === 0) {
+    for (const suffix of qualifiedNameSuffixes(trimmed)) {
+      const scored = scoreName(candidate.name, suffix) * TOKEN_MATCH_DISCOUNT;
+      if (scored > best) best = scored;
+    }
+  }
   if (best === 0) return 0;
   return Math.min(1, best + bonusOf(candidate, trimmed));
 }
@@ -261,7 +334,8 @@ interface ScoredCandidate {
 /**
  * 排序 + 去重 + 截断。
  *
- * - **排序**：分数降序；并列时按名字、路径、行号、输入顺序，全部确定性；
+ * - **排序**：`pinned`（语言服务确认的光标处定义）永远在最前，其余按分数降序；
+ *   分数并列时按名字、路径、行号、输入顺序，全部确定性；
  * - **去重**：同一 `path:line` 只保留分数最高的那一条（同一行上的多个声明对跳转
  *   没有区别）；
  * - **截断**：最多 `limit` 条；`limit <= 0` 返回空数组。
@@ -269,6 +343,11 @@ interface ScoredCandidate {
  * **不丢弃 0 分候选**：长句查询（例如「读配置的那个函数」）在本地可能一个名字都
  * 匹配不上，但模型仍需要一份候选池来挑。0 分候选排在最后，由上层决定是否使用
  * （短查询的 QuickPick 会先用 `scoreCandidate` 过滤掉它们）。
+ *
+ * **`pinned` 不参与分数比较**：光标下那个符号的定义是语言服务按语义解析出来的
+ * 事实，不是「像不像」的猜测。中文查询（「这个函数在哪定义」）与任何符号名都打
+ * 0 分，但它恰恰是这个场景里唯一的正确答案——让 0 分的权威定义排在末位、再被
+ * `minScore` 过滤掉，就是「点了跳到定义却提示没有找到匹配的定义」的成因之一。
  */
 export function rankCandidates(
   candidates: readonly FuzzyCandidate[],
@@ -283,6 +362,9 @@ export function rankCandidates(
     index,
   }));
   scored.sort((a, b) => {
+    const aPinned = a.candidate.pinned === true ? 1 : 0;
+    const bPinned = b.candidate.pinned === true ? 1 : 0;
+    if (aPinned !== bPinned) return bPinned - aPinned;
     if (a.score !== b.score) return b.score - a.score;
     const byName = compareText(a.candidate.name, b.candidate.name);
     if (byName !== 0) return byName;
@@ -424,48 +506,49 @@ interface DefinitionPattern {
 const CPP_FUNCTION_PATTERNS: readonly DefinitionPattern[] = Object.freeze([
   {
     kind: 'macro',
-    regex: /^\s*#\s*define\s+([A-Za-z_]\w*)/,
+    regex: /^\s*#\s*define\s+([A-Za-z_]\w*)/d,
   },
   {
     kind: 'class',
-    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?(?:class|struct)\s+(?:\[\[[^\]]*\]\]\s*)?([A-Za-z_]\w*)/,
+    // 导出宏可以叠加，final 只能出现在类名后。
+    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?(?:class|struct)\s+(?:\[\[[^\]]*\]\]\s*)?(?:[A-Z_][A-Z0-9_]*\s+)*(?!final\b)([A-Za-z_]\w*)/d,
   },
   {
     kind: 'enum',
-    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?enum(?:\s+class)?\s+([A-Za-z_]\w*)/,
+    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?enum(?:\s+class)?\s+([A-Za-z_]\w*)/d,
   },
   {
     kind: 'namespace',
-    regex: /^\s*(?:inline\s+)?namespace\s+([A-Za-z_]\w*)/,
+    regex: /^\s*(?:inline\s+)?namespace\s+([A-Za-z_]\w*)/d,
   },
   {
     kind: 'function',
-    regex: /^\s*(?!return\b|if\b|for\b|while\b|switch\b|catch\b|delete\b|new\b|sizeof\b|throw\b|case\b|else\b)(?:template\s*<[^>\n]*>\s*)?(?:(?:static|inline|virtual|explicit|constexpr|consteval|extern|friend|const|volatile|unsigned|signed)\s+)*[A-Za-z_][\w:<>,\s*&~]*?[\s*&]([A-Za-z_~]\w*(?:::\w+)*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept(?:\s*\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:;|\{)?\s*$/,
+    regex: /^\s*(?!return\b|if\b|for\b|while\b|switch\b|catch\b|delete\b|new\b|sizeof\b|throw\b|case\b|else\b)(?:template\s*<[^>\n]*>\s*)?(?:(?:static|inline|virtual|explicit|constexpr|consteval|extern|friend|const|volatile|unsigned|signed)\s+)*[A-Za-z_][\w:<>,\s*&~]*?[\s*&]([A-Za-z_~]\w*(?:::\w+)*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept(?:\s*\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:;|\{)?\s*$/d,
   },
   {
     // 限定名构造函数 / 析构函数（`Foo::Foo(...)` / `Foo::~Foo()`）。
     kind: 'method',
-    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?([A-Za-z_]\w*::~?[A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{?\s*$/,
+    regex: /^\s*(?:template\s*<[^>\n]*>\s*)?([A-Za-z_]\w*::~?[A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?::\s*[^{]+)?\{?\s*$/d,
   },
 ]);
 
 const TS_PATTERNS: readonly DefinitionPattern[] = Object.freeze([
-  { kind: 'function', regex: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/ },
-  { kind: 'function', regex: /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)/ },
-  { kind: 'class', regex: /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/ },
-  { kind: 'interface', regex: /^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/ },
-  { kind: 'enum', regex: /^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)/ },
+  { kind: 'function', regex: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/d },
+  { kind: 'function', regex: /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)/d },
+  { kind: 'class', regex: /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/d },
+  { kind: 'interface', regex: /^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/d },
+  { kind: 'enum', regex: /^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)/d },
 ]);
 
 const PY_PATTERNS: readonly DefinitionPattern[] = Object.freeze([
-  { kind: 'function', regex: /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)/ },
-  { kind: 'class', regex: /^\s*class\s+([A-Za-z_]\w*)/ },
+  { kind: 'function', regex: /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)/d },
+  { kind: 'class', regex: /^\s*class\s+([A-Za-z_]\w*)/d },
 ]);
 
 const GO_PATTERNS: readonly DefinitionPattern[] = Object.freeze([
-  { kind: 'function', regex: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/ },
-  { kind: 'method', regex: /^\s*func\s+\([^)]*\)\s*([A-Za-z_]\w*)/ },
-  { kind: 'struct', regex: /^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)/ },
+  { kind: 'function', regex: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/d },
+  { kind: 'method', regex: /^\s*func\s+\([^)]*\)\s*([A-Za-z_]\w*)/d },
+  { kind: 'struct', regex: /^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)/d },
 ]);
 
 function patternsFor(extension: string): readonly DefinitionPattern[] {
@@ -481,6 +564,55 @@ function patternsFor(extension: string): readonly DefinitionPattern[] {
     default:
       return [];
   }
+}
+
+/**
+ * 跨行签名最多向后读几行。
+ *
+ * C/C++ 的声明常把参数表折行，而正则是**逐行**跑的：
+ *
+ * ```cpp
+ * void RSMainThread::CheckAndUpdateTransactionIndex(std::shared_ptr<TransactionDataMap>& transactionDataEffective,
+ *     std::string& transactionFlags)
+ * ```
+ *
+ * 第一行末尾是逗号而不是 `)`，函数正则要求 `\([^;{}]*\)`，单行永远匹配不上；第二行
+ * 又以 `,`/`)` 开头，也不是定义。实测 `rs_main_thread.cpp` / `rs_render_node.cpp`
+ * 里大量定义都是这种「一行装不下」的签名，全都被漏掉。4 行足以覆盖 clang-format
+ * 默认换行后的绝大多数形态，再多就属于病态代码，扫它的收益不如误报代价。
+ */
+const MAX_SIGNATURE_LOOKAHEAD = 4;
+
+/**
+ * 在第一行匹配失败时，把后续行拼成一行再试一次函数/方法正则。
+ *
+ * 约束：**名字必须落在第一行**。否则说明这条定义真正的首行是后面某一行，那一轮
+ * 会用它自己的单行规则接住；这里再报一次只会得到重复候选和一个错位的行号。
+ */
+function scanFunctionAcrossLines(
+  lines: readonly string[],
+  index: number,
+  regex: RegExp,
+): RegExpExecArray | null {
+  const first = lines[index] ?? '';
+  const pieces: string[] = [first];
+  for (let step = 1; step <= MAX_SIGNATURE_LOOKAHEAD; step += 1) {
+    const raw = lines[index + step];
+    if (raw === undefined) return null;
+    const next = raw.trim();
+    // 空行、注释、预处理指令都是「这条声明已经结束了」的信号，不再往下拼。
+    if (next === '' || next.startsWith('//') || next.startsWith('/*') || next.startsWith('*') || next.startsWith('#')) return null;
+    pieces.push(next);
+    const match = regex.exec(pieces.join(' '));
+    const name = match?.[1];
+    if (name !== undefined && name !== '') {
+      const end = match?.indices?.[1]?.[1];
+      return end !== undefined && end <= first.length ? match : null;
+    }
+    // 已经出现语句/块结束符，说明这行不是折行的参数表。
+    if (/[;{}]\s*$/.test(next)) return null;
+  }
+  return null;
 }
 
 /**
@@ -506,10 +638,13 @@ export function scanDefinitions(
     const trimmed = line.trim();
     if (trimmed === '' || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
     for (const { kind, regex } of patterns) {
-      const match = regex.exec(line);
+      const match = regex.exec(line) ?? (
+        (kind === 'function' || kind === 'method') ? scanFunctionAcrossLines(lines, index, regex) : null
+      );
       const name = match?.[1];
-      if (name === undefined || name === '') continue;
-      const column = Math.max(0, line.indexOf(name)) + 1;
+      const start = match?.indices?.[1]?.[0];
+      if (name === undefined || start === undefined) continue;
+      const column = start + 1;
       out.push({
         name,
         kind,

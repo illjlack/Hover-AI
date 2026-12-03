@@ -95,6 +95,13 @@ interface ViewDescriptor {
   when?: string;
 }
 
+/** `contributes.menus` 里的一条菜单项。 */
+interface MenuItemContribution {
+  command?: string;
+  when?: string;
+  group?: string;
+}
+
 interface Manifest {
   version?: string;
   main?: string;
@@ -103,6 +110,7 @@ interface Manifest {
   contributes?: {
     commands?: CommandContribution[];
     keybindings?: { command?: string; key?: string; mac?: string }[];
+    menus?: Record<string, MenuItemContribution[] | undefined>;
     viewsContainers?: Record<string, ViewContainerDescriptor[] | undefined>;
     views?: Record<string, ViewDescriptor[] | undefined>;
     configuration?: {
@@ -581,5 +589,44 @@ test('自检：命令和配置清单没有重复项', () => {
   assert.ok(
     EXPECTED_PROPERTY_KEYS.every((key) => key.startsWith('hoverAi.')),
     '配置键必须全部挂在 hoverAi. 下',
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. 右键菜单：阅读入口与「解释选中代码」放在一起                         */
+/* ------------------------------------------------------------------ */
+
+test('清单：右键菜单把「跳到相关定义」和「解释选中代码」放在同一组', () => {
+  const contextMenu = readManifest().contributes?.menus?.['editor/context'] ?? [];
+  const byCommand = new Map(contextMenu.map((item) => [item.command, item]));
+
+  const goto = byCommand.get('hoverAi.gotoFuzzy');
+  const explain = byCommand.get('hoverAi.explainSelection');
+  assert.ok(goto !== undefined, '右键菜单里缺少 hoverAi.gotoFuzzy：跳转只能从命令面板进，\n' +
+    '这与「选中代码 → 右键 → 解释」的既有手势不一致。');
+  assert.ok(explain !== undefined, '右键菜单里缺少 hoverAi.explainSelection');
+
+  // 两条必须在同一个分组前缀下，否则 VS Code 会在它们之间插入别的扩展的菜单项。
+  const groupOf = (item: MenuItemContribution): string => (item.group ?? '').split('@')[0] ?? '';
+  assert.equal(
+    groupOf(goto),
+    groupOf(explain),
+    `两条右键菜单项必须同组（实际 goto=${goto.group}，explain=${explain.group}）`,
+  );
+
+  // 跳转不需要选区：`queryTextFrom` 在空选区时取光标下的词，所以当条件里不能有
+  // `editorHasSelection`——否则「只在词上右键」时菜单项会消失，而那是更常见的用法。
+  assert.ok(
+    !/editorHasSelection/.test(goto.when ?? ''),
+    `gotoFuzzy 的 when 不应要求 editorHasSelection（实际 ${JSON.stringify(goto.when)}）：` +
+      '空选区时光标下的词就是查询文本，要求选区会让常见用法看不到菜单项。',
+  );
+  assert.ok(
+    /config\.hoverAi\.enabled/.test(goto.when ?? ''),
+    `gotoFuzzy 的 when 必须跟随 hoverAi.enabled（实际 ${JSON.stringify(goto.when)}）`,
+  );
+  assert.ok(
+    /\^\(cpp\|c\)\$/.test(goto.when ?? ''),
+    `gotoFuzzy 的 when 必须限制在 cpp/c（实际 ${JSON.stringify(goto.when)}）`,
   );
 });

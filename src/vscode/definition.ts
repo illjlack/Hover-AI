@@ -101,11 +101,19 @@ export async function probeDefinition(
   // 不在任何工作区内时**不发起查询**：定义查询的产物必须折算成「相对工作区根的路径」，
   // 没有工作区根就连这条材料都无法表达，查了也只能丢弃，白等一次 150ms。
   if (folder === undefined) return { definition: null, clangd: 'unavailable' };
-  const [definition, hasCompileDb] = await Promise.all([
-    resolveDefinition(document, position, signal, timeoutMs),
+  const [resolved, hasCompileDb] = await Promise.all([
+    resolveDefinitionTarget(document, position, signal, timeoutMs),
     workspaceHasCompileDatabase(folder.uri).catch(() => false),
   ]);
-  if (definition !== null) return { definition, clangd: 'ok' };
+  if (resolved !== null) {
+    // URI 必须用**目标文件自己**的 `Uri`，不能用 `document` 所在 folder 重新拼：
+    // 多根工作区里定义可能落在另一个根（`src/` 在 A 根、`include/` 在 B 根是常见布局），
+    // 那时 `joinPath(A根, 'include/foo.h')` 会拼出一个不存在的地址。`path` 是相对
+    // **目标所属**工作区根算的（`workspaceRelativePath`），只有目标自己的 `Uri`
+    // 与它同源。失败时**不带** `uri` 键（不是 `uri: undefined`），下游因此只有一种
+    // 「没有定义」形状。
+    return { definition: resolved.definition, clangd: 'ok', uri: resolved.uri.toString() };
+  }
   return { definition: null, clangd: hasCompileDb ? 'timeout' : 'unavailable' };
 }
 
@@ -239,7 +247,8 @@ function snippetOf(text: string): string {
  * - **scheme 必须是 `file`**：虚拟文档（git diff、untitled）里的定义跳转会给出无法
  *   打开的 URI，拼进 prompt 只会误导模型；
  * - **必须落在当前工作区**：clangd 的合并索引偶尔会把另一个 CMake 工程的坐标挂到
- *   当前符号上（`call-hierarchy.ts` 已为此加过同样的门禁）；
+ *   当前符号上（`call-hierarchy.ts` 已为此加过同样的门禁）；判据是目标文件**自己**
+ *   属于某个工作区根（多根工作区里可以是另一个根，链接同样成立）；
  * - **目标行文本必须含这个符号名**：预处理宏让 clangd 的跳转整体偏移时，行号可能
  *   指向一段无关代码。名字对不上就当没查到。
  *
@@ -252,6 +261,31 @@ export async function resolveDefinition(
   timeoutMs: number = DEFINITION_TIMEOUT_MS,
   word?: string | null,
 ): Promise<DefinitionLocation | null> {
+  const resolved = await resolveDefinitionTarget(document, position, signal, timeoutMs, word);
+  return resolved?.definition ?? null;
+}
+
+/** 校验通过的定义：给 prompt 的位置 + 目标文件**自己**的 `Uri`。 */
+interface ResolvedDefinition {
+  definition: DefinitionLocation;
+  uri: vscode.Uri;
+}
+
+/**
+ * `resolveDefinition` 的完整形态：除了位置，还带回目标文件的 `Uri`。
+ *
+ * 为什么分开：`probeDefinition` 要拼一个能点的链接，而链接必须用目标文件自己的
+ * `Uri`。多根工作区里定义可能落在另一个根，用当前文档的 folder 重新拼会得到不存在
+ * 的路径（`path` 是相对目标所属根算的，只有源头那个 `Uri` 与它同源）。
+ * 对外只暴露位置的那一层保持原签名，所有既有调用点与单测不受影响。
+ */
+async function resolveDefinitionTarget(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  signal?: AbortSignal,
+  timeoutMs: number = DEFINITION_TIMEOUT_MS,
+  word?: string | null,
+): Promise<ResolvedDefinition | null> {
   if (isAborted(signal)) return null;
   // 整个函数共用**一个**截止时间，而不是每一步各给 150ms。
   //
@@ -308,7 +342,7 @@ export async function resolveDefinition(
     if (text === null || !lineMentions(text, name)) return null;
 
     const path = relative === '' ? only.uri.fsPath.split(/[\\/]/).pop() ?? '' : relative;
-    return { path, line: targetLine + 1, snippet: snippetOf(text) };
+    return { definition: { path, line: targetLine + 1, snippet: snippetOf(text) }, uri: only.uri };
   } catch {
     // 任何宿主侧异常都按「没有定义信息」处理：悬停不能因此变成无响应。
     return null;

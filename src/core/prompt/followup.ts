@@ -73,6 +73,20 @@ export interface FollowupTurn {
 export interface FollowupSymbolBlock {
   /** 符号唯一标识（来自 SymbolContext / symbols 表 uid）。 */
   symbolId: string;
+  /**
+   * 符号名。**可选但强烈建议给**：锚点段要写「当前符号是 `X`」。
+   *
+   * 旧版只有 `symbolId`，模型看到的是 `["file:///…",557,33,"Name"]` 这样一个 JSON
+   * 串——它没有独立的、可核对的「名字 + 行号」行，于是当阅读路径里的上一步被误说成
+   * 当前符号时，模型没有任何依据反驳。
+   */
+  name?: string;
+  /** 相对工作区根的路径（与 `line`/`character` 一起构成人类可读的锚点位置）。 */
+  relPath?: string;
+  /** 1-based 行号。 */
+  line?: number;
+  /** 0-based 列号。 */
+  character?: number;
   /** 声明签名；缺失为 `null`。 */
   signature: string | null;
   /**
@@ -86,6 +100,10 @@ export interface FollowupSymbolBlock {
   l1Titles: readonly string[];
   /** 语言 ID，用于「当前语言机制」提示（`cpp` / `c` / `arkts` / `typescript`）。 */
   languageId: string;
+  /** 函数体指纹（32 hex）；只作漂移提示，不参与身份。 */
+  bodyHash?: string;
+  /** 这一轮是怎么来到当前符号的（中文说法）。 */
+  from?: string;
 }
 
 /** `buildFollowupPrompt` 的输入。 */
@@ -122,6 +140,12 @@ export interface FollowupTrailStep {
   line: number;
   /** 怎么来到这一步的（中文说法，由调用方翻译好）。 */
   from?: string;
+  /**
+   * 这一步的符号身份。**渲染时不打印**（省 token），只用于生成期校验：
+   * 若某一步的 `symbolId` 与当前符号相同，说明调用方把锚点误放进了历史，
+   * 该步会被丢弃并计入 `meta.droppedTrailStep`，而不是把矛盾交给模型。
+   */
+  symbolId?: string;
 }
 
 /** 组装结果。 */
@@ -136,6 +160,13 @@ export interface FollowupPromptParts {
     historyTurns: number;
     /** 实际带了几步阅读路径。 */
     trailSteps: number;
+    /**
+     * 因为「就是当前符号本身」而被丢弃的路径步数。
+     *
+     * 正常路径恒为 0；非 0 说明调用方把锚点误放进了阅读历史。保留计数是为了让
+     * 测试和日志能发现这种接线错误，而不是静默地让 prompt 看起来没问题。
+     */
+    droppedTrailStep: number;
     /** 本轮的字符预算（`FOLLOWUP_ANSWER_CHAR_LIMIT`）。 */
     charBudget: number;
   };
@@ -170,6 +201,12 @@ function renderSymbolBlock(symbol: FollowupSymbolBlock): string {
   const lines: string[] = [
     '【符号上下文】',
     `符号 ID：${symbol.symbolId}`,
+  ];
+  // 锚点位置：`symbolId` 是一个 JSON 串，模型只能整体比对；把名字与坐标单独写成
+  // 一行，它才有**可核对**的依据判断「谁是这里」。缺字段时省略整行，不编占位。
+  const location = anchorLocationLine(symbol);
+  if (location !== '') lines.push(location);
+  lines.push(
     `语言：${LANGUAGE_LABELS[symbol.languageId] ?? symbol.languageId}`,
     `签名：${symbol.signature ?? NO_SIGNATURE}`,
     '',
@@ -179,8 +216,21 @@ function renderSymbolBlock(symbol: FollowupSymbolBlock): string {
     '【已看过的一层内容（只给摘要，不要重复解释）】',
     `一句话：${symbol.l0 ?? NO_L0}`,
     `角色段标题：${symbol.l1Titles.length === 0 ? NO_L1_TITLES : symbol.l1Titles.join('、')}`,
-  ];
+  );
   return lines.join('\n');
+}
+
+/** 「符号名：X；位置：path:line:col」；没有任何可用字段时返回空串。 */
+function anchorLocationLine(symbol: FollowupSymbolBlock): string {
+  const name = symbol.name === undefined || symbol.name === '' ? '' : symbol.name;
+  const where = symbol.relPath === undefined || symbol.line === undefined
+    ? ''
+    : `${symbol.relPath}:${symbol.line}${symbol.character === undefined ? '' : `:${symbol.character}`}`;
+  if (name === '' && where === '') return '';
+  const parts: string[] = [];
+  if (name !== '') parts.push(`符号名：${name}`);
+  if (where !== '') parts.push(`位置：${where}`);
+  return `当前符号 —— ${parts.join('；')}`;
 }
 
 /**
@@ -189,15 +239,21 @@ function renderSymbolBlock(symbol: FollowupSymbolBlock): string {
  * 为什么值得占 prompt 的字数：用户问「这里为什么要把这个对象传下去」时，「这里」
  * 指的是**当前符号**，而「这个对象」的来源往往在上一步读过的函数里。只看当前符号，
  * 模型只能就代码论代码；知道前面读过谁，它才能说「上一步 `Foo::run` 里创建了它」。
+ *
+ * **这一块里的任何一项都不是当前符号。** 旧实现在末尾硬编码了一句「路径的最后一项
+ * 是当前符号」，而调用方传给它的 `trailForPrompt` 恰恰**已经把当前符号过滤掉了**——
+ * 于是那句话把上一步 A 断言成了当前符号 B。这是「两个语义互补的函数被当成同一个」
+ * 造成的：`previousStepOf` 的返回需要「末项 == 当前」这一前提，而 `trailForPrompt`
+ * 不要求也不保证它。现在由段标题明确声明「都不是当前锚点」，不再宣称末项是谁。
  */
 function renderTrailBlock(trail: readonly FollowupTrailStep[]): string[] {
   if (trail.length === 0) return [];
-  const lines = ['', '【阅读路径（在这之前看过的位置，从早到晚）】'];
+  const lines = ['', '【阅读历史（都不是当前符号，从早到晚）】'];
   trail.forEach((step, index) => {
     const from = step.from === undefined || step.from === '' ? '' : `（${step.from}）`;
     lines.push(`${index + 1}. ${step.name} — ${step.relPath}:${step.line}${from}`);
   });
-  lines.push('路径的最后一项是当前符号；用户说「这里」指的就是它。');
+  lines.push('以上只是背景：用户说「这里」指的是上面【符号上下文】里的那个符号，不是这些步骤中的任何一个。');
   return lines;
 }
 
@@ -210,7 +266,11 @@ export function buildFollowupPrompt(input: FollowupPromptInput): FollowupPromptP
   // 兜底截断：取最后 2 轮，保持时间正序。用 slice(-N) 而不是 reverse，
   // 因为历史是时间正序的数组，slice 天然保住顺序；reverse 再 reverse 容易写错。
   const history = input.history.slice(-MAX_HISTORY_TURNS);
-  const trail = (input.trail ?? []).slice(-TRAIL_PROMPT_STEPS);
+  const rawTrail = (input.trail ?? []).slice(-TRAIL_PROMPT_STEPS);
+  // 防御：若某一步的符号身份就是当前符号，说明调用方把锚点误放进了历史。
+  // 静默丢弃并计数，不把矛盾交给模型（它没有能力判断谁对）。
+  const trail = rawTrail.filter((step) => step.symbolId === undefined || step.symbolId !== input.symbol.symbolId);
+  const droppedTrailStep = rawTrail.length - trail.length;
 
   const lines: string[] = [
     renderSymbolBlock(input.symbol),
@@ -253,6 +313,8 @@ export function buildFollowupPrompt(input: FollowupPromptInput): FollowupPromptP
       promptVersion: input.promptVersion,
       historyTurns: history.length,
       trailSteps: trail.length,
+      /** 因为是「当前符号本身」而被丢弃的路径步数（接线错误信号）。 */
+      droppedTrailStep,
       charBudget: FOLLOWUP_ANSWER_CHAR_LIMIT,
     },
   };

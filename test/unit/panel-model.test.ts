@@ -510,7 +510,7 @@ test('toRenderTree：四个分区按 L0–L3 顺序，标题来自固定 schema'
   );
   assert.deepEqual(
     tree.sections.map((s) => s.title),
-    ['一句话', '在这里的角色', '为什么这么写', '关联与数据流']
+    ['一句话概括', '详细解释', '深入解释', '相关调用']
   );
   // L3 默认折叠，其余展开（03 §4.3 示意图）
   assert.deepEqual(

@@ -130,6 +130,20 @@ export interface TagIndexOptions {
   rootDir?: string;
   /** 纠偏窗口（行）。04 §7.3.2 取 ±200；`0` 表示只检查索引行本身。 */
   driftWindow?: number;
+  /**
+   * tags 里 `file` 字段是**相对路径**时的基准目录（绝对路径）。
+   *
+   * 两种索引的 `file` 字段形态不同，必须区分：
+   * - 本仓库自建的 `.codeindex/*.tags`：**绝对路径**
+   *   （实测 `/home/developer/L2/source/...`，见文件头与 04 §1.3.1）；
+   * - `ohos-wsl-reading` 生成的 `.reading-index/<scope>/generations/<gen>/tags`：
+   *   **相对路径**，基准是头部的 `_TAG_PROC_CWD`（实测 `/srv/projects/L2/`）。
+   *
+   * 不传时按「绝对路径」处理（`entry.file` 原样），与旧行为逐字节一致。
+   * 传了就把相对路径拼到这个目录下，得到绝对路径——上层
+   * （`cross-file-callers` 的 `relativePath`、纠偏时的 `readFileSync`）都按绝对路径用。
+   */
+  baseDir?: string;
 }
 
 /** `stats()` 的结果（全量扫一遍得到，懒执行）。 */
@@ -420,6 +434,15 @@ export function createTagIndex(tagsPath: string, opts: TagIndexOptions = {}): Ta
   const { sortOrder, dataStart } = readHeader(fd, size);
   const rootDir = opts.rootDir === undefined ? null : opts.rootDir.replace(/\\/g, '/').replace(/\/+$/, '');
   const driftWindow = opts.driftWindow ?? 200;
+  /** 相对 `file` 的基准目录（绝对、POSIX、无尾斜杠）；`null` = 索引里记的是绝对路径。 */
+  const baseDir = opts.baseDir === undefined ? null : opts.baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  /** 把 tag 的 `file` 归一成绝对路径；索引里本来就是绝对路径时原样返回。 */
+  const absoluteFile = (file: string): string => {
+    if (baseDir === null) return file;
+    const normalized = file.replace(/\\/g, '/');
+    if (normalized.startsWith('/')) return normalized;
+    return `${baseDir}/${normalized}`;
+  };
 
   let closed = false;
   /** 已查过的名字（排序信息缺失时的顺扫缓存；有序路径也用它省掉重复二分）。 */
@@ -488,7 +511,12 @@ export function createTagIndex(tagsPath: string, opts: TagIndexOptions = {}): Ta
     if (closed || name === '') return [];
     const cached = definitionsCache.get(name);
     if (cached !== undefined) return cached;
-    const found = sortOrder === 0 ? scanLinear(name) : scanSorted(name);
+    const scanned = sortOrder === 0 ? scanLinear(name) : scanSorted(name);
+    // 相对路径索引在这里一次性折成绝对路径：下游（打分、纠偏、relativePath）都按
+    // 绝对路径写，折一次比在每个调用点判断更不容易漏。
+    const found = baseDir === null ? scanned : scanned.map((entry) => (
+      entry.file.startsWith('/') ? entry : { ...entry, file: absoluteFile(entry.file) }
+    ));
     definitionsCache.set(name, found);
     return found;
   }
@@ -553,8 +581,8 @@ export function createTagIndex(tagsPath: string, opts: TagIndexOptions = {}): Ta
       while (pos < size) {
         const { text, next } = readLineAt(fd, size, pos);
         const entry = parseTagLine(text);
-        if (entry !== null && entry.line === line && sameFile(entry.file, filePath)) {
-          found.push(entry);
+        if (entry !== null && entry.line === line && sameFile(absoluteFile(entry.file), filePath)) {
+          found.push(baseDir === null ? entry : { ...entry, file: absoluteFile(entry.file) });
         }
         pos = next;
       }

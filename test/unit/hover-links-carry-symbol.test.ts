@@ -369,6 +369,42 @@ test('kind 透传：symbolId 公式不含 kind/signature（卡片点开与光标
   assert.equal(fromLink.symbolId, fromCursor.symbolId, '身份只由路径与名字构成');
 });
 
+/* ------------------------------------------------------------------ */
+/* 2c. 签名与真定义透传到渲染模型（「一张卡」的数据接线）                  */
+/* ------------------------------------------------------------------ */
+
+test('一张卡：contentViewModel 把镜像里的 signature / definition 映射进渲染模型', async () => {
+  const { contentViewModel } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const definition = { path: 'src/rs_main_thread.cpp', line: 268, uri: 'file:///w/src/rs_main_thread.cpp' };
+
+  const vm = contentViewModel(
+    CARD_REF,
+    { l0: '一句话解释', l1: null, signature: 'void Reset()', definition },
+    '方法',
+  );
+  assert.equal(vm.signature, 'void Reset()');
+  assert.deepEqual(vm.definition, definition);
+
+  // clangd 的两项事实与 AI 的一句话同框，且定义是可点击的 file: 链接。
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+  const signatureIndex = blocks.indexOf('`void Reset()`');
+  const definitionIndex = blocks.findIndex((b) => b.includes('[定义：src/rs_main_thread.cpp:268]'));
+  assert.ok(signatureIndex > 0, '签名行必须在');
+  assert.ok(definitionIndex > signatureIndex, '真定义紧随签名');
+  assert.ok(
+    blocks[definitionIndex]?.includes('file:///w/src/rs_main_thread.cpp#L268'),
+    '定义链接触发到宿主校验过的位置（带行锚点）',
+  );
+});
+
+test('一张卡：镜像里没有 signature / definition 时不凭空多出键', async () => {
+  const { contentViewModel } = await corePromise;
+  const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '方法');
+  assert.equal('signature' in vm, false, '缺省即无键，深比较不会凭空多字段');
+  assert.equal('definition' in vm, false);
+});
+
 test('命令层：链接参数里的 kind 透传到 PanelSymbol（副标题变成「方法 · …」）', async () => {
   const harness = await makeHarness();
   harness.reset();

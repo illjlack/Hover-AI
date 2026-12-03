@@ -115,6 +115,13 @@ export interface CodeindexDetail {
   tagsPath?: string;
   /** 命中索引的那一层相对工作区根向上跳了几层；0 = 工作区根本层。 */
   upLevels?: number;
+  /**
+   * 同时打开并参与查询的索引个数（缺省 = 不报告）。
+   *
+   * 多个索引是互补关系（`.reading-index/graphic` 只覆盖 graphic 子树，`all` 覆盖全仓），
+   * 只报第一个 `tagsPath` 会让人误以为只有一个在生效。大于 1 时报告里会写明个数。
+   */
+  indexCount?: number;
   /** 「文件在但打不开」的候选路径。 */
   openFailures?: readonly string[];
   /** 失败结论的有效期（毫秒）：过期后下一次悬停会重新探测。 */
@@ -445,25 +452,61 @@ function languageLine(input: DiagnoseInput): DiagnoseLine {
  * 加载器只看工作区根这一层。现在加载器会向上找（最多 `MAX_UP_LEVELS` 层），
  * 诊断报告「在第几层命中」，用户就能自己判断是不是找错了子系统。
  */
+/** 「工作区根上 N 层的 X/（path）」这段定位文案；成功路径与 general 剖面共用。 */
+function describeLoaded(detail: CodeindexDetail): string {
+  // 目录名要按**实际命中的那个**写：`.reading-index/` 是另一套布局（分代存放、
+  // 相对路径），把它说成 `.codeindex/` 会让人去改错目录、也看不懂为什么里面
+  // 没有 `graphic.tags` 这个文件名。
+  const dirName =
+    detail.tagsPath !== undefined && detail.tagsPath.includes('/.reading-index/')
+      ? '.reading-index/'
+      : '.codeindex/';
+  const where =
+    detail.upLevels === undefined || detail.upLevels === 0
+      ? `工作区根的 ${dirName}`
+      : `工作区根上 ${detail.upLevels} 层的 ${dirName}`;
+  const file = detail.tagsPath === undefined ? '' : `（${detail.tagsPath}）`;
+  // 多个索引互补时写清个数；只说第一个 tagsPath 会让人以为只开了它。
+  const many =
+    detail.indexCount !== undefined && detail.indexCount > 1
+      ? `，共 ${detail.indexCount} 个索引互补`
+      : '';
+  return `已加载${where}${file}${many}`;
+}
+
 function indexLine(input: DiagnoseInput): DiagnoseLine {
+  const detail = input.env.codeindexDetail;
+  const profileHint = 'OpenHarmony 图形栈项目可在工作区设置 hoverAi.projectProfile 为 openharmony。';
+
   if (input.projectProfile === 'general') {
+    // 通用剖面下悬停与面板不读索引，但「跳到相关定义…」**照用** tags 索引
+    // （`gotoFuzzy` 的装配不看剖面）。所以不能整行藏掉：索引死没死是排障
+    // 必看的事实，只是要说明它在通用剖面里的用途仅限于跳转。
+    if (detail === undefined || !detail.attempted) {
+      return infoLine(
+        '项目背景',
+        '通用 C/C++，使用当前源码和本文件中的调用关系。',
+        profileHint,
+      );
+    }
+    if (detail.opened) {
+      return infoLine(
+        '符号索引',
+        `${describeLoaded(detail)}；通用剖面下只用于「跳到相关定义…」，悬停与面板不读索引`,
+        profileHint,
+      );
+    }
     return infoLine(
-      '项目背景',
-      '通用 C/C++，使用当前源码和本文件中的调用关系。',
-      'OpenHarmony 图形栈项目可在工作区设置 hoverAi.projectProfile 为 openharmony。',
+      '符号索引',
+      '未找到 tags 索引：只有「跳到相关定义…」少一个候选来源，悬停与面板不受影响',
+      profileHint,
     );
   }
-  const detail = input.env.codeindexDetail;
 
   if (input.env.codeindexTagsFound) {
     // 成功：有细节就说清命中哪一层。upLevels=0 是常规情形，不用额外解释。
     if (detail !== undefined && detail.opened) {
-      const where =
-        detail.upLevels === undefined || detail.upLevels === 0
-          ? '工作区根的 .codeindex/'
-          : `工作区根上 ${detail.upLevels} 层的 .codeindex/`;
-      const file = detail.tagsPath === undefined ? '' : `（${detail.tagsPath}）`;
-      return okLine('符号索引', `已加载${where}${file}：本地符号查询与索引过期对照可用`);
+      return okLine('符号索引', `${describeLoaded(detail)}：本地符号查询与索引过期对照可用`);
     }
     return okLine('符号索引', '.codeindex 已加载：本地符号查询与索引过期对照可用');
   }
@@ -550,7 +593,7 @@ function clangdLine(input: DiagnoseInput): DiagnoseLine {
   return problemLine(
     'warn',
     'clangd 环境',
-    `${missing.join('；')}：调用关系（L3）与部分符号的「定义位置」可能不完整；签名、正文与常量仍来自本地文本切片，不受影响`,
+    `${missing.join('；')}：调用关系与部分符号的「定义位置」可能不完整；签名、正文与常量仍来自本地文本切片，不受影响`,
     fixes.join('；'),
   );
 }

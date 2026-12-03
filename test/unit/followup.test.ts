@@ -36,6 +36,7 @@ import { GatewayError } from '../../src/core/llm/errors.ts';
 import type { CompleteOptions, CompletionResult } from '../../src/core/llm/client.ts';
 import type { Logger, LogLevel } from '../../src/core/log.ts';
 import { buildExplainSystem } from '../../src/core/prompt/project-profile.ts';
+import { buildFollowupPrompt } from '../../src/core/prompt/followup.ts';
 
 // ── 测试替身 ─────────────────────────────────────────────────────────────
 
@@ -300,4 +301,91 @@ test('13. logger 自己抛错时，成功的追问仍返回 ok（日志是旁路
   });
 
   assert.equal(result.kind, 'ok');
+});
+
+/* ------------------------------------------------------------------ */
+/* 问题 4：当前符号与阅读历史必须是两件事                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 问题 4 的原形态：当前符号是 B，`trail` 的末项是 A，prompt 里却写着
+ * 「路径的最后一项是当前符号」。修复后有三条可核对的事实：
+ *
+ * 1. 锚点段单独给出「当前符号 —— 符号名 / 位置」，模型不必从 JSON 串里猜；
+ * 2. 历史段明确声明「都不是当前符号」；
+ * 3. 若调用方真的把锚点误放进历史（symbolId 相同），该步被丢弃并计入
+ *    `meta.droppedTrailStep`，不把矛盾交给模型。
+ */
+test('问题4：锚点段给出当前符号的名字与位置，历史段声明「都不是当前符号」', async () => {
+  const gateway = makeGateway();
+  const symbol = makeSymbol({
+    symbolId: 'B',
+    name: 'RSRenderNode::Update',
+    relPath: 'rosen/modules/render_service/core/rs_render_node.cpp',
+    line: 85,
+    character: 7,
+    from: '从关系图点进来',
+  });
+  await runFollowup(makeInput({
+    symbol,
+    trail: [
+      { name: 'RSNode::SetVisible', relPath: 'rosen/modules/rs_node.cpp', line: 90 },
+      { name: 'RSRenderNode::Prepare', relPath: 'rosen/modules/rs_render_node.cpp', line: 51 },
+    ],
+  }), makeDeps(gateway));
+
+  const user = gateway.calls[0]?.messages.find((m) => m.role === 'user')?.content ?? '';
+  assert.ok(user.includes('当前符号 —— 符号名：RSRenderNode::Update；位置：rosen/modules/render_service/core/rs_render_node.cpp:85:7'),
+    `锚点段必须可核对（实际 prompt：\n${user}）`);
+  assert.ok(user.includes('【阅读历史（都不是当前符号，从早到晚）】'));
+  assert.ok(user.includes('RSNode::SetVisible — rosen/modules/rs_node.cpp:90'));
+  assert.ok(!user.includes('最后一项'), '不得再断言历史末项是当前符号');
+});
+
+test('问题4：调用方把当前符号误放进历史时，该步被丢弃并计入 meta.droppedTrailStep', async () => {
+  const gateway = makeGateway();
+  const symbol = makeSymbol({ symbolId: 'B', name: 'Current' });
+  const result = await runFollowup(makeInput({
+    symbol,
+    trail: [
+      { name: 'Earlier', relPath: 'a/earlier.cpp', line: 10, symbolId: 'A' },
+      { name: 'Current', relPath: 'a/current.cpp', line: 20, symbolId: 'B' },
+    ],
+  }), makeDeps(gateway));
+
+  assert.equal(result.kind, 'ok');
+  // `meta` 只在 prompt 组装层可见；执行器不透出它，所以这里直接调一次组装函数，
+  // 用同一个输入核对计数（两条路径喂给 `buildFollowupPrompt` 的字段完全一致）。
+  const parts = buildFollowupPrompt({
+    systemPrefix: 's',
+    symbol: {
+      symbolId: 'B', name: 'Current', relPath: 'a/current.cpp', line: 20,
+      signature: null, codeBody: null, l0: null, l1Titles: [], languageId: 'cpp',
+    },
+    history: [],
+    question: '继续',
+    promptVersion: 1,
+    trail: [
+      { name: 'Earlier', relPath: 'a/earlier.cpp', line: 10, symbolId: 'A' },
+      { name: 'Current', relPath: 'a/current.cpp', line: 20, symbolId: 'B' },
+    ],
+  });
+  assert.equal(parts.meta.droppedTrailStep, 1);
+  assert.equal(parts.meta.trailSteps, 1);
+  const user = gateway.calls[0]?.messages.find((m) => m.role === 'user')?.content ?? '';
+  assert.ok(user.includes('Earlier'), '真正的历史步骤必须保留');
+  assert.ok(!user.includes('Current — a/current.cpp:20'), '当前符号不能出现在历史段里');
+});
+
+test('问题4：trail 末项带 symbolId 且等于当前符号时，prompt 的「这里」仍指向锚点', async () => {
+  // 与上一条互补：这里断言的是「模型读到的叙述」，而不是内部过滤。
+  const gateway = makeGateway();
+  await runFollowup(makeInput({
+    symbol: makeSymbol({ symbolId: 'B', name: 'B' }),
+    trail: [{ name: 'B', relPath: 'b.cpp', line: 1, symbolId: 'B' }],
+  }), makeDeps(gateway));
+  const user = gateway.calls[0]?.messages.find((m) => m.role === 'user')?.content ?? '';
+  assert.ok(user.includes('【阅读历史（都不是当前符号，从早到晚）】') === false,
+    '全部被过滤后不应留下空的阅读历史段');
+  assert.ok(user.includes('以上只是背景') === false);
 });

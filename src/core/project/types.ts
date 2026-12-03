@@ -40,8 +40,12 @@
  * - `target`：构建目标（`BUILD.gn` 里的 `ohos_shared_library("xxx")` 等，或
  *   `CMakeLists.txt` 的 `add_library`/`add_executable`）。目标名往往比目录名更贴近
  *   用户的说法。
+ * - `symbol`：**源码符号的定义行**（类 / 结构体 / 函数）。不来自目录扫描——`scan.ts`
+ *   明确不读源码（见其文件头）；它由「问项目」在用户刚确认的范围内现场扫出来
+ *   （`core/project/symbols.ts`），补上「模块 → 具体类」这一步。**不落盘**，每次
+ *   问答按需重扫，所以它出现在 `MapEntryKind` 里但不进入地图缓存。
  */
-export type MapEntryKind = 'dir' | 'readme' | 'bundle' | 'target';
+export type MapEntryKind = 'dir' | 'readme' | 'bundle' | 'target' | 'symbol';
 
 /**
  * 一条地图条目。

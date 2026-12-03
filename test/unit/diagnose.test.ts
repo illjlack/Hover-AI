@@ -581,8 +581,7 @@ test('索引细节：opened 但 upLevels 缺省 → 不出现「上 N 层」，�
   assert.match(line.detail, /工作区根的 \.codeindex\//);
 });
 
-test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不抛错', () => {
-  const report = buildDiagnoseReport(
+test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不抛错', () => {  const report = buildDiagnoseReport(
     input({ env: { ...input().env, codeindexTagsFound: false } }),
   );
   assert.equal(report.headline, '可用但受限：网关可达，但符号索引未找到');
@@ -596,4 +595,121 @@ test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不�
   const ok = lineOf(okReport.lines, '符号索引');
   assert.equal(ok.ok, 'ok');
   assert.match(ok.detail, /已加载/);
+});
+
+test('索引细节：命中的是 .reading-index → 写它的目录名，不写成 .codeindex/', () => {
+  const report = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/graphic/generations/gen-7/tags',
+          upLevels: 0,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.equal(line.ok, 'ok');
+  assert.match(line.detail, /\.reading-index\//);
+  // 说成 .codeindex/ 会让人去改错目录：那里面根本没有上表中的文件名。
+  assert.doesNotMatch(line.detail, /\.codeindex\//);
+});
+
+test('索引细节：多个索引互补 → 写明个数；只有一个时不出现这条', () => {  const many = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/graphic/generations/gen-7/tags',
+          upLevels: 0,
+          indexCount: 2,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  assert.match(lineOf(many.lines, '符号索引').detail, /共 2 个索引互补/);
+
+  const one = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.codeindex/graphic.tags',
+          upLevels: 0,
+          indexCount: 1,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  assert.doesNotMatch(lineOf(one.lines, '符号索引').detail, /索引互补/);
+});
+
+test('通用剖面：索引已加载也要报（跳转照用索引），并说明只影响跳转', () => {
+  // 回归：general 剖面下 `indexLine` 曾整行换成「项目背景」，于是
+  // `gotoFuzzy` 明明用着 tags 索引，诊断却看不到它死活。跳转装配不看剖面，
+  // 索引状态是排障必看的事实。
+  const report = buildDiagnoseReport(
+    input({
+      projectProfile: 'general',
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/all/generations/gen-3/tags',
+          upLevels: 0,
+          indexCount: 2,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.match(line.detail, /\.reading-index\//);
+  assert.match(line.detail, /共 2 个索引互补/);
+  assert.match(line.detail, /跳到相关定义/);
+  assert.match(String(line.action), /projectProfile/);
+});
+
+test('通用剖面：索引没找到也报一行，但不升成结论（悬停不受影响）', () => {
+  const report = buildDiagnoseReport(
+    input({
+      projectProfile: 'general',
+      env: {
+        ...input().env,
+        codeindexTagsFound: false,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: false,
+          failureRetryMs: 30_000,
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.equal(line.ok, 'info');
+  assert.match(line.detail, /未找到 tags 索引/);
+  assert.equal(report.headline, '可以用：网关可达，令牌已配置');
+});
+
+test('通用剖面：还没探测过 → 保持原「项目背景」一行，不凭空报索引', () => {
+  const report = buildDiagnoseReport(input({ projectProfile: 'general' }));
+  const line = lineOf(report.lines, '项目背景');
+  assert.match(line.detail, /通用 C\/C\+\+/);
+  assert.equal(report.lines.some((each) => each.label === '符号索引'), false);
 });

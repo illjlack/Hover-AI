@@ -20,9 +20,85 @@ export interface CallLocation {
 }
 
 export interface CallRelationships {
+  /**
+   * 本次查询实际命中的符号（clangd 解析出的 `target`）。
+   *
+   * 为什么结果必须自带主体：调用图原来从 `panel.state.symbol` 反推中心，而查询可能
+   * 来自编辑器选区里的**另一个**符号，于是图中心是 A、边却来自 B。身份随结果一起
+   * 回来，调用方就再也拿不到「别处的主体」。`unavailable()` 不填它——没有可确认的
+   * 主体时不该造图。
+   */
+  subject?: CallSubject;
   incoming: CallSectionState;
   outgoing: CallSectionState;
   locations: ReadonlyMap<string, CallLocation>;
+}
+
+/** 查询来源：侧栏符号（`state.symbol`）还是编辑器选区（代码分析）。 */
+export type CallQuerySource = 'panel' | 'code-analysis';
+
+/** 一次调用查询的主体身份。与 `PanelSymbol` 的 `symbolId` 同公式，便于比较。 */
+export interface CallSubject {
+  symbolId: string;
+  name: string;
+  /** 相对工作区根的路径。 */
+  relPath: string;
+  /** 1-based 行号。 */
+  line: number;
+  /** 0-based 列号。 */
+  character: number;
+  /** 这个主体是怎么被查到的。 */
+  source: CallQuerySource;
+  kind?: string;
+}
+
+/**
+ * 由语言服务返回的 `CallHierarchyItem` 构造主体（纯函数，便于单测）。
+ *
+ * 用**语言服务解析出的** `target` 而不是用户输入的坐标：同名重载时，图与调用列表
+ * 必须与语言服务口径一致，否则图中心是「用户以为的那个」，边是「服务解析到的那个」，
+ * 又回到缺陷本身。
+ *
+ * 三处防御，任何一处不成立都返回 `undefined`（调用方据此不画图，而不是画一个
+ * 「名字空、位置 0」的中心）：
+ * - 名字：`item.name` 优先，退回调用方给的名称；
+ * - 位置：`selectionRange`（真正的符号名所在）→ `range` → 调用方查询所用的位置；
+ *   语言服务在部分场景只给 `range`，甚至什么都不给（测试里的最小假件就是这样）。
+ */
+export function callSubjectOf(
+  item: { uri: vscode.Uri; name?: string; kind?: vscode.SymbolKind; selectionRange?: vscode.Range; range?: vscode.Range },
+  source: CallQuerySource,
+  fallback: { name?: string; line: number; character: number },
+): CallSubject | undefined {
+  const name = item.name ?? fallback.name ?? '';
+  if (name === '') return undefined;
+  const focus = item.selectionRange ?? item.range;
+  const line = focus === undefined ? fallback.line : focus.start.line + 1;
+  const character = focus === undefined ? fallback.character : focus.start.character;
+  const relPath = relativePathOf(item.uri);
+  return {
+    symbolId: JSON.stringify([item.uri.toString(), line, character, name]),
+    name,
+    relPath,
+    line,
+    character,
+    source,
+    ...(item.kind === undefined ? {} : { kind: callHierarchyKindLabel(item.kind) }),
+  };
+}
+
+/** `vscode.SymbolKind` → 与 `PanelSymbol.kind` 同值域的字符串。 */
+function callHierarchyKindLabel(kind: vscode.SymbolKind): string {
+  const map: Record<number, string> = {
+    [vscode.SymbolKind.Function]: 'function',
+    [vscode.SymbolKind.Method]: 'method',
+    [vscode.SymbolKind.Constructor]: 'method',
+    [vscode.SymbolKind.Class]: 'class',
+    [vscode.SymbolKind.Struct]: 'struct',
+    [vscode.SymbolKind.Interface]: 'interface',
+    [vscode.SymbolKind.Namespace]: 'namespace',
+  };
+  return map[kind] ?? 'symbol';
 }
 
 /** Scope both the selected declaration and its callers to the same build project. */
@@ -146,7 +222,7 @@ export async function findCallRelationships(
   const nameOffset = qualifier < 0 ? 0 : qualifier + 2;
   const name = ref.word?.slice(nameOffset) ?? '';
   const position = new vscode.Position(ref.line - 1, ref.character + nameOffset + (name.startsWith('~') ? 1 : 0));
-  return findCallRelationshipsAt(uri, position, getSyntax, signal);
+  return findCallRelationshipsAt(uri, position, getSyntax, signal, 'panel');
 }
 
 export async function findCallRelationshipsAt(
@@ -154,6 +230,7 @@ export async function findCallRelationshipsAt(
   position: vscode.Position,
   getSyntax: () => Promise<SyntaxHandle | null>,
   signal: AbortSignal,
+  source: CallQuerySource = 'panel',
 ): Promise<CallRelationships> {
   const workspace = vscode.workspace.getWorkspaceFolder(uri)?.uri;
   if (workspace === undefined) return unavailable('请打开包含这个 C/C++ 文件的工作区，再查询调用关系。');
@@ -256,6 +333,13 @@ export async function findCallRelationshipsAt(
     incoming: section(upstream, incoming.status === 'fulfilled' && incoming.value != null, '当前项目里没有找到直接调用者。'),
     outgoing: section(downstream, outgoing.status === 'fulfilled' && outgoing.value != null, '当前项目里没有找到被直接调用的函数。'),
     locations,
+    // 主体随结果回来：调用方（`panel.ts`）不再从 `state.symbol` 反推图中心。
+    // 语言服务只给 `range` 或什么都不给时，用**调用方查询所用的坐标**兜底——
+    // 「图中心是用户点的那个位置」在任何情况下都比「没有中心」更接近真相。
+    ...((): { subject?: CallSubject } => {
+      const subject = callSubjectOf(target, source, { line: position.line + 1, character: position.character });
+      return subject === undefined ? {} : { subject };
+    })(),
   };
 }
 

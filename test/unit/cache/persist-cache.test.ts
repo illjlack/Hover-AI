@@ -901,3 +901,120 @@ test('T12. confidence 格是垃圾值（"maybe")：当作无置信度、正文�
     assert.equal(warns.length, 0, '坏 confidence 不该产生任何 warn');
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* 真定义位置（definition）随持久缓存往返                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 这一组钉的缺陷：`definition` 由定义探测得出，而**持久命中根本不会走那次探测**
+ * （`wrapExplainWithPersist` 命中即返回、不调 `original`）。不落库的话，同一符号
+ * 「本次会话卡片上有可点的『定义』，重启编辑器后这一行消失」——用户会以为跳转时有时无。
+ */
+
+const DEFINITION = { path: 'src/rs_main_thread.cpp', line: 268, uri: 'file:///w/src/rs_main_thread.cpp' };
+
+/** 带 `definition` 的网关替身：成功层带上符号级事实 + 指定的定义位置。 */
+function makeDefinitionGateway(definition: HoverCached['definition']): {
+  original: (ref: SymbolRef, layer: 'L0' | 'L1') => Promise<HoverCached>;
+  calls: () => number;
+} {
+  let calls = 0;
+  const facts = {
+    kindLabel: '函数',
+    kind: 'function' as const,
+    signature: PROFILE.signature,
+    ...(definition !== undefined && definition !== null ? { definition } : {}),
+  };
+  const original = async (_ref: SymbolRef, layer: 'L0' | 'L1'): Promise<HoverCached> => {
+    calls += 1;
+    return layer === 'L0'
+      ? { l0: '正文', l1: null, ...facts }
+      : { l0: null, l1: { what: '做什么', why: '为什么' }, ...facts };
+  };
+  return { original, calls: () => calls };
+}
+
+test('T13. definition 写入 → 重启 → 持久命中读回同一个位置', async () => {
+  await makeWorkspace(async ({ root, openDb }) => {
+    const { logger } = captureLogger();
+    const gateway = makeDefinitionGateway(DEFINITION);
+
+    const first = await persistOnly(root, openDb, logger, gateway, 'L0');
+    assert.deepEqual(first.definition, DEFINITION, '首次生成应带定义位置');
+    assert.equal(gateway.calls(), 1);
+
+    const second = await persistOnly(root, openDb, logger, gateway, 'L0');
+    assert.equal(gateway.calls(), 1, '持久命中不得再打网关');
+    assert.equal(second.l0, '正文');
+    assert.deepEqual(second.definition, DEFINITION, 'definition 必须随持久缓存往返');
+  });
+});
+
+test('T14. definition 缺省 → 不落 definition 格，读回是 undefined', async () => {
+  await makeWorkspace(async ({ root, openDb }) => {
+    const { logger } = captureLogger();
+    const gateway = makeDefinitionGateway(null);
+
+    const first = await persistOnly(root, openDb, logger, gateway, 'L0');
+    assert.equal('definition' in first, false, '缺省时不得凭空造 definition 键');
+
+    const pages = createPersistLookup({ db: openDb(), workspaceRoot: root, logger });
+    const stored = pages.get(PROFILE, 0);
+    assert.equal(stored?.payload['definition'], undefined, '缺省不得落 definition 格');
+    pages.dispose();
+
+    const second = await persistOnly(root, openDb, logger, gateway, 'L0');
+    assert.equal(second.definition, undefined, '无 definition 格时读回 undefined');
+    assert.equal(second.l0, '正文', '正文照常命中');
+  });
+});
+
+test('T15b. definition 格字段类型都对但值不可用（空 uri / 非 file: / 行号 < 1）→ 丢弃该格', async () => {
+  const bad = [
+    { path: 'a.cpp', line: 3, uri: '' }, // 空链接：点不动
+    { path: 'a.cpp', line: 3, uri: 'https://example.com/evil' }, // 非 file:：会被当作外部链接打开
+    { path: 'a.cpp', line: 0, uri: 'file:///w/a.cpp' }, // 行号 0：1-based，指向不了任何行
+    { path: '', line: 3, uri: 'file:///w/a.cpp' }, // 空路径：标签只剩「:3」
+  ];
+  for (const value of bad) {
+    // 每格各用一个干净工作区：同一个 key 会被后写的覆盖，逐格独立才能断言「每一格都被丢」。
+    await makeWorkspace(async ({ root, openDb }) => {
+      const { logger, warns } = captureLogger();
+      const seed = createPersistLookup({ db: openDb(), workspaceRoot: root, logger });
+      assert.equal(seed.put(PROFILE, 0, { text: '正文', definition: JSON.stringify(value) }), true);
+      seed.dispose();
+
+      const gateway = makeDefinitionGateway(DEFINITION);
+      const hit = await persistOnly(root, openDb, logger, gateway, 'L0');
+      assert.equal(hit.l0, '正文', '坏定义不能让正文失效');
+      assert.equal(hit.definition, undefined, `不可用的 definition 必须丢弃：${JSON.stringify(value)}`);
+      assert.equal(gateway.calls(), 0, '定义坏值不能让正文重算');
+      assert.ok(
+        warns.includes('persist.cache.definition_dropped'),
+        `不可用的 definition 应记一条 warn，实际 ${JSON.stringify(warns)}`,
+      );
+    });
+  }
+});
+
+test('T15. definition 格是坏值：当作无定义、正文照常命中、记一条 warn', async () => {
+  await makeWorkspace(async ({ root, openDb }) => {
+    const { logger, warns } = captureLogger();
+    // 缺 `uri`：画不成链接，按「不知道定义在哪」处理，而不是渲染一条指错地方的链接。
+    const seed = createPersistLookup({ db: openDb(), workspaceRoot: root, logger });
+    assert.equal(seed.put(PROFILE, 0, { text: '正文', definition: '{"path":"a.cpp","line":3}' }), true);
+    seed.dispose();
+
+    const gateway = makeDefinitionGateway(DEFINITION);
+    const hit = await persistOnly(root, openDb, logger, gateway, 'L0');
+
+    assert.equal(gateway.calls(), 0, '坏定义不能让正文重算');
+    assert.equal(hit.l0, '正文');
+    assert.equal(hit.definition, undefined, '缺 uri 的定义一律视为无定义');
+    assert.ok(
+      warns.includes('persist.cache.definition_dropped'),
+      '坏 definition 应记一条 warn（跳转链接丢失比置信度提示丢失更值得排查）',
+    );
+  });
+});

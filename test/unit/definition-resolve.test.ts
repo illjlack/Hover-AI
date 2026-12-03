@@ -26,6 +26,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 
+import { definitionMarkdown } from '../../src/core/render.ts';
+
 /** 桩模块源码：所有行为转交给 `globalThis.__HOVER_DEF_STUB__`。 */
 const VSCODE_STUB = `
 const st = () => globalThis.__HOVER_DEF_STUB__;
@@ -413,6 +415,41 @@ test('probeDefinition：clangd 在、查到定义 → ok（不依赖编译库探
   const result = await probeDefinition(makeDocument(['void init();', '}']), at(0, 6));
   assert.equal(result.clangd, 'ok');
   assert.deepEqual(result.definition, { path: 'src/foo.cpp', line: 1, snippet: 'void init();' });
+  // 宿主顺手把可点的地址交给渲染层（目标文件自己的 Uri），渲染层在它后面接 `#L<line>`。
+  assert.equal(result.uri, 'file:///ws/src/foo.cpp', '成功分支必须带上目标文件的 file: URI');
+});
+
+test('probeDefinition：多根工作区里定义落在另一个根 → 用目标文件自己的 Uri，不用当前文档的根拼', async () => {
+  const { probeDefinition } = await definitionPromise;
+  // 典型的双根布局：当前文档在 `/ws`（A 根），定义在 `/ws2`（B 根）。
+  // 两者都「在某个工作区内」，`workspaceRelativePath` 按各自的根算出相对路径。
+  const ROOT_B = '/ws2';
+  installStub({
+    getWorkspaceFolder: (uri: unknown) => {
+      const fsPath = (uri as { fsPath: string }).fsPath;
+      return fsPath.startsWith(ROOT_B)
+        ? { uri: uriOf(ROOT_B), name: 'b', index: 1 }
+        : { uri: uriOf(ROOT), name: 'a', index: 0 };
+    },
+    executeCommand: async () => [{ uri: uriOf(`${ROOT_B}/include/foo.h`), range: rangeOf(0, 7, 0, 11) }],
+    openTextDocument: async () => makeDocument(['  void init();'], `${ROOT_B}/include/foo.h`),
+  });
+
+  const result = await probeDefinition(makeDocument(['void Foo::init();']), at(0, 7));
+  assert.equal(result.clangd, 'ok');
+  assert.deepEqual(result.definition, { path: 'include/foo.h', line: 1, snippet: 'void init();' },
+    '相对路径是相对目标所属根（B 根）算的');
+  assert.equal(
+    result.uri, 'file:///ws2/include/foo.h',
+    'URI 必须来自目标文件：用当前文档的根（/ws）拼会得到一个不存在的地址，点击后跳转失败',
+  );
+});
+
+test('probeDefinition：失败分支不带 uri 键（「没有定义」只有一种形状）', async () => {
+  const { probeDefinition } = await definitionPromise;
+  installStub({ executeCommand: async () => [] });
+  const result = await probeDefinition(makeDocument(['void init();']), at(0, 5));
+  assert.equal('uri' in result, false, '没有定义时不得写 uri（不是 uri: undefined）');
 });
 
 test('probeDefinition：clangd 在、有编译库但查不到 → timeout（索引没就绪）', async () => {
@@ -554,4 +591,91 @@ test('resolveHoverSymbolRange：光标在函数体内（调用点）时不返回
     '}',
   ]);
   assert.equal(await resolveHoverSymbolRange(document, at(2, 17)), null);
+});
+
+/* ------------------------------------------------------------------ */
+/* 真实 clangd 形状（2026-12-02 在 L2 上实测）                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 下面三条用例的输入形状**逐字**来自真实 clangd（`prebuilts/clang/ohos/.../bin/clangd`
+ * + `out/shaolinfist/compile_commands.json`）对 `foundation/graphic/graphic_2d` 的回答：
+ *
+ * - 返回值是 `Location[]`（不是 `LocationLink[]`），字段是 `{ uri, range }`；
+ * - `uri` 是绝对路径的 `file://`，`range.start` 是声明处（0-based）；
+ * - 呼应「顺手核对真实 clangd 环境下悬停的定义链接能否点到正确位置」：
+ *   `resolveDefinition` 原样给出目标文件与行号，`definitionMarkdown` 把它拼成
+ *   `file://…/rs_render_node.h#L85`。
+ */
+const REAL_ROOT = '/srv/projects/L2/source/foundation/graphic/graphic_2d';
+const REAL_HEADER = `${REAL_ROOT}/rosen/modules/render_service_base/include/pipeline/rs_render_node.h`;
+const REAL_HEADER_LINE = 'class RSB_EXPORT RSRenderNode : public std::enable_shared_from_this<RSRenderNode> {';
+
+test('真实 clangd 形状：基类名 `RSRenderNode` → 声明所在 rs_render_node.h 第 85 行', async () => {
+  const { resolveDefinition } = await definitionPromise;
+  // 在 `rs_canvas_render_node.h:35` 的 `class RSCanvasRenderNode : public RSRenderNode {`
+  // 上悬停 `RSRenderNode` 时 clangd 的原始回答（字段与行号均为实测值）。
+  installStub({
+    getWorkspaceFolder: () => ({ uri: uriOf(REAL_ROOT), name: 'source', index: 0 }),
+    executeCommand: async () => [{
+      uri: uriOf(REAL_HEADER),
+      range: rangeOf(84, 17, 84, 29),
+    }],
+    // 目标文档必须有 85 行，第 85 行（下标 84）才是那条声明——行号取真实值，
+    // 若文档长度不够，`lineTextAt` 会判越界并回 null（这正是「指错地方一律不给」）。
+    openTextDocument: async () => makeDocument(
+      [...Array(84).fill(''), REAL_HEADER_LINE], REAL_HEADER,
+    ),
+  });
+
+  const document = makeDocument(
+    ['class RSCanvasRenderNode : public RSRenderNode {'],
+    `${REAL_ROOT}/rosen/modules/render_service_base/include/pipeline/rs_canvas_render_node.h`,
+  );
+  const result = await resolveDefinition(document, at(0, 35));
+
+  assert.deepEqual(result, {
+    path: 'rosen/modules/render_service_base/include/pipeline/rs_render_node.h',
+    line: 85,
+    snippet: REAL_HEADER_LINE,
+  });
+});
+
+test('真实 clangd 形状：定义链接指向声明文件与声明行（`#L85`），而不是当前行', async () => {
+  // 这条用例把「宿主给的事实」与「渲染出的链接」接在一起：前一条钉住 resolveDefinition
+  // 的输出，这一条钉住它在卡片上落成的可点地址。真实失败形态是链接停在悬停所在行
+  // （`rs_canvas_render_node.h#L35`），读者以为跳过去了、其实没离开。
+  const definition = {
+    path: 'rosen/modules/render_service_base/include/pipeline/rs_render_node.h',
+    line: 85,
+    uri: `file://${REAL_HEADER}`,
+  };
+  const markdown = definitionMarkdown(definition);
+
+  assert.equal(
+    markdown,
+    `[定义：rosen/modules/render_service_base/include/pipeline/rs_render_node.h:85](file://${REAL_HEADER}#L85)`,
+  );
+  assert.ok(!markdown.includes('rs_canvas_render_node.h'), '链接必须离开悬停所在的文件');
+});
+
+test('真实 clangd 形状：多份定义（重载）时宁可不给链接，也不猜', async () => {
+  // clangd 的 `RSRenderNode` 目前只回一份；但同一接口在别的符号上可能回多份（重载、
+  // 条件编译）。既有用例已钉住「两份 → null」，这里补的是**同一文件内的两份**——
+  // 早先的 `unique` 键把 uri 与行列一起拼，同文件不同行本来就是两个键，不会误合并；
+  // 这条用例是对它的一次显式回归，避免以后有人把键简化成只留 `uri`。
+  const { resolveDefinition } = await definitionPromise;
+  installStub({
+    getWorkspaceFolder: () => ({ uri: uriOf(REAL_ROOT), name: 'source', index: 0 }),
+    executeCommand: async () => [
+      { uri: uriOf(REAL_HEADER), range: rangeOf(84, 17, 84, 29) },
+      { uri: uriOf(REAL_HEADER), range: rangeOf(213, 5, 213, 17) },
+    ],
+    openTextDocument: async () => makeDocument([...Array(214).fill(''), 'RSRenderNode('], REAL_HEADER),
+  });
+
+  assert.equal(
+    await resolveDefinition(makeDocument(['class RSCanvasRenderNode : public RSRenderNode {']), at(0, 35)),
+    null,
+  );
 });

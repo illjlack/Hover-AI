@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_INFLIGHT_REQUESTS,
   anchorKeyOf,
+  budgetViewModel,
   contentViewModel,
   createAnchorLru,
   createInteractionGate,
@@ -24,6 +25,7 @@ import {
   layerFromMemory,
   memoryKeyOf,
   mergeLayerIntoMemory,
+  offlineViewModel,
   resolveContentHover,
   shouldAbortOnCancel,
   shouldStartL1,
@@ -245,6 +247,42 @@ test('内容块模型：镜像里的 confidence="low" 透传进 vm；缺省时�
   // 缺省（镜像里没有该字段）时 vm 上也不得有这个键——保持「有无字段」与「是否提示」一一对应。
   const plain = contentViewModel(ref, cached, '函数');
   assert.ok(!('confidence' in plain), 'confidence 缺省时不得写出该字段');
+});
+
+test('离线块模型：展示缓存内容时带上缓存里的 confidence（换卡片形态不丢警告）', () => {
+  // 网关离线 / 未配令牌时展示的仍是缓存内容，`low` 必须照样进 vm，否则
+  // `renderOfflineBlock` 无从判断要不要提示「符号位置可能识别有误」。
+  const vm = offlineViewModel(ref, 'offline', { ...cached, confidence: 'low' });
+  assert.equal(vm.kind, 'offline');
+  assert.equal(vm.confidence, 'low');
+
+  // 没有缓存时不带（此时展示的是状态说明，不是某次抽取的内容）。
+  const bare = offlineViewModel(ref, 'no-token', null);
+  assert.ok(!('confidence' in bare), '无缓存时不得凭空写 confidence');
+
+  // 缓存里没有该字段时也不写（与 contentViewModel 同一口径）。
+  const plain = offlineViewModel(ref, 'offline', cached);
+  assert.ok(!('confidence' in plain));
+});
+
+test('额度块模型：展示缓存内容时带上缓存里的 confidence', () => {
+  const verdict = { reason: 'day-limit' as const, remainingDay: 0, remainingMonth: 10, resetInMs: 3_600_000 };
+  const vm = budgetViewModel(ref, verdict, { ...cached, confidence: 'low' });
+  assert.equal(vm.kind, 'offline');
+  assert.equal(vm.confidence, 'low');
+  assert.ok(!('confidence' in budgetViewModel(ref, verdict, null)));
+});
+
+test('离线 / 额度块模型：缓存里的真定义随缓存带出（与网关状态无关）', () => {
+  const definition = { path: 'src/a.cpp', line: 9, uri: 'file:///w/src/a.cpp' };
+  const verdict = { reason: 'day-limit' as const, remainingDay: 0, remainingMonth: 10, resetInMs: 3_600_000 };
+  const cachedWithDefinition = { ...cached, definition };
+  assert.deepEqual(offlineViewModel(ref, 'offline', cachedWithDefinition).definition, definition);
+  assert.deepEqual(budgetViewModel(ref, verdict, cachedWithDefinition).definition, definition);
+  // 没有缓存 / 缓存里没有该字段时都不写这个键。
+  assert.ok(!('definition' in offlineViewModel(ref, 'no-token', null)));
+  assert.ok(!('definition' in offlineViewModel(ref, 'offline', cached)));
+  assert.ok(!('definition' in budgetViewModel(ref, verdict, cached)));
 });
 
 /** 极简内存镜像（只实现 `layerFromMemory` / `mergeLayerIntoMemory` 用到的两个方法）。 */

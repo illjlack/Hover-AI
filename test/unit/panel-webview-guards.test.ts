@@ -238,16 +238,22 @@ test('折叠：panel.js 把每种层状态都包进 .panel-layer-body', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 缺陷 2：折叠按钮文案不能所有层都写死「调用关系」                      */
+/* 缺陷 2：折叠按钮文案不能与分区标题撞词                              */
 /* ------------------------------------------------------------------ */
 
-test('折叠按钮：文案按层给（L3 用「调用关系」，其它层用「展开」），不再写死', () => {
-  // 设计出处：docs/design/03-extension-arch.md §4.3 的示意图里 `[调用关系]` 只属于 L3。
+test('折叠按钮：所有层的折叠态文案统一「展开」，不再单独给 L3 一个专属词', () => {
+  // 历史：L3 曾单独写「调用关系」，那时分区标题叫「关联与数据流」，两个词不同才有区分。
+  // 标题改成「相关调用」后，按钮再写一遍就变成 `相关调用「相关调用」`（可见按钮与
+  // aria-label 都会撞词），所以统一回「展开」。
   assert.match(
     PANEL_JS_SOURCE,
-    /function\s+toggleLabelOf\s*\(layer\)\s*\{\s*return\s+layer\s*===\s*'L3'\s*\?\s*'调用关系'\s*:\s*'展开'\s*;\s*\}/,
-    `panel.js 没有按层区分折叠按钮文案。${EXTRACT_HINT}`,
+    /function\s+toggleLabelOf\s*\(\)\s*\{\s*return\s+'展开'\s*;\s*\}/,
+    `折叠按钮文案又按层分叉了；分区标题已改叫「相关调用」，专属词必须一并去掉。${EXTRACT_HINT}`,
   );
+  // aria-label 是 `toggleLabelOf(...) + '「' + SECTION_TITLE[layer] + '」'`，只有按钮文案
+  // 不再是「相关调用」时，才拼不出 `相关调用「相关调用」` 这种撞词。
+  const toggleBody = /function\s+toggleLabelOf[\s\S]*?\n\s*\}/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
+  assert.ok(!toggleBody.includes('相关调用'), `toggleLabelOf 的文案与分区标题撞词。${EXTRACT_HINT}`);
   // 按钮初始化必须走 toggleLabelOf，而不是固定字符串。
   assert.match(
     PANEL_JS_SOURCE,

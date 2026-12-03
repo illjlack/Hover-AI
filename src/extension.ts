@@ -52,8 +52,8 @@ import { crossFileSelectionDefinitions, findCallRelationships, findCallRelations
 import { createAgentTools } from './vscode/agent-tools.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
-import { gotoFuzzy } from './vscode/fuzzy.ts';
-import { askProject, projectMapServiceFor, workspaceRootForMap } from './vscode/project-map.ts';
+import { gotoFuzzy, workspaceFolderForUri } from './vscode/fuzzy.ts';
+import { askProject, projectMapServiceFor, resetProjectMapServices, workspaceRootForMap } from './vscode/project-map.ts';
 import type { ProjectMapService } from './core/project/service.ts';
 import { moduleRoleForPath } from './core/project/module-role.ts';
 import type { Trail } from './core/project/trail.ts';
@@ -396,8 +396,9 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
     // 不传的话 `decide()` 与 L0/L1 请求器都不判额度，护栏对最常用的入口失效。
     budget: stateRef.budget.guard,
     tagIndexFor,
-    // 悬停的 L1 补「定义位置」：一次带 150ms 硬上限的定义查询，失败静默、不发额外
-    // 网关请求。L0 不做（一句话简介不需要），由 `createL0L1Explainer` 按层判定。
+    // 悬停的 L0/L1 都补「定义位置」：一次带 150ms 硬上限的定义查询，失败静默、不发额外
+    // 网关请求。L0 也要探测，因为极简卡首屏只有 L0，而「定义」链接正是首屏最想要的
+    // 跳转目标（见 `adapters.ts` 的 `createL0L1Explainer`）。
     definitionLookup: true,
     // 所属模块：从已经建好的项目地图里取「最近的有摘要目录」的一句话。地图未就绪时
     // 返回 null，prompt 写「所属模块未知」，与引入这一项之前逐字节相同。
@@ -1004,7 +1005,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const editor = vscode.window.activeTextEditor;
     const folder = editor === undefined
       ? vscode.workspace.workspaceFolders?.[0]
-      : vscode.workspace.getWorkspaceFolder(editor.document.uri);
+      : workspaceFolderForUri(editor.document.uri);
     const root = folder?.uri.fsPath;
 
     // 存在性探测：`vscode.workspace.fs.stat` 走宿主侧，Remote 环境下也判的是远端的
@@ -1031,9 +1032,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 而插件被禁用时悬停从未触发过加载，只 `describe()` 会得到「尚未探测」——
     // 那不是用户问的问题。探测成本是多次 `existsSync` + 读文件头（实测 0.2ms）。
     const projectProfile = projectProfileOf(editor?.document.uri ?? folder?.uri);
-    const tagsSource = root !== undefined && projectProfile === 'openharmony'
-      ? tagIndexSourceFor(stateRef, root, logger)
-      : createTagIndexSource({ workspaceRoot: null, logger });
+    // 不论剖面都用**与「跳到相关定义…」同一个**持有者：`gotoFuzzy` 的装配不看
+    // `hoverAi.projectProfile`，索引在通用剖面下照样参与跳转。诊断若在 general
+    // 剖面换成 `workspaceRoot: null` 的空来源，就会报「未找到 tags 索引」——
+    // 一个与实际行为相反的结论（真机上复现过：报告说没索引，跳转却用着它）。
+    // 悬停与面板是否读索引由 `projectTags` 单独按剖面判断，与这里无关。
+    const tagsSource = root === undefined
+      ? createTagIndexSource({ workspaceRoot: null, logger })
+      : tagIndexSourceFor(stateRef, root, logger);
     const tagsIndex = tagsSource.get();
     const tagsObserved = tagsSource.describe();
 
@@ -1116,6 +1122,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 tagsPath: tagsObserved.loaded.tagsPath,
                 upLevels: tagsObserved.loaded.upLevels,
               }),
+          indexCount: tagsObserved.indexCount,
           openFailures: tagsObserved.openFailures,
           failureRetryMs: tagsObserved.failureRetryMs,
         },
@@ -1250,7 +1257,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           const document = await vscode.workspace.openTextDocument(captured.uri);
           if (functionPosition === undefined || document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
           signal.throwIfAborted();
-          return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal);
+          // 来源显式标为 `code-analysis`：这条路径查的是**编辑器选区里的符号**，
+          // 与侧栏面板的 `state.symbol` 无关。结果自带主体（`CallRelationships.subject`），
+          // 调用图据此造中心，不再从面板状态反推。
+          return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal, 'code-analysis');
         },
         ask: (explanation, question, turns, signal) => {
           if (definitions.some(({ document, version }) => document.version !== version)) throw new Error('关联源码已变更，请重新选择要解释的代码。');
@@ -1366,6 +1376,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           logger,
           statusBar,
           budget: stateRef.budget.guard,
+          // tags 索引：按当前文件所在工作区根加载（`tagIndexSourceFor` 会向上找最多
+          // `MAX_UP_LEVELS` 层，`.codeindex` 与 `.reading-index` 都在查找范围内）。
+          // 取不到返回 undefined，`collectCandidates` 只是少一个来源，不报错。
+          // 返回**全部**索引（同一层里 `.reading-index/graphic` 只覆盖 graphic 子树，
+          // `all` 覆盖全仓），只取第一个会漏掉 graphic 之外的模块。
+          tagIndex: (documentUri) => {
+            const root = workspaceFolderForUri(documentUri)?.uri.fsPath;
+            return root === undefined ? undefined : tagIndexSourceFor(stateRef, root, logger).getAll();
+          },
           createComplete: async () => {
             const snapshot = stateRef.config;
             const token = await getToken(snapshot);
@@ -1654,6 +1673,9 @@ export function deactivate(): void {
   // chunk 结束时退出并把已扫部分落盘（`service.ts` 的 try/finally），所以下次激活
   // 能续建。这里不 await——停用路径只做同步清理。
   state?.projectMap?.abort.abort();
+  // 地图服务与「会话范围」是模块级的：不清理的话，同一进程里重新激活会拿到上一个
+  // 会话的范围（`confirmedAt` 没过期就继续沿用），而它指向的是旧地图。
+  resetProjectMapServices();
   // hover 注册：主机制是它已进了 `context.subscriptions`（宿主停用时会逐项 dispose），
   // 这里再同步释放一次是**兜底**，理由有三：
   //   1. C-7 要求「撤销后悬停行为与未安装一致」。只有 subscriptions 一条路时，这条性质
@@ -1682,15 +1704,32 @@ export function deactivate(): void {
 }
 
 /**
- * `<globalStorage>/<name>` 的绝对路径；宿主没给 file scheme 时返回 null（不猜路径）。
+ * 能在本机文件系统上落盘的 scheme。
  *
- * 为什么判 scheme 而不直接用 `fsPath`：非 file scheme（例如 web 版宿主）的 `fsPath`
- * 是一段无意义的字符串，拿它去 `openDatabase` 只会得到一个看不懂的 SQLITE_CANTOPEN。
- * 返回 null 让 `openPersistCache` 直接走「永久降级」，日志里的原因也更准确。
+ * `vscode-userdata` 是**本地桌面窗口**的 `globalStorageUri` scheme（实测 VS Code
+ * 1.148.0 + Electron 内 Node v24：`scheme === 'vscode-userdata'`，`fsPath` 指向
+ * 真实的 `<user-data-dir>/User/globalStorage/...`）。只认 `file` 会把整个本地桌面
+ * 场景误判成「宿主没给本地目录」——症状是问项目永远回「当前没有打开的项目文件夹」，
+ * 持久缓存也永久降级。Remote-SSH / WSL 下 scheme 是 `file`，所以该缺陷只在本地窗口出现。
+ *
+ * `vscode-web`（浏览器版，没有本地文件系统）仍然排除。
+ */
+const LOCAL_STORAGE_SCHEMES: ReadonlySet<string> = new Set(['file', 'vscode-userdata']);
+
+/**
+ * `<globalStorage>/<name>` 的绝对路径；宿主没给本地文件系统时返回 null（不猜路径）。
+ *
+ * 为什么判 scheme 而不直接用 `fsPath`：浏览器版宿主的 `fsPath` 是一段无意义的字符串，
+ * 拿它去 `openDatabase` 只会得到一个看不懂的 SQLITE_CANTOPEN。返回 null 让
+ * `openPersistCache` 直接走「永久降级」，日志里的原因也更准确。
  */
 function globalStorageFilePath(context: vscode.ExtensionContext, name: string): string | null {
-  if (context.globalStorageUri.scheme !== 'file') return null;
-  return path.join(context.globalStorageUri.fsPath, name);
+  if (!LOCAL_STORAGE_SCHEMES.has(context.globalStorageUri.scheme)) return null;
+  // 用 `Uri.joinPath` 而不是 `path.join`：本地 Windows 窗口的 `fsPath` 形如
+  // `/c:/Users/...`，`path.join`（在本机是 POSIX 版）会拼出同样的 `/c:/...`，
+  // 交给 Windows 的 fs 就是一个非法盘符路径；`Uri.joinPath` 走宿主自己的 URI
+  // 实现，拼出来的 `fsPath` 与它给 `logDirOf` 的形态一致。
+  return vscode.Uri.joinPath(context.globalStorageUri, name).fsPath;
 }
 
 /** `05 §6.1`：JSONL 日志落在 `globalStorage/logs/`。 */

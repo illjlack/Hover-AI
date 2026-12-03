@@ -20,7 +20,9 @@ import {
 import { ALLOWED_COMMANDS, renderHoverCompact, renderHoverModel } from '../core/render.ts';
 import type { Logger } from '../core/log.ts';
 import {
-  createAnchorCache, createCoreDeps, definitionUriOf, documentRevisionOf, editorFontSize, explanationRef, hoverFromLines, rememberAnchor,
+  createAnchorCache, createCoreDeps, confidenceFromMemory, definitionFromMemory, definitionUriOf,
+  documentRevisionOf,
+  editorFontSize, explanationRef, hoverFromLines, rememberAnchor,
 } from './adapters.ts';
 import type { HoverAiConfigSnapshot } from './config.ts';
 import { clangdActive, resolveHoverSymbolRange } from './definition.ts';
@@ -77,22 +79,30 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
   // 符号块：不 await 任何 IO，只陈述恒定事实，绝无「正在解释/加载中」（03 §2.3）。
   const symbolProvider: vscode.HoverProvider = {
     provideHover(document, position) {
+      // 本次悬停只读一次配置：让位判定与镜像键的 cacheScope 用同一份快照。
+      const snapshot = deps.getConfig();
       // 极简模式下**让位**：VS Code 对同一位置的多个 HoverProvider 是累加语义
-      // （03 §2.3），符号块的三行（标题 / 种类·位置 / 定位到本行+F12 提示）会和
-      // 极简卡的三行叠成六行，标题与位置各重复一遍——那就不是「默认 3 行」了。
+      // （03 §2.3）。符号块自身最多三行（标题 / 种类·位置 / 定义或定位到本行），叠在
+      // 极简卡（最多 5 行，按显示行数算，见 `render.ts` 的 `COMPACT_MAX_LINES`）之上
+      // 会让悬停高度接近翻倍，标题与位置还各重复一遍。
       //
-      // 让位是安全的：极简卡自带标题、种类与定义位置，并且「展开」链接携带完整符号
-      // 身份，展开后什么都不会少。唯一丢失的是第三行的「F12 转到定义」提示，那属于
-      // 进阶用法，完整版（关掉 `hoverAi.hoverCompact`）里仍然保留。
+      // 让位是安全的：极简卡自带标题、种类与定义位置，「详细解释」链接携带完整符号
+      // 身份，展开后什么都不会少。完整版（关掉 `hoverAi.hoverCompact`）里符号块原样保留。
       //
       // `coreDeps === null` 时不让位：那时内容块永远返回 undefined（`:94`），让位会让
       // 悬停变成空白，比重复更糟。
-      if (coreDeps !== null && deps.getConfig().hoverCompact) return undefined;
+      if (coreDeps !== null && snapshot.hoverCompact) return undefined;
       const built = anchorCache.at(document, position);
       if (built === null) return undefined;
       rememberAnchor(anchors, document, position, built.anchor, built.ref);
       const { word, relPath, line } = built.ref;
-      const lines = symbolFactsMarkdown(word ?? '', relPath, line, definitionUriOf(document, line), null);
+      // 符号块是同步路径，拿不到本次探测；能拿到的只有「同一符号已有抽取结果」时
+      // 镜像里的那份真定义与置信度（内容块写入）。取不到就传 null，第三行退回「定位到本行」。
+      const definition = definitionFromMemory(memory, built.ref, snapshot);
+      const confidence = confidenceFromMemory(memory, built.ref, snapshot);
+      const lines = symbolFactsMarkdown(
+        word ?? '', relPath, line, definitionUriOf(document, line), null, confidence, definition,
+      );
       return hoverFromLines(lines, built.anchor.wordRange, ALLOWED_COMMANDS);
     },
   };
@@ -119,16 +129,17 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
       // 整段当成一个词，而读者停在 `init` 上时该解释的是 `init`。普通单词（`init`）
       // 的取词结果与符号树的选中范围一致，查一次只会多付一次最多 150ms 的命令往返，
       // 换不来任何差别——悬停是高频动作，这一类查询必须按需发生。
-      // 定义探测（`probeDefinition`）会另做一次 150ms 的命令查询，但两者都在 L1 的
-      // 首次请求里、与令牌/客户端准备并发，且只在 `::` 限定名上触发，不是每次悬停都付。
+      // 定义探测（`probeDefinition`）会另做一次 150ms 的命令查询，但它与令牌/客户端
+      // 准备并发，且只在真正发请求（L0/L1）时发生，不是每次悬停都付。
       let hoverRef = built.ref;
       if (clangdActive() && built.ref.word !== null && built.ref.word.includes('::')) {
         const refined = await resolveHoverSymbolRange(document, position);
         if (refined !== null) {
-          const sameRange = built.anchor.wordRange.isEqual(refined.wordRange);
-          if (!sameRange) anchorCache.refine(document, position, refined);
+          anchorCache.refine(document, position, refined);
           if (refined.word !== null && refined.word !== hoverRef.word) {
             // 只换名字与列，其余身份字段（文档版本、快照指纹）保持首次构造时的值。
+            // 与 `refine` 往缓存里写的那一份保持同一口径（它也只在这两个字段上换），
+            // 否则内容块写镜像用的键与符号块读镜像用的键会差一个字符。
             hoverRef = {
               ...hoverRef,
               word: refined.word,
@@ -156,9 +167,10 @@ export function createHoverProvider(deps: HoverProviderInput): HoverProviderHand
         maxLines: computeHoverMaxLines(snapshot.hoverMaxLines, editorFontSize()),
         maxWidthPx: HOVER_MAX_WIDTH_PX,
       };
-      // 极简形态是默认（`hoverAi.hoverCompact`，默认 true）：它自带 3 行硬上限，与
-      // `hoverMaxLines`（6–14 行）是两套预算，所以不把 `opt` 传进去。关掉开关时
-      // 逐字节回到完整版，`hoverMaxLines` 照旧生效。
+      // 极简形态是默认（`hoverAi.hoverCompact`，默认 true）：它自带 5 行硬上限（按显示
+      // 行数算，见 `render.ts` 的 `COMPACT_MAX_LINES`），与 `hoverMaxLines`（6–14 行）
+      // 是两套预算，所以不把 `opt` 传进去。关掉开关时逐字节回到完整版，
+      // `hoverMaxLines` 照旧生效。
       const lines = snapshot.hoverCompact
         ? renderHoverCompact(result.vm, { allowedCommands: ALLOWED_COMMANDS })
         : renderHoverModel(result.vm, opt);

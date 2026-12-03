@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "为 C/C++ 提供悬停讲解、侧栏追问和调用关系，支持 OpenAI 与内网网关",
-  "version": "0.3.31",
+  "version": "0.3.58",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -73,6 +73,11 @@
         { "command": "hoverAi.exportNotes", "when": "false" }
       ],
       "editor/context": [
+        {
+          "command": "hoverAi.gotoFuzzy",
+          "when": "config.hoverAi.enabled && editorLangId =~ /^(cpp|c)$/",
+          "group": "hoverAi@0"
+        },
         {
           "command": "hoverAi.explainSelection",
           "when": "config.hoverAi.enabled && editorHasSelection && editorLangId =~ /^(cpp|c)$/",
@@ -221,7 +226,7 @@
           "default": 2500,
           "minimum": 1000,
           "maximum": 10000,
-          "description": "单次 L0 请求的硬超时（ms）。到点后卡片显示「正在生成（可能较慢）」短块并带重试链接，而不是一直空白；调大意味着用户要盯着空白等更久，调得过小则几乎每次都只能看到重试短块。"
+          "description": "单次「一句话概括」请求的硬超时（ms）。到点后卡片显示「正在生成（可能较慢）」短块并带重试链接，而不是一直空白；调大意味着用户要盯着空白等更久，调得过小则几乎每次都只能看到重试短块。"
         },
         "hoverAi.hoverMaxLines": {
           "type": "number",
@@ -233,21 +238,21 @@
         "hoverAi.hoverCompact": {
           "type": "boolean",
           "default": true,
-          "description": "悬停卡片使用极简形态：只显示符号名与种类、一句话结论、定义位置和一条「展开」链接，点「展开」进入分级视图。关闭后回到完整版（L0 + L1 + 术语脚注 + 多条命令链接），并重新受「悬停卡片最大行数」约束。"
+          "description": "悬停卡片使用极简形态（默认）：一张卡最多 5 行，依次是符号名与种类、一句话概括、clangd 的声明原文（放得下时才显示）、可点击的「定义」位置，底部一行是「详细解释」与「相关调用」两个入口。关闭后回到完整版（「详细解释」的做什么/为什么、术语脚注、多条命令链接），并重新受「悬停卡片最大行数」约束。"
         },
         "hoverAi.prefetchDelayMs": {
           "type": "number",
           "default": 500,
           "minimum": 0,
           "maximum": 5000,
-          "description": "【暂未生效，预留项】计划中：光标静止多久后预取 L0（ms），0 表示关闭预取。当前版本没有预取——src/core/prefetch.ts 的 Prefetcher 类在生产路径上没有任何构造点（全仓只有定义与单测），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+          "description": "【暂未生效，预留项】计划中：光标静止多久后预取「一句话概括」（ms），0 表示关闭预取。当前版本没有预取——src/core/prefetch.ts 的 Prefetcher 类在生产路径上没有任何构造点（全仓只有定义与单测），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
         },
         "hoverAi.dailyCallLimit": {
           "type": "number",
           "default": 1500,
           "minimum": 0,
           "maximum": 1000000,
-          "description": "每日网关调用上限（悬停 L0/L1、面板 L0–L3 与追问共用同一本账，按真实发往网关的请求计数）。达到上限后不再发起新请求，只允许命中已有缓存；悬停卡片与面板会提示「额度已用完」及重置时间。账本落在扩展 globalStorage 的 budget.json，重启 VS Code 不会清零。设为 0 表示禁止任何新请求（只能看缓存）。"
+          "description": "每日网关调用上限（悬停、面板各级与追问共用同一本账，按真实发往网关的请求计数）。达到上限后不再发起新请求，只允许命中已有缓存；悬停卡片与面板会提示「额度已用完」及重置时间。账本落在扩展 globalStorage 的 budget.json，重启 VS Code 不会清零。设为 0 表示禁止任何新请求（只能看缓存）。"
         },
         "hoverAi.monthlyCallLimit": {
           "type": "number",
@@ -332,15 +337,11 @@
     "verify:dist": "node scripts/verify-dist.mjs",
     "check:release": "node scripts/check-release-freshness.mjs",
     "check:secrets": "node scripts/check-vsix-secrets.mjs",
-
-
     "lint:expect": "node scripts/lint-expect.mjs ${HOVER_AI_EVAL_REPORT:+--body-source=$HOVER_AI_EVAL_REPORT}",
     "lint:glossary": "node scripts/lint-glossary.mjs",
     "cli": "node dist/cli.js",
     "explain": "node dist/cli.js explain",
     "eval": "node dist/cli.js eval",
-
-
     "probe:build": "node esbuild.mjs --probe",
     "package": "bash scripts/package.sh",
     "install:local": "bash scripts/install-local.sh"

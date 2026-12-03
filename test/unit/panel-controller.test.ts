@@ -189,7 +189,7 @@ function makeView(): FakeView {
 }
 
 /** 一个符号；`bodyHash` 固定 `null`，与本文件断言无关。 */
-function sym(symbolId: string, name = symbolId): PanelSymbol {
+function sym(symbolId: string, name = symbolId, languageId?: string): PanelSymbol {
   return {
     symbolId,
     name,
@@ -197,6 +197,7 @@ function sym(symbolId: string, name = symbolId): PanelSymbol {
     relPath: `src/${name}.cpp`,
     line: 1,
     bodyHash: null,
+    ...(languageId === undefined ? {} : { languageId }),
   };
 }
 
@@ -429,6 +430,76 @@ test('缺陷1：切符号后旧符号的追问答案不追加到新符号的对�
   assert.ok(
     h.logs.some((entry) => entry.event === 'panel.followup.stale'),
     '丢弃的追问应记录 panel.followup.stale'
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 支持面：L3 在 ArkTS/TS 上置灰，不白付一次网关                        */
+/* ------------------------------------------------------------------ */
+
+test('支持面：ArkTS 符号请求 L3 → 直接置 unsupported，依赖层一次都没被调用', async () => {
+  const h = await setup();
+  // autoLayer: 'L3' 走的是与「相关调用」链接同一条 `showSymbol` → `requestLayer` 路径。
+  await h.controller.showSymbol(sym('A', 'A', 'arkts'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.deepEqual(layerOf(h.view.latestState(), 'L3'), {
+    kind: 'unsupported',
+    message: '当前语言暂不支持调用关系',
+  });
+  assert.ok(
+    h.layerCalls.every((call) => call.layer !== 'L3'),
+    `L3 不应到达依赖层（实际调用：${h.layerCalls.map((c) => c.layer).join(',')}）`,
+  );
+  assert.ok(h.logs.some((entry) => entry.event === 'panel.layer.unsupported'));
+});
+
+test('支持面：C++ 符号的 L3 照常请求（绝不误伤支持的语言）', async () => {
+  // 默认 `requestLayer` 会挂起直到 abort；这里只要证明请求真的到了依赖层。
+  const h = await setup();
+  void h.controller.showSymbol(sym('A', 'A', 'cpp'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.ok(h.layerCalls.some((call) => call.layer === 'L3'), 'cpp 的 L3 必须正常发出');
+  assert.equal(layerOf(h.view.latestState(), 'L3').kind, 'skeleton', '请求在途时应是骨架');
+  assert.ok(!h.logs.some((entry) => entry.event === 'panel.layer.unsupported'));
+});
+
+test('支持面：拿不到 languageId 时照常请求（不猜）', async () => {
+  const h = await setup();
+  void h.controller.showSymbol(sym('A'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+  assert.ok(h.layerCalls.some((call) => call.layer === 'L3'), '无 languageId 时保守地走正常请求');
+});
+
+test('支持面：L3 已有内容时不被 unsupported 覆盖（不抹掉读者正在读的讲解）', async () => {
+  // 真实时序：符号一开始拿不到 languageId（`layerStateForUnsupported` 对空串按支持处理），
+  // 请求已经成功、L3 是 content；之后同一次会话里 languageId 才补上（例如文档语言被
+  // 重新识别），用户点「相关调用」触发 `requestLayer`。此时若直接置 unsupported，
+  // 读者眼前的讲解会被换成一句置灰提示——状态变化抹掉了已经拿到的东西。
+  const h = await setup({
+    requestLayer: async (_symbol, layer) => (
+      layer === 'L3'
+        ? { kind: 'content', text: 'Foo 被 Bar 调用', truncated: false }
+        : { kind: 'content', text: '一句话', truncated: false }
+    ),
+  });
+  await h.controller.showSymbol(sym('A', 'A', 'cpp'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+  assert.equal(layerOf(h.view.latestState(), 'L3').kind, 'content', '前置条件：L3 已有内容');
+
+  // 同一符号、语言变成 arkts 后再请求一次 L3（模拟 languageId 后来才判定出来）。
+  await h.controller.showSymbol(sym('A', 'A', 'arkts'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.deepEqual(
+    layerOf(h.view.latestState(), 'L3'),
+    { kind: 'content', text: 'Foo 被 Bar 调用', truncated: false },
+    '已有内容的 L3 不得被 unsupported 覆盖',
+  );
+  assert.ok(
+    h.logs.some((entry) => entry.event === 'panel.layer.unsupported.kept'),
+    '保留旧内容时应记一条 kept 日志，便于排查「为什么点进去还是旧内容」',
   );
 });
 

@@ -196,6 +196,14 @@ export interface DefinitionProbe {
   definition: DefinitionLocation | null;
   /** 本次探测对应的 clangd 环节状态。 */
   clangd: ClangdState;
+  /**
+   * 宿主侧拼好的 `file:` URI（不含 `#L` 后缀）。
+   *
+   * core 不产生、不校验它，只透传给悬停卡片拼「定义」链接（渲染层自己接 `#L<line>`）。
+   * 与 `definition` 同生共死：没查到定义时不带这个键，而不是写 `undefined`——
+   * 「没有定义」只有一种形状，下游不必再区分「缺键」与「键在但为空」。
+   */
+  uri?: string;
 }
 
 /**

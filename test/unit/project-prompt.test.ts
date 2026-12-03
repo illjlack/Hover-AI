@@ -28,6 +28,7 @@ import {
   parseProjectPicks,
 } from '../../src/core/project/prompt.ts';
 import type { MapEntry, MapSearchResult } from '../../src/core/project/types.ts';
+import type { ProjectScope } from '../../src/core/project/scope.ts';
 
 /* ------------------------------------------------------------------ */
 /* 夹具                                                               */
@@ -431,4 +432,158 @@ test('parseProjectPicks：字段超长被裁剪，不会把整段回答带进界
   }), allowed);
   assert.ok((answer?.responsibility.length ?? 0) <= 600);
   assert.ok((answer?.picks[0]?.why.length ?? 0) <= 200);
+});
+
+/* ------------------------------------------------------------------ */
+/* 四、会话范围与源码符号候选（问题 1）                                 */
+/* ------------------------------------------------------------------ */
+
+function scope(path = 'foundation/graphic/graphic_2d'): ProjectScope {
+  return {
+    path,
+    name: path.slice(path.lastIndexOf('/') + 1),
+    summary: '2D 渲染组件',
+    source: 'user-confirm',
+    phrase: '图形子框架从哪开始读',
+    confirmedAt: 1_000_000_000_000,
+  };
+}
+
+test('问题1：没有会话范围时，prompt 与不带该字段时逐字节相同', () => {
+  // 这是网关前缀缓存与既有快照的前提：不带范围的新增默认必须是「零输出」。
+  const input = { query: '图形', search: searchResult([dir('foundation/graphic/graphic_2d')]), outline: [] };
+  const withoutField = buildProjectPrompt(input);
+  const withNull = buildProjectPrompt({ ...input, sessionScope: null });
+  assert.equal(withNull.user, withoutField.user);
+  assert.equal(withNull.meta.scoped, false);
+});
+
+test('问题1：有会话范围时，范围段紧跟问题、在候选目录之前', () => {
+  const prompt = buildProjectPrompt({
+    query: '渲染节点这块呢',
+    search: searchResult([dir('applications/standard/app_samples')]),
+    outline: [],
+    sessionScope: scope(),
+  });
+  const user = prompt.user;
+  const questionAt = user.indexOf('用户问题：');
+  const scopeAt = user.indexOf('【当前会话范围】');
+  const candidatesAt = user.indexOf('候选目录');
+  assert.ok(questionAt >= 0 && scopeAt > questionAt, '范围段必须在问题之后');
+  assert.ok(candidatesAt > scopeAt, '范围段必须在候选列表之前（模型读候选时才知道限定）');
+  assert.ok(user.includes('foundation/graphic/graphic_2d'));
+  assert.equal(prompt.meta.scoped, true);
+});
+
+test('问题1：范围外的候选被标注「范围外」，范围内的不标', () => {
+  const prompt = buildProjectPrompt({
+    query: '渲染节点这块呢',
+    search: searchResult([
+      dir('applications/standard/app_samples', '应用示例'),
+      dir('foundation/graphic/graphic_2d', '2D 渲染组件'),
+    ]),
+    outline: [],
+    sessionScope: scope(),
+  });
+  const lines = prompt.user.split('\n');
+  const inScopeLine = lines.find((line) => line.includes('foundation/graphic/graphic_2d') && line.startsWith('- '));
+  const outScopeLine = lines.find((line) => line.includes('applications/standard/app_samples') && line.startsWith('- '));
+  assert.ok(inScopeLine !== undefined && !inScopeLine.includes('范围外'));
+  assert.ok(outScopeLine !== undefined && outScopeLine.includes('范围外'));
+});
+
+test('问题1：源码符号候选进入 prompt（排在结构清单之后），并给出去重后的合法 id', () => {
+  const candidates = [
+    {
+      path: 'foundation/graphic/graphic_2d/rosen/modules/render_service/core/rs_render_node.h',
+      line: 85, name: 'RSRenderNode', kind: 'class', score: 20,
+    },
+    {
+      path: 'foundation/graphic/graphic_2d/rosen/modules/rs_node.h',
+      line: 90, name: 'RSNode', kind: 'class', score: 12,
+    },
+  ];
+  const prompt = buildProjectPrompt({
+    query: '渲染节点这块呢',
+    search: searchResult([dir('foundation/graphic/graphic_2d')]),
+    outline: [],
+    sessionScope: scope(),
+    symbolCandidates: candidates,
+  });
+  assert.ok(prompt.user.includes('范围内可选的源码符号'));
+  assert.ok(prompt.user.includes('rs_render_node.h#RSRenderNode | class |'));
+  // 结构清单之后：符号段在候选目录段之后。
+  assert.ok(prompt.user.indexOf('范围内可选的源码符号') > prompt.user.indexOf('候选目录'));
+  assert.equal(prompt.meta.symbolsListed, 2);
+
+  // 白名单必须接受这些 id，否则模型答对也白答。
+  const allowed = candidateIndex([
+    dir('foundation/graphic/graphic_2d'),
+    ...candidates.map((candidate) => ({
+      path: candidate.path,
+      kind: 'symbol' as const,
+      name: candidate.name,
+      summary: '',
+      moduleId: '',
+      line: candidate.line,
+    })),
+  ]);
+  const answer = parseProjectPicks(JSON.stringify({
+    module: 'graphic_2d',
+    scope: 'foundation/graphic/graphic_2d',
+    responsibility: '渲染节点',
+    picks: [{ id: 'foundation/graphic/graphic_2d/rosen/modules/render_service/core/rs_render_node.h#RSRenderNode', why: '类定义' }],
+  }), allowed);
+  assert.equal(answer?.picks.length, 1, '模型给出的符号 id 必须被接受');
+});
+
+test('问题1：没有符号候选时不输出符号段（meta 为 0）', () => {
+  const prompt = buildProjectPrompt({
+    query: 'x', search: searchResult([dir('a')]), outline: [], symbolCandidates: [],
+  });
+  assert.ok(!prompt.user.includes('范围内可选的源码符号'));
+  assert.equal(prompt.meta.symbolsListed, 0);
+});
+
+test('问题1：符号行带 `|` 分隔，模型把整行当 id 时的回答会被白名单挡住（真实模型实测形态）', () => {
+  // 2026-12-02 在真实 L2 + 真实网关上实测到的失败：早先符号候选行写成
+  // `- path#name class path:line`（无分隔符），模型整行照抄当 id——
+  //   "…/rs_render_node.h#RSRenderNode class …/rs_render_node.h:85"
+  // 三条 picks 全被白名单丢弃，用户看到「模型推荐了 0 个入口」。
+  // 这条用例把「渲染格式」与「解析口径」钉在一起：谁改单边都会红。
+  const candidate = {
+    path: 'foundation/graphic/graphic_2d/rosen/modules/render_service_base/include/pipeline/rs_render_node.h',
+    line: 85, name: 'RSRenderNode', kind: 'class' as const, score: 20,
+  };
+  const prompt = buildProjectPrompt({
+    query: '渲染节点这块呢',
+    search: searchResult([dir('foundation/graphic/graphic_2d')]),
+    outline: [],
+    sessionScope: scope(),
+    symbolCandidates: [candidate],
+  });
+  const line = prompt.user.split('\n').find((text) => text.includes('#RSRenderNode'));
+  assert.ok(line !== undefined);
+  // id 必须是第一段，且后面紧跟 `|`——模型只要按 `|` 读就不会吞掉后续字段。
+  assert.ok(line.startsWith(`- ${candidate.path}#RSRenderNode | class |`), line);
+
+  const allowed = candidateIndex([{
+    path: candidate.path, kind: 'symbol' as const, name: candidate.name,
+    summary: '', moduleId: '', line: candidate.line,
+  }]);
+  const edit = (id: string) => JSON.stringify({
+    module: 'x', scope: '', responsibility: 'y',
+    picks: [{ id, why: 'z' }],
+  });
+  // 整行照抄：丢弃（这就是真实模型当初的回答）。
+  assert.deepEqual(
+    parseProjectPicks(edit(line.slice(2)), allowed)?.picks ?? [],
+    [],
+    '整行不是合法 id，必须被丢弃——不同时把格式改对，这条会红',
+  );
+  // 只取第一段：接受。
+  assert.equal(
+    parseProjectPicks(edit(`${candidate.path}#RSRenderNode`), allowed)?.picks.length,
+    1,
+  );
 });

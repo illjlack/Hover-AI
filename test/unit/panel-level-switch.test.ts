@@ -129,7 +129,7 @@ test('webview：编辑器模式下顶部渲染 L1/L2/L3 三个分级按钮，当
     ['L1', 'L2', 'L3'],
     '分级条只列 L1/L2/L3（L0 不参与切换）',
   );
-  assert.deepEqual(buttons.map((b) => b.textContent), ['角色', '原因', '关系']);
+  assert.deepEqual(buttons.map((b) => b.textContent), ['详细解释', '深入解释', '相关调用']);
   const active = buttons.filter((b) => b.className.includes('is-active'));
   assert.equal(active.length, 1, '同一时刻只有一个当前级');
   assert.equal(active[0]?.getAttribute('data-level'), 'L2');

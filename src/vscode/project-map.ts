@@ -44,6 +44,11 @@ import {
 import type { OutlineLine, ProjectAnswer } from '../core/project/prompt.ts';
 import type { ProjectMapService, ProjectMapStatus } from '../core/project/service.ts';
 import { ProjectMapService as ConcreteService } from '../core/project/service.ts';
+import { dirOfEntry, planEntryOpen } from '../core/project/entry-open.ts';
+import { isInScope, parseScopeIntent, resolveProjectScope, scopeFromAnswer, scopeOfEntry } from '../core/project/scope.ts';
+import type { ProjectScope } from '../core/project/scope.ts';
+import { collectScopedSymbolCandidates, symbolCandidateEntry } from '../core/project/symbols.ts';
+import type { ProjectSymbolCandidate } from '../core/project/symbols.ts';
 import type { MapEntry } from '../core/project/types.ts';
 import type { StatusBar } from './statusbar.ts';
 import { relativePathOf } from './adapters.ts';
@@ -71,6 +76,33 @@ export interface AskProjectDeps {
   glossary?: readonly import('../core/prompt/glossary.ts').GlossaryEntry[];
   /** 项目概况（例如「OpenHarmony 源码，43 个子系统」）；没有就省略。 */
   projectShape?: string;
+  /**
+   * 时钟（毫秒）。缺省 `Date.now`；单测注入固定值来测范围 TTL 与「确认时间」。
+   */
+  now?: () => number;
+  /**
+   * 会话范围的读写缝（缺省是进程级的「一个工作区一份」缓存，见 {@link scopes}）。
+   *
+   * 为什么需要注入：范围是**跨两次问答**的状态，而 `askProject` 每次都是新调用。
+   * 生产把它放在模块级 Map（与 `services` 同生命周期），单测给一个内存实现就能
+   * 连续调两次 `askProject` 验「第二问沿用第一问的范围」，不必起编辑器。
+   */
+  scopeStore?: {
+    get(): ProjectScope | null;
+    set(scope: ProjectScope | null): void;
+  };
+  /**
+   * 源码符号扫描的注入缝。缺省用 `vscode.workspace.findFiles` + `workspace.fs`。
+   *
+   * 返回 `null` 表示「这次不扫」（例如工作区没有文件夹），调用方按「没有符号候选」
+   * 继续——功能降级但不报错。
+   */
+  symbolFiles?: (scopePath: string) => Promise<{
+    listFiles: (scopePath: string) => Promise<readonly string[]>;
+    readFile: (relPath: string) => Promise<string | null>;
+  } | null>;
+  /** 符号扫描的时间预算（毫秒）；超时后用已读到的候选收尾。缺省 {@link SYMBOL_SCAN_BUDGET_MS}。 */
+  symbolScanBudgetMs?: number;
 }
 
 /** 「问项目」的结果，供测试与上层观察。 */
@@ -126,13 +158,14 @@ function ownerOf(path: string, withSummary: ReadonlySet<string>): string {
 }
 
 /** 条目在界面上的副标题：路径 + 种类（深层文件再补一句「属于哪个模块」）。 */
-function describeEntry(entry: MapEntry, withSummary: ReadonlySet<string>): string {
+function describeEntry(entry: MapEntry, withSummary: ReadonlySet<string>, scope: ProjectScope | null = null): string {
   const kind = entry.kind === 'dir' ? '目录' : entry.kind === 'bundle' ? '组件清单'
-    : entry.kind === 'readme' ? 'README' : '构建目标';
+    : entry.kind === 'readme' ? 'README' : entry.kind === 'symbol' ? '源码符号' : '构建目标';
   const owner = entry.kind === 'dir' ? '' : ownerOf(entry.path, withSummary);
   const suffix = owner === '' ? '' : ` · 属于 ${owner}`;
   const line = entry.line === undefined ? '' : ` 第 ${entry.line} 行`;
-  return `${entry.path}${line} · ${kind}${suffix}`;
+  const outside = scope !== null && !isInScope(entry.path, scope) ? ' · 范围外' : '';
+  return `${entry.path}${line} · ${kind}${suffix}${outside}`;
 }
 
 /** 把地图候选映射成 QuickPick 条目（摘要作为 detail 一行）。 */
@@ -140,6 +173,7 @@ function toPickItems(
   entries: readonly MapEntry[],
   answer: ProjectAnswer | null,
   withSummary: ReadonlySet<string> = new Set(),
+  scope: ProjectScope | null = null,
 ): ProjectPickItem[] {
   const whys = new Map<string, string>();
   if (answer !== null) {
@@ -147,10 +181,22 @@ function toPickItems(
   }
   return entries.map((entry) => ({
     label: entry.name !== '' ? entry.name : entry.path,
-    description: describeEntry(entry, withSummary),
+    description: describeEntry(entry, withSummary, scope),
     detail: whys.get(candidateId(entry)) ?? (entry.summary !== '' ? entry.summary : undefined),
     entry,
   }));
+}
+
+/**
+ * 范围内优先的稳定排序（`Array.prototype.sort` 在 Node 上是稳定的，所以组内顺序不变）。
+ *
+ * 只调顺序，不丢候选：范围是「别把刚确认的模块弄丢」的软约束，不是过滤器。
+ */
+function sortByScope(entries: readonly MapEntry[], inScope: (entry: MapEntry) => boolean): MapEntry[] {
+  const inside: MapEntry[] = [];
+  const outside: MapEntry[] = [];
+  for (const entry of entries) (inScope(entry) ? inside : outside).push(entry);
+  return [...inside, ...outside];
 }
 
 /**
@@ -177,55 +223,87 @@ function attachAnswerSummary(items: ProjectPickItem[], answer: ProjectAnswer): v
 /**
  * 打开一个地图条目。
  *
- * - 目录 → 优先打开目录里的 README（作者写的职责说明，最值得先读）；没有就打开它的
- *   `bundle.json`；再没有就在资源管理器里聚焦该目录。
- * - 文件（README / bundle / 构建目标）→ 直接打开。
+ * **决策在 `core/project/entry-open.ts` 的 `planEntryOpen` 里**（纯函数、可单测），
+ * 这里只负责执行：stat 存在性、打开文档、按行定位、聚焦目录。
  *
- * 为什么目录不「展开文件树」：VS Code 没有稳定的「在资源管理器里展开并滚动到某目录」
- * API 能跨版本使用，而把文件写进编辑器区会把用户的布局打乱。README 是仓库作者自己
- * 推荐的入口，打开它比打开一个空编辑器更接近「从这里开始读」。
+ * 旧实现把「先找同目录 README」放在最前面，导致选中 `BUILD.gn` 的构建目标时打开的
+ * 是 README、`entry.line` 永远走不到。现在按条目类型分派：只有**目录**才优先文档，
+ * 指向具体文件的条目一律打开它自己。
  */
 async function openEntry(entry: MapEntry): Promise<void> {
-  const dir = entry.kind === 'dir' ? entry.path : entry.path.slice(0, entry.path.lastIndexOf('/'));
-  // 目录条目：在它下面找 README / bundle。用 `findFiles` 限定在该目录内（`relative` 已带前缀）。
-  const candidates = [`${dir}/README.md`, `${dir}/README`, `${dir}/README.txt`, `${dir}/bundle.json`]
-    .filter((path) => path !== '/README.md');
-  for (const relPath of candidates) {
-    const uri = uriForRelPath(relPath);
-    if (uri === undefined) continue;
-    try {
-      const stat = await vscode.workspace.fs.stat(uri);
-      if (stat.type & vscode.FileType.File) {
-        const document = await vscode.workspace.openTextDocument(uri);
-        await vscode.window.showTextDocument(document, { preview: false });
-        return;
-      }
-    } catch {
-      // 不存在就试下一个；这不是错误。
-    }
+  // 行数在此时还拿不到（文档尚未打开），计划里只有原始行号；越界与否由下面
+  // 打开文档后的夹取决定。
+  const plan = await planEntryOpen(entry, (relPath) => entryExists(relPath));
+  if (plan.kind === 'none') return;
+
+  if (plan.kind === 'reveal') {
+    // 没有可打开的文件，或条目指向的文件不见了：聚焦目录让用户自己看。
+    // **绝不**在这种情况下回退到同目录 README——把用户送到一个他没点的文件，
+    // 正是本缺陷的形态。
+    await revealDir(plan.dir);
+    return;
   }
-  if (entry.kind !== 'dir') {
-    const uri = uriForRelPath(entry.path);
-    if (uri !== undefined) {
-      const document = await vscode.workspace.openTextDocument(uri);
-      const editor = await vscode.window.showTextDocument(document, { preview: false });
-      // 构建目标条目带行号：同一个 `BUILD.gn` 里可能有十几个目标，不跳行的话
-      // 用户还得自己在文件里找那个名字。
-      if (entry.line !== undefined && entry.line > 0) {
-        const line = Math.min(entry.line - 1, Math.max(0, document.lineCount - 1));
-        const position = new vscode.Position(line, 0);
-        editor.selection = new vscode.Selection(position, position);
-        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-      }
-      return;
-    }
+
+  const uri = uriForRelPath(plan.relPath);
+  if (uri === undefined) {
+    await revealDir(dirOfEntry(entry));
+    return;
   }
-  // 没有任何可打开的文件：在资源管理器里聚焦该目录，让用户自己看。
+  const document = await vscode.workspace.openTextDocument(uri);
+  const editor = await vscode.window.showTextDocument(document, { preview: false });
+  // 构建目标条目带行号：同一个 `BUILD.gn` 里可能有十几个目标，不跳行的话
+  // 用户还得自己在文件里找那个名字。地图缓存可能陈旧，行号用**实际打开的文档**
+  // 行数夹取（`planEntryOpen` 的 `lineCount` 在这里不可得）。
+  if (plan.line !== undefined) {
+    const line = Math.min(plan.line - 1, Math.max(0, document.lineCount - 1));
+    const position = new vscode.Position(line, 0);
+    editor.selection = new vscode.Selection(position, position);
+    editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  }
+}
+
+/** 相对路径对应的文件是否存在（`stat` 失败视为不存在，不抛异常）。 */
+/**
+ * 地图条目 + 本轮额外候选（结构树展开的目录、范围内源码符号）。
+ *
+ * 为什么需要拼这一份：用户可能在 QuickPick 里选中一个**只在本轮候选里**的条目——
+ * 结构树展开的深层目录或一个源码符号。它们不在 `service.entries` 里，但
+ * `scopeFromAnswer` 要按「地图里有没有这个目录」挑范围：少了它们，一个其实
+ * 可以在下一问继续沿用的深目录会被当成不存在，范围被迫上提到某个更宽的祖先。
+ * 地图条目在前：同一路径同时存在时，带真实摘要的地图条目优先生效。
+ */
+function entriesWithMap(
+  mapEntries: readonly MapEntry[],
+  extra: readonly MapEntry[],
+): MapEntry[] {
+  const seen = new Set(mapEntries.map((entry) => `${entry.kind}\u0000${entry.path}`));
+  const out = [...mapEntries];
+  for (const entry of extra) {
+    const key = `${entry.kind}\u0000${entry.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+async function entryExists(relPath: string): Promise<boolean> {
+  const uri = uriForRelPath(relPath);
+  if (uri === undefined) return false;
+  try {
+    const stat = await vscode.workspace.fs.stat(uri);
+    return (stat.type & vscode.FileType.File) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** 在资源管理器里聚焦一个目录（不是错误，只是没有可打开的文件）。 */
+async function revealDir(dir: string): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (folder !== undefined) {
-    const uri = vscode.Uri.joinPath(folder.uri, ...dir.split('/').filter((segment) => segment !== ''));
-    await vscode.commands.executeCommand('revealInExplorer', uri);
-  }
+  if (folder === undefined) return;
+  const uri = vscode.Uri.joinPath(folder.uri, ...dir.split('/').filter((segment) => segment !== ''));
+  await vscode.commands.executeCommand('revealInExplorer', uri);
 }
 
 /** 相对路径 → 工作区第一个文件夹里的 Uri。没有工作区或路径为空时返回 `undefined`。 */
@@ -234,6 +312,127 @@ function uriForRelPath(relPath: string): vscode.Uri | undefined {
   if (folder === undefined || relPath === '' || relPath.startsWith('/')) return undefined;
   const segments = relPath.split('/').filter((segment) => segment !== '');
   return segments.length === 0 ? folder.uri : vscode.Uri.joinPath(folder.uri, ...segments);
+}
+
+/** 会话范围的进程级持有：一个工作区一份，与地图服务同生命周期。 */
+const scopes = new Map<string, ProjectScope | null>();
+
+/**
+ * 某个工作区的范围存取器。
+ *
+ * 为什么与 `services` 一样放模块级 Map：范围是**跨问答**的状态，而 `askProject`
+ * 每次都是新调用；放进 `ExtensionState` 会让「关面板 → 重开」丢掉刚确认的模块。
+ * `resetProjectMapServices` 会一并清空它（测试与 `deactivate` 用）。
+ */
+export function scopeStoreFor(root: string): { get(): ProjectScope | null; set(scope: ProjectScope | null): void } {
+  return {
+    get: () => scopes.get(root) ?? null,
+    set: (scope) => {
+      if (scope === null) scopes.delete(root);
+      else scopes.set(root, scope);
+    },
+  };
+}
+
+/**
+ * 在会话范围内扫一次源码符号（问题 1 的补位）。
+ *
+ * 三个条件同时满足才扫：**有范围**（没有范围时全仓扫不可接受）、**范围不是工作区根**
+ * （根等于全仓）、**能列文件**。任何一步失败都返回空数组——符号候选是锦上添花，
+ * 它失败不该让整个「问项目」失败。
+ */
+async function scopedSymbolCandidates(
+  deps: AskProjectDeps,
+  scope: ProjectScope | null,
+  query: string,
+): Promise<ProjectSymbolCandidate[]> {
+  if (scope === null) return [];
+  // 工作区根范围 == 没有范围：`findFiles('**/*.cpp')` 会把整棵树列出来，远端工作区上
+  // 这一步就可能几十秒。用户说「整个项目」时本来就是在放开范围，不该顺带触发全仓
+  // 符号扫描——那会把一次快速问答变成一次全仓索引。
+  if (scope.path === '') return [];
+  let files: Awaited<ReturnType<NonNullable<AskProjectDeps['symbolFiles']>>>;
+  try {
+    files = await (deps.symbolFiles ?? vscodeSymbolFiles)(scope.path);
+  } catch (err) {
+    deps.logger.warn('command.askProject.symbolFiles-failed', {
+      scope: scope.path,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+    return [];
+  }
+  if (files === null) return [];
+
+  const budget = deps.symbolScanBudgetMs ?? SYMBOL_SCAN_BUDGET_MS;
+  // 预算从**开始扫**算起：上面列文件本身也可能很慢（远端工作区），但它已经是
+  // 一次真实耗时，不该再给扫描另起一份耐心。
+  const deadline = Date.now() + budget;
+  try {
+    return await collectScopedSymbolCandidates({
+      scopePath: scope.path,
+      // **必须传这一问的原话**：符号打分依赖术语表把「渲染节点」映射到
+      // render/node。传空串时所有候选同分，排序退化成文件路径字典序——实测在
+      // 真实 `graphic_2d` 上会把 `RSRenderNode` 挤出前 12。
+      query,
+      listFiles: files.listFiles,
+      readFile: files.readFile,
+      shouldStop: () => Date.now() > deadline,
+    });
+  } catch (err) {
+    deps.logger.warn('command.askProject.symbolScan-failed', {
+      scope: scope.path,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+    return [];
+  }
+}
+
+/**
+ * 符号扫描的时间预算。
+ *
+ * 实测 `graphic_2d` 子树（5000 个源文件）约 280ms；远端工作区上逐个读文件会慢一个
+ * 数量级。2 秒是「用户还愿意等」与「能扫完大半个模块」之间的折中：超时后用已读到的
+ * 候选收尾，而不是让「问项目」卡到超时。
+ */
+const SYMBOL_SCAN_BUDGET_MS = 2_000;
+
+/** 符号扫描的文件 glob（与 `vscode/fuzzy.ts` 的 include 同口径）。 */
+const SYMBOL_INCLUDE_GLOB = '**/*.{h,hpp,hh,hxx,cc,cpp,cxx,c,ts,tsx,js,jsx,mjs,py,go}';
+/** 排除的目录（构建产物与第三方缓存不是「这块的入口」）。 */
+const SYMBOL_EXCLUDE_GLOB = '**/{node_modules,build,out,.git,dist,release,target,.cache}/**';
+
+/**
+ * 生产环境的符号文件 IO：`findFiles` 列文件 + `workspace.fs` 读内容。
+ *
+ * 只在**给定目录**下列，不是全仓：`findFiles` 的 include 拼接 `scopePath`，这既是
+ * 性能考虑，也保证「范围外的东西不会被当成范围内的候选」。
+ */
+async function vscodeSymbolFiles(scopePath: string): Promise<{
+  listFiles: (scopePath: string) => Promise<readonly string[]>;
+  readFile: (relPath: string) => Promise<string | null>;
+} | null> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (folder === undefined) return null;
+  return {
+    listFiles: async (scope) => {
+      const base = scope === '' ? '' : `${scope}/`;
+      const pattern = new vscode.RelativePattern(folder, `${base}${SYMBOL_INCLUDE_GLOB}`);
+      const uris = await vscode.workspace.findFiles(pattern, SYMBOL_EXCLUDE_GLOB);
+      return uris.map((uri) => relativePathOf(uri));
+    },
+    readFile: async (relPath) => {
+      const uri = uriForRelPath(relPath);
+      // 路径为空 / 绝对路径时 `uriForRelPath` 返回 `undefined`：这不是错误，只是
+      // 「这个相对路径不在工作区里」，按读不到处理。
+      if (uri === undefined) return null;
+      try {
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        return new TextDecoder().decode(bytes);
+      } catch {
+        return null;
+      }
+    },
+  };
 }
 
 /**
@@ -304,33 +503,71 @@ export async function askProject(
     }
   }
 
+  // ── 会话范围（问题 1）────────────────────────────────────────────────
+  // 上一问确认过的模块默认沿用：用户说「渲染节点这块呢」时，不需要再把
+  // 「图形子框架」重新说一遍。用户明确说「换个模块 / 整个项目」时释放（`scope.ts`）。
+  const now = (deps.now ?? Date.now)();
+  const scopeStore = deps.scopeStore ?? scopeStoreFor(service.workspaceRoot);
+  const intent = parseScopeIntent(question);
+  const sessionScope = resolveProjectScope({
+    query: question,
+    current: scopeStore.get(),
+    entries: service.entries,
+    now,
+  });
+  // 明确切换范围时把旧范围清掉：否则下一问（这一问用户选了新模块）之前，
+  // 旧范围还会回来。`resolveProjectScope` 返回 null 只表示「本轮不用」，不等于「忘了」。
+  if (sessionScope === null && intent.released) scopeStore.set(null);
+  // 释放句里的「换个模块」是对话噪声，不是要检索的字：「音频模块」才是。把剩余
+  // 文本用于检索 / 模型 prompt / 学习键；不释放时 `rest` 就是原句，行为不变。
+  // （`parseScopeIntent` 在剩余文本为空时原样返回整句，所以这里不会变成空问题。）
+  const effectiveQuestion = intent.released ? intent.rest : question;
+
   // 本地检索 + 结构树。没有地图时 `search` 返回空结果，结构树也为空——此时给出
-  // 「索引还在建」的明确提示，而不是一个空 QuickPick。
+  // 「索引还在建」的明确提示，而不是一个空 QuickPick。检索用剥离噪声后的文本：
+  // 「换个模块，看看音频」里的「换个模块」不该参与打分，也不该成为学习键。
   const search = service.ready
-    ? service.search(question, { glossary: deps.glossary })
-    : { query: question, entries: [], considered: 0, dropped: 0 };
+    ? service.search(effectiveQuestion, { glossary: deps.glossary })
+    : { query: effectiveQuestion, entries: [], considered: 0, dropped: 0 };
   const outcome: AskProjectOutcome = { chosen: null, answer: null, localHits: search.entries.length };
   if (!service.ready) {
     notify(deps, '项目地图还在建立中，稍等片刻再问一次。');
     return outcome;
   }
 
+  // ── 范围内的源码符号（问题 1 的关键补位）──────────────────────────────
+  // 项目地图不读 `.h/.cpp`（`scan.ts` 文件头），所以「渲染节点」这类追问在候选里
+  // 根本没有 `RSRenderNode` 可给。这里只在**已确认的范围内**现场扫一次。
+  const symbolCandidates = await scopedSymbolCandidates(deps, sessionScope, effectiveQuestion);
+  const symbolEntries = symbolCandidates.map(symbolCandidateEntry);
+
   // 结构树：两层全景 + 按检索命中数多展开一层。下钻是「用户说的那块到底叫什么」
   // 的关键——实测「图形子框架」的两层树里根本没有 `graphic_2d`，模型只能凭目录名猜。
   const drill = drillOutline(service.entries, search);
   const outline = drill.lines;
   const outlineEntries = outlineCandidates(outline);
-  // 白名单 = 检索命中 ∪ 结构树展开的目录。模型只能从这些 id 里选。
-  const allowed = candidateIndex([...search.entries, ...outlineEntries]);
+  // 白名单 = 检索命中 ∪ 结构树展开的目录 ∪ 范围内源码符号。模型只能从这些 id 里选。
+  // 注意结构树展开的目录不是全量地图条目：用户选中的若是它们，`scopeFromAnswer`
+  // 拿到的 `entries` 必须含这些条目，否则「父目录不在地图里」的判断会误判。
+  const allowed = candidateIndex([...search.entries, ...outlineEntries, ...symbolEntries]);
+  const scopeEntries = entriesWithMap(service.entries, [...outlineEntries, ...symbolEntries]);
 
-  const answer = await pickWithModel(deps, question, search, outline, outlineEntries, drill.roots);
+  const answer = await pickWithModel(deps, effectiveQuestion, search, outline, outlineEntries, drill.roots, {
+    sessionScope,
+    symbolCandidates,
+  });
   outcome.answer = answer;
 
-  // 排序：模型选的在前（按模型给的顺序），其余是本检索结果。
-  const ordered = answer === null ? [...search.entries] : [
-    ...entriesForPicks(answer, allowed),
-    ...search.entries.filter((entry) => !answer.picks.some((pick) => pick.id === candidateId(entry))),
-  ];
+  // 排序：模型选的在前（按模型给的顺序），其余是本检索结果；范围内的一律排在前面。
+  // 范围只影响顺序，不过滤——用户随时可能换话题，范围外候选仍可选。
+  const inScope = (entry: MapEntry): boolean => sessionScope === null || isInScope(entry.path, sessionScope);
+  const rest = search.entries.filter((entry) => !answer?.picks.some((pick) => pick.id === candidateId(entry)));
+  // 符号候选也进「其余」一栏：模型没挑它们时，用户仍应能在同一张 QuickPick 里
+  // 直接点到「RSRenderNode 定义在这」。它们本来就只在范围内产出，所以排最前。
+  const restWithSymbols = [...symbolEntries, ...rest];
+  const ordered = answer === null
+    ? sortByScope(restWithSymbols, inScope)
+    : [...entriesForPicks(answer, allowed), ...sortByScope(restWithSymbols, inScope)];
   const seen = new Set<string>();
   const unique = ordered.filter((entry) => {
     const id = candidateId(entry);
@@ -343,7 +580,7 @@ export async function askProject(
     return outcome;
   }
 
-  const items = toPickItems(unique, answer, ownerIndex(service));
+  const items = toPickItems(unique, answer, ownerIndex(service), sessionScope);
   // 模型的职责判断与不确定点**不能塞进 placeHolder**：它会被截断，而且用户一敲
   // 键盘做筛选就消失。放进 QuickPick 的 `detail`（支持多行、可滚动）挂到第一条
   // 上——用户往下翻时它仍然在，读到的也是原句。
@@ -360,12 +597,33 @@ export async function askProject(
   if (picked === undefined) return outcome;
 
   // 用户确认了这个说法对应这个目录：记下来，下次同一说法优先沿用。
-  service.learn(question, picked.entry.path);
+  // 只记目录：`learnedEntries` 只为目录条目还原摘要，符号/构建目标的路径记进去
+  // 也永远查不回来，白占一条学习记录。`scopeFromAnswer` 会为这类条目算出
+  // 「它所在的那个已收录目录」——那才是「这块是哪儿」的答案。
+  const learnedTarget = picked.entry.kind === 'dir'
+    ? picked.entry.path
+    : scopeOfEntry(picked.entry, scopeEntries, effectiveQuestion, now)?.path ?? picked.entry.path;
+  service.learn(effectiveQuestion, learnedTarget);
+  // 会话范围也随之更新：下一问默认留在这块。`scopeFromAnswer` 优先用模型给的
+  // `scope`（可能比所选条目更宽，例如选中了某个子目录但用户说的是整个组件），
+  // 算不出来时退回所选条目所在目录。`scopeEntries` 额外含结构树展开的目录与
+  // 本轮符号候选：它们不在全量地图里，但用户选中时同样需要一个落在地图上的范围。
+  const established = scopeFromAnswer(answer, picked.entry, scopeEntries, effectiveQuestion, now);
+  if (established !== null) {
+    scopeStore.set(established);
+    deps.logger.info('command.askProject.scope', {
+      path: established.path,
+      source: established.source,
+      phraseChars: established.phrase.length,
+    });
+  }
   deps.logger.info('command.askProject.goto', {
-    queryChars: question.length,
+    queryChars: effectiveQuestion.length,
     path: picked.entry.path,
     kind: picked.entry.kind,
     modelPicks: answer?.picks.length ?? 0,
+    scoped: sessionScope !== null,
+    symbolCandidates: symbolCandidates.length,
   });
   try {
     await openEntry(picked.entry);
@@ -404,6 +662,10 @@ async function pickWithModel(
   outline: readonly OutlineLine[],
   outlineEntries: readonly MapEntry[],
   outlineRoots: readonly string[] = [],
+  extra: {
+    sessionScope?: ProjectScope | null;
+    symbolCandidates?: readonly ProjectSymbolCandidate[];
+  } = {},
 ): Promise<ProjectAnswer | null> {
   if (deps.createComplete === undefined) return null;
   let complete: LlmClient['complete'] | null;
@@ -434,8 +696,12 @@ async function pickWithModel(
     outlineRoots,
     projectShape: deps.projectShape,
     learned: learnedEntries(deps.service),
+    sessionScope: extra.sessionScope ?? null,
+    ...(extra.symbolCandidates !== undefined ? { symbolCandidates: extra.symbolCandidates } : {}),
   });
-  const allowed = candidateIndex([...search.entries, ...outlineEntries]);
+  // 白名单必须与上面 `askProject` 的 `allowed` 完全同构，否则模型选中了符号候选
+  // 也会在这一步被丢弃（`parseProjectPicks` 只认 `allowed` 里的 id）。
+  const allowed = candidateIndex([...search.entries, ...outlineEntries, ...(extra.symbolCandidates ?? []).map(symbolCandidateEntry)]);
 
   let raw: string;
   try {
@@ -472,6 +738,8 @@ async function pickWithModel(
     listed: prompt.meta.listed,
     outlineListed: prompt.meta.outlineListed,
     drilled: prompt.meta.drilled.length,
+    scoped: prompt.meta.scoped,
+    symbolsListed: prompt.meta.symbolsListed,
   });
   return answer;
 }
@@ -542,4 +810,5 @@ export function activeRelativePath(): string | null {
 /** 清空进程级缓存（`deactivate` / 测试用）。 */
 export function resetProjectMapServices(): void {
   services.clear();
+  scopes.clear();
 }

@@ -166,7 +166,7 @@ test('layerStateForUnsupported：ArkTS / ets 的 L3 → unsupported', async () =
     const state = layerStateForUnsupported('L3', languageId);
     assert.ok(state !== null, `${languageId} 的 L3 应置灰`);
     assert.equal(state?.kind, 'unsupported');
-    assert.equal(state?.message, '当前语言暂不支持调用关系（01 §6.5）');
+    assert.equal(state?.message, '当前语言暂不支持调用关系');
   }
 });
 
@@ -368,7 +368,7 @@ test('命令层：showRelations 在 ArkTS 的 L3 上被拦住，不调钩子（0
   assert.equal(harness.relations.length, 0, 'ArkTS 的 L3 不应发起请求');
   const last = harness.statuses.at(-1);
   assert.equal(last?.status, 'offline');
-  assert.equal(last?.detail, '当前语言暂不支持调用关系（01 §6.5）');
+  assert.equal(last?.detail, '当前语言暂不支持调用关系');
 });
 
 test('命令层：showRelations 在 C++ 上照常调钩子（L3 支持的不能误置灰）', async () => {

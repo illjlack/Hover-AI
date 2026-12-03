@@ -15,7 +15,7 @@
  *
  * 行为：
  *   - 只改 package.json 里 `"version"` 的**值**，其余字节原样保留（缩进 2 空格、末尾换行不受影响）；
- *   - 同时更新 CHANGELOG.md 顶部（文件不存在则创建）；
+ *   - 同步 package-lock.json 的两处根包版本，并更新 CHANGELOG.md 顶部；
  *   - 任何解析/校验失败都先报中文错误并 exit 1，**不落盘**。
  *
  * 本文件在 tsconfig.scripts.json 的 include 范围里且开了 checkJs，必须零类型错误。
@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PKG_PATH = path.join(REPO_ROOT, 'package.json');
+const LOCK_PATH = path.join(REPO_ROOT, 'package-lock.json');
 const CHANGELOG_PATH = path.join(REPO_ROOT, 'CHANGELOG.md');
 
 /** package.json 里只关心 version（其余键原样保留，不做 JSON 重排）。 @typedef {{ version: string }} PackageManifest */
@@ -284,6 +285,11 @@ function main() {
   }
 
   const updated = replaceVersionValue(raw, nextVersion);
+  const lock = JSON.parse(readFileSync(LOCK_PATH, 'utf8'));
+  lock.version = nextVersion;
+  lock.packages[''].version = nextVersion;
+  const updatedLock = JSON.stringify(lock, null, 2) + '\n';
+  writeFileSync(LOCK_PATH, updatedLock, 'utf8');
   writeFileSync(PKG_PATH, updated, 'utf8');
   const changelogState = updateChangelog(nextVersion, today.dashed);
 

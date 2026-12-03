@@ -3,9 +3,10 @@
  *
  * 背景：`media/panel.js` 是手写的 webview 脚本（不是 esbuild 产物），它把
  * `panel-model.ts` 里的几组口径**逐字重抄了一遍**：
- * - `SECTION_TITLE`（四层段标题，一句话 / 在这里的角色 / 为什么这么写 / 关联与数据流）；
+ * - `SECTION_TITLE`（四层段标题，一句话概括 / 详细解释 / 深入解释 / 相关调用）；
+ * - `LEVEL_LABELS`（编辑器面板顶部分级条，必须与同名分区的标题逐字相同）；
  * - `DEFAULT_COLLAPSED`（只有 L3 默认折叠）；
- * - `TOOLS`（定位 / 复制 / 清空对话 三个按钮的 id 与 label）；
+ * - `TOOLS`（定位 / 复制两个按钮的 id 与 label）；
  * - `ELAPSED_HINT_MS = 8000` 与超时文案；
  * - stale 判定（`turn.bodyHash !== currentBodyHash`）。
  *
@@ -94,6 +95,22 @@ function parseSectionTitle(source: string): Record<string, string> {
     result[m[1] as string] = m[3] as string;
   }
   assert.equal(Object.keys(result).length, 4, `SECTION_TITLE 应含 L0–L3 四个键，实际 ${JSON.stringify(result)}`);
+  return result;
+}
+
+/** 抽出 `LEVEL_LABELS = { L1: '…', L2: '…', L3: '…' }`（编辑器面板顶部分级条文案）。 */
+function parseLevelLabels(source: string): Record<string, string> {
+  const match = /(?:var|let|const)\s+LEVEL_LABELS\s*=\s*\{([\s\S]*?)\};/.exec(source);
+  assert.ok(match, `在 media/panel.js 里找不到 "var LEVEL_LABELS = { … }"。${EXTRACT_HINT}`);
+  const body = match[1] as string;
+
+  const result: Record<string, string> = {};
+  const re = /\b(L\d)\s*:\s*(['"])(.*?)\2/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    result[m[1] as string] = m[3] as string;
+  }
+  assert.equal(Object.keys(result).length, 3, `LEVEL_LABELS 应含 L1–L3 三个键，实际 ${JSON.stringify(result)}`);
   return result;
 }
 
@@ -209,6 +226,22 @@ test('漂移：panel.js 的 SECTION_TITLE 与 toRenderTree 的四层标题逐字
   assert.deepEqual(actual, expected);
 });
 
+test('漂移：panel.js 的分级条文案 LEVEL_LABELS 与同名分区的 SECTION_TITLE 逐字相等', () => {
+  // 分级条按钮和它展开的分区必须同名：早先按钮写「角色 / 原因 / 关系」、分区写
+  // 「在这里的角色 / 为什么这么写 / 关联与数据流」，同一个东西两个名字，读者要自己映射。
+  const labels = parseLevelLabels(PANEL_JS_SOURCE);
+  const titles = modelSectionTitles();
+  const layers: PanelLayer[] = ['L1', 'L2', 'L3'];
+  for (const layer of layers) {
+    assert.equal(
+      labels[layer],
+      titles[layer],
+      `分级条文案与分区标题不一致：${layer} 按钮写 ${JSON.stringify(labels[layer])}，` +
+        `分区标题是 ${JSON.stringify(titles[layer])}`,
+    );
+  }
+});
+
 /* ------------------------------------------------------------------ */
 /* 2. 默认折叠态                                                        */
 /* ------------------------------------------------------------------ */
@@ -312,7 +345,7 @@ test('自检：把 panel.js 的标题/工具改一个字符，提取结果必须
   // 只扫真实文件证明不了「比对逻辑有效」：正则写错、提取永远返回空表时也可能全绿。
   // 这里用一段被故意改坏的文本喂进同一套提取器，要求比较结果**必须**不一致。
 
-  const brokenTitle = PANEL_JS_SOURCE.replace("'一句话'", "'一句话（漂移）'");
+  const brokenTitle = PANEL_JS_SOURCE.replace("'一句话概括'", "'一句话概括（漂移）'");
   assert.notEqual(brokenTitle, PANEL_JS_SOURCE, '自检失败：没能替换掉标题文案，自检本身无效');
   assert.notDeepEqual(
     parseSectionTitle(brokenTitle),

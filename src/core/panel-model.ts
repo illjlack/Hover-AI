@@ -135,7 +135,12 @@ function panelSubtitleOf(relPath: string, line: number, kind: string | undefined
   return noun === undefined ? `符号 · ${relPath}:${line}` : `${noun} · ${relPath}:${line}`;
 }
 
-/** 面板承载的四层内容。L0/L1 来自缓存，L2/L3 是惰性请求（01 §1.2 的五层定义里 L4 是对话）。 */
+/**
+ * 面板承载的四层内容。L0/L1 来自缓存，L2/L3 是惰性请求（01 §1.2 的五层定义里 L4 是对话）。
+ *
+ * 层号（L0–L3）只是**内部协议 key**，用户看不到；对用户这四层依次是
+ * 「一句话概括 → 详细解释 → 深入解释 → 相关调用」（见 {@link SECTION_TITLE}）。
+ */
 export type PanelLayer = 'L0' | 'L1' | 'L2' | 'L3';
 
 /**
@@ -143,7 +148,7 @@ export type PanelLayer = 'L0' | 'L1' | 'L2' | 'L3';
  *
  * - `'sidebar'`：侧栏 `WebviewView`（默认；行为与引入编辑器面板之前完全一致）；
  * - `'editor'`：编辑器区的 `WebviewPanel`（`ViewColumn.Beside`），顶部多一条
- *   L1/L2/L3 分级切换条，且不显示「其他符号的对话」归档区。
+ *   「详细解释 / 深入解释 / 相关调用」分级切换条，且不显示「其他符号的对话」归档区。
  *
  * **为什么是状态字段而不是两份 webview 脚本**：两种面板的讲解正文、追问区与
  * 层状态完全同构，差异只有「顶部分级条」与「归档区」两处。把模式写进
@@ -153,10 +158,11 @@ export type PanelLayer = 'L0' | 'L1' | 'L2' | 'L3';
 export type PanelMode = 'sidebar' | 'editor';
 
 /**
- * 编辑器面板顶部的分级：**只允许 L1/L2/L3**。
+ * 编辑器面板顶部的分级：**只允许 L1/L2/L3**（协议 key；用户看到的是
+ * 「详细解释 / 深入解释 / 相关调用」）。
  *
- * 为什么不含 L0：L0 是一句话结论，任何分级下都该显示（它是讲解的入口），因此不参与
- * 切换。点哪个分级就**只请求该层**，不预请求其余层——预请求会把「点哪个看哪个」
+ * 为什么不含 L0：L0 是「一句话概括」，任何分级下都该显示（它是讲解的入口），因此不
+ * 参与切换。点哪个分级就**只请求该层**，不预请求其余层——预请求会把「点哪个看哪个」
  * 变成「点一个、付三次钱」。
  */
 export type PanelLevel = 'L1' | 'L2' | 'L3';
@@ -169,14 +175,19 @@ export type LayerState =
   | { kind: 'unsupported'; message: string };
 
 /**
- * 「L3 + ArkTS 类语言」的置灰文案，与 `core/parse/arkts.ts` 的 `NOTE_CALLERS_DISABLED`
- * 逐字一致（那里是私有常量，这里只能照抄；两边改字必须一起改，`01` §6.5 是唯一出处）。
+ * 「L3 + ArkTS 类语言」的置灰文案。**会原样显示给用户**（状态栏 tooltip、面板复制文本），
+ * 所以不带设计文档编号——`（01 §6.5）` 对用户是噪声。设计出处见 `01` §6.5 与本文件注释。
+ *
+ * 与 `core/parse/arkts.ts` 的私有常量 `NOTE_CALLERS_DISABLED` **措辞相同、但那里多一个
+ * 编号后缀**：那条只进 prompt 的「数据完整性」段（给模型看，便于追溯规则来源），
+ * 不会显示给用户。两处措辞必须同步改（用户侧差异只能是编号后缀，见
+ * `test/unit/panel-symbol-facts.test.ts` 与 `test/unit/parse/arkts.test.ts`）。
  *
  * 为什么把文案复制到 core：`panel-model.ts` 不能 import `parse/arkts.ts`——后者
  * 依赖 `web-tree-sitter` 的**类型**与 tree-sitter 抽取链路，面板模型不该被拖进那条
  * 初始化路径。复制一小段中文比引入一条无关依赖更便宜。
  */
-export const L3_UNSUPPORTED_MESSAGE = '当前语言暂不支持调用关系（01 §6.5）';
+export const L3_UNSUPPORTED_MESSAGE = '当前语言暂不支持调用关系';
 
 /**
  * 语言 id 是否属于「L3 调用关系不支持」的语言（`01` §6.5：「悬停在 ArkTS/TS 上 …
@@ -296,7 +307,8 @@ export interface PanelState {
    */
   mode: PanelMode;
   /**
-   * 编辑器面板当前展示到哪一级（`L1` / `L2` / `L3`）。侧栏恒为 `'L1'`（不读它）。
+   * 编辑器面板当前展示到哪一级（协议 key `L1` / `L2` / `L3`，用户看到的是
+   * 「详细解释 / 深入解释 / 相关调用」）。侧栏恒为 `'L1'`（不读它）。
    *
    * 它只是**展示选择**，不是请求状态：`set-level` 消息改这个字段，控制器据此只
    * 请求对应层。已请求过的层不会被「降级」成骨架，切回去时直接复用已到的内容
@@ -353,7 +365,7 @@ export const SLOW_HINT_MS = 3000;
 /** 慢速提示文案（与 `media/panel.js` 的同名常量逐字一致，有漂移守卫）。 */
 export const SLOW_HINT_TEXT = '还在生成…（可点「停止」）';
 
-/** L3 默认折叠（03 §4.3 的示意图：「关联与数据流 [调用关系] ← L3，默认折叠」）。 */
+/** L3「相关调用」默认折叠（03 §4.3 的示意图：「关联与数据流 [调用关系] ← L3，默认折叠」）。 */
 const DEFAULT_COLLAPSED: Readonly<Record<PanelLayer, boolean>> = {
   L0: false,
   L1: false,
@@ -361,12 +373,21 @@ const DEFAULT_COLLAPSED: Readonly<Record<PanelLayer, boolean>> = {
   L3: true,
 };
 
-/** 分区标题来自固定 schema，不等模型（03 §4.3 要点 2；01 §5.1）。 */
-const SECTION_TITLE: Readonly<Record<PanelLayer, string>> = {
-  L0: '一句话',
-  L1: '在这里的角色',
-  L2: '为什么这么写',
-  L3: '关联与数据流',
+/**
+ * 四个分区标题（用户可见文案）。
+ *
+ * 分区标题来自固定 schema，不等模型（03 §4.3 要点 2；01 §5.1）。内部 key 仍是
+ * L0–L3，用户看不到层号；四层对用户是「一句话概括 → 详细解释 → 深入解释 → 相关调用」。
+ *
+ * **导出**给 `src/vscode/panel.ts` 复用（`layerTitle` 与复制到剪贴板的标题），
+ * 避免两处各抄一份后漂移；`media/panel.js` 是手写 webview 脚本不能 import，
+ * 仍抄一份，由 `test/unit/panel-constants-drift.test.ts` 守卫逐字一致。
+ */
+export const SECTION_TITLE: Readonly<Record<PanelLayer, string>> = {
+  L0: '一句话概括',
+  L1: '详细解释',
+  L2: '深入解释',
+  L3: '相关调用',
 };
 
 /** 头部工具处理当前代码，清空对话放在追问区。 */
@@ -403,7 +424,7 @@ export function initialState(): PanelState {
     busyElapsedMs: 0,
     // 默认侧栏：侧栏 `initialState()` 的调用方一个字段都不用改，行为逐字不变。
     mode: 'sidebar',
-    // 默认 L1：编辑器面板首屏显示一句话 + 角色段；切到 L2/L3 才发对应请求。
+    // 默认 L1：编辑器面板首屏显示「一句话概括 + 详细解释」；切到更深的分级才发对应请求。
     activeLevel: 'L1',
   };
 }
@@ -565,7 +586,7 @@ export function setPresets(state: PanelState, presets: readonly string[]): Panel
 const PRESET_LIMIT = 3;
 
 /**
- * 切到某个分级（编辑器面板顶部 L1/L2/L3）。
+ * 切到某个分级（编辑器面板顶部的「详细解释 / 深入解释 / 相关调用」；协议 key 为 L1/L2/L3）。
  *
  * 纯状态变换：只改 `activeLevel`，**不请求**、不碰 `layers`。请求由控制器发
  * （`PanelController.setLevel`），这样「是否已有内容、要不要重发」的判定与其它
@@ -683,7 +704,7 @@ export type PanelInboundMessage =
   /**
    * 编辑器面板顶部的分级切换：只允许 `L1` / `L2` / `L3`。
    *
-   * `L0` 不在协议里：一句话是所有分级的公共头部，不参与切换；把它放进协议会让
+   * `L0` 不在协议里：「一句话概括」是所有分级的公共头部，不参与切换；把它放进协议会让
    * webview 能请求一个「没有任何差异」的状态。非法值一律在 `parseInboundMessage`
    * 返回 null（不抛错），由调用方记日志后丢弃。
    */
@@ -833,7 +854,7 @@ const NARROW_BREAKPOINT_PX = 320;
  * 结构化字段，`media/panel.js` 一律用 `textContent` / `createTextNode` 拼 DOM。
  *
  * - `header`：sticky 头部（03 §4.3 要点 1）的标题、副标题与工具行；
- * - `sections`：L0–L3 四个分区，标题来自固定 schema，不等模型（要点 2）；
+ * - `sections`：四个分区（「一句话概括 / 详细解释 / 深入解释 / 相关调用」），标题来自固定 schema，不等模型（要点 2）；
  * - `chat`：追问历史（带 stale 标注）、预置问题、忙闲与超时提示。
  *
  * `collapsed` 只给默认值；窄面板下的 `<details>` 折叠由 webview 按
@@ -911,7 +932,7 @@ function elapsedLabelOf(ms: number): string | null {
 
 /**
  * 供 `media/panel.css` 与 webview 脚本对齐的窄面板断点（03 §4.3 要点 5：
- * 面板被拖窄 <320px 时，L2 四段变成可折叠的 `<details>`）。
+ * 面板被拖窄 <320px 时，四个分区变成可折叠的 `<details>`）。
  *
  * 导出成值而不是让 webview 侧再写一个 320：两边写死同一个数，改一处就能被发现
  * （虽然 webview 不 import 本模块，`panel.ts` 会把它作为常量传给 HTML 里的

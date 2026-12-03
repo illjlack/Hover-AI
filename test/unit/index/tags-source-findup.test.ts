@@ -347,3 +347,107 @@ test('失败 TTL：dispose 之后即使 TTL 过期也不再加载', () => {
   clock = 100;
   assert.equal(source.get(), null, 'dispose 是终态：不能再打开新的 fd');
 });
+
+/* ------------------------------------------------------------------ */
+/* 2. `.reading-index` 布局（ohos-wsl-reading 生成，`file` 是相对路径）  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 在 `dir/.reading-index/<scope>/` 造一代索引，返回 tags 文件路径。
+ *
+ * 与 `.codeindex` 的两处差别都要落到夹具里，否则测试测不到真正的风险点：
+ * - 文件名是分代的 `<scope>/generations/<gen>/tags`，要靠 `current.json` 找；
+ * - `file` 字段是**相对路径**，基准是 `current.json` 的 `root`。
+ */
+function writeReadingTagsAt(
+  dir: string,
+  scope: string,
+  opts: { root?: string; generation?: string; relFile?: string; line?: number } = {},
+): string {
+  const generation = opts.generation ?? 'gen-20261202';
+  const scopeDir = join(dir, '.reading-index', scope);
+  const genDir = join(scopeDir, 'generations', generation);
+  mkdirSync(genDir, { recursive: true });
+  const tagsPath = join(genDir, 'tags');
+  writeFileSync(
+    tagsPath,
+    [
+      '!_TAG_FILE_FORMAT\t2\t/extended format/',
+      '!_TAG_FILE_SORTED\t1\t/0=unsorted, 1=sorted, 2=foldcase/',
+      `!_TAG_PROC_CWD\t${opts.root ?? dir}\t//`,
+      `SetTransactionFlags\t${opts.relFile ?? 'rosen/modules/a.cpp'}\t${String(opts.line ?? 12)};"\tf\tline:${String(opts.line ?? 12)}\tclass:RSFrameRateVote`,
+      '',
+    ].join('\n'),
+  );
+  writeFileSync(
+    join(scopeDir, 'current.json'),
+    JSON.stringify({ generation, root: opts.root ?? dir }),
+  );
+  return tagsPath;
+}
+
+test('.reading-index：按 current.json 的代号打开，且相对 file 折成绝对路径', () => {
+  const root = makeTempRoot();
+  const ws = makeNested(root, 2);
+  const tagsPath = writeReadingTagsAt(root, 'graphic', { root, relFile: 'd1/d2/rosen/modules/a.cpp', line: 12 });
+
+  const source = createTagIndexSource({ workspaceRoot: ws, maxUpLevels: MAX_UP_LEVELS });
+  const index = source.get();
+  assert.notEqual(index, null, '.codeindex 不存在时应继续认 .reading-index，否则 L2 的 18G 索引等于没接');
+  assert.equal(index?.tagsPath, tagsPath);
+  const entry = index?.findDefinitions('SetTransactionFlags')[0];
+  assert.equal(entry?.file, join(root, 'd1', 'd2', 'rosen', 'modules', 'a.cpp'), '相对 file 必须折成绝对路径');
+  assert.equal(index?.relativePath(entry?.file ?? ''), 'rosen/modules/a.cpp', 'rootDir 仍是工作区根');
+  source.dispose();
+});
+
+test('.reading-index：graphic 与 all 并存时先取 graphic', () => {
+  const root = makeTempRoot();
+  const ws = makeNested(root, 1);
+  const graphic = writeReadingTagsAt(root, 'graphic');
+  writeReadingTagsAt(root, 'all');
+
+  const source = createTagIndexSource({ workspaceRoot: ws });
+  assert.equal(source.get()?.tagsPath, graphic, '小索引先查：graphic 96MB vs all 6.1GB');
+  source.dispose();
+});
+
+test('.reading-index：current.json 坏 / 指代的 tags 缺失 → 退回下一层，不抛错', () => {
+  const root = makeTempRoot();
+  const ws = makeNested(root, 1);
+  const scopeDir = join(root, '.reading-index', 'graphic');
+  mkdirSync(scopeDir, { recursive: true });
+  writeFileSync(join(scopeDir, 'current.json'), '{ not json');
+  writeTagsAt(root, ws);
+
+  const source = createTagIndexSource({ workspaceRoot: ws });
+  assert.equal(source.get()?.tagsPath, join(root, '.codeindex', 'graphic.tags'), '坏指针必须降级到 .codeindex');
+  source.dispose();
+});
+
+test('.reading-index：同一层里 .codeindex 优先于 .reading-index', () => {
+  const root = makeTempRoot();
+  const ws = makeNested(root, 1);
+  const codeindex = writeTagsAt(root, ws);
+  writeReadingTagsAt(root, 'graphic');
+
+  const source = createTagIndexSource({ workspaceRoot: ws });
+  assert.equal(source.get()?.tagsPath, codeindex, '.codeindex 是为当前工作区专门生成的，同层优先');
+  source.dispose();
+});
+
+test('.reading-index：同一层里 graphic 与 all 同时打开（getAll），get() 仍是第一个', () => {
+  const root = makeTempRoot();
+  const ws = makeNested(root, 1);
+  const graphic = writeReadingTagsAt(root, 'graphic');
+  const all = writeReadingTagsAt(root, 'all');
+
+  const source = createTagIndexSource({ workspaceRoot: ws });
+  const allIndexes = source.getAll();
+  assert.deepEqual(allIndexes.map((index) => index.tagsPath), [graphic, all], '两个 scope 都要打开：graphic 覆盖子树、all 覆盖全仓');
+  assert.equal(source.get()?.tagsPath, graphic, 'get() 保持旧语义 = getAll()[0]');
+  assert.equal(source.describe().indexCount, 2, '诊断要能看出两个索引都开了');
+  source.dispose();
+  assert.deepEqual(source.getAll(), [], 'dispose 之后 getAll 也恒为空');
+  assert.equal(source.describe().indexCount, 0, 'dispose 之后个数归零');
+});

@@ -21,20 +21,22 @@ import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
 import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
-import type { CallLocation, CallRelationships } from './call-hierarchy.ts';
+import type { CallLocation, CallQuerySource, CallRelationships } from './call-hierarchy.ts';
 import { toReadingGraph } from '../core/project/graph.ts';
 import type { GraphCallSite } from '../core/project/graph.ts';
-import type { CallGraphState } from '../core/panel-model.ts';
+import type { CallGraphState, CallSectionState } from '../core/panel-model.ts';
 import { relativePathOf } from './adapters.ts';
 
 import {
   appendTurn,
   clearChat as clearChatModel,
   initialState,
+  layerStateForUnsupported,
   markStopped,
   PANEL_NARROW_BREAKPOINT_PX,
   parseInboundMessage,
   recentTurnsForPrompt,
+  SECTION_TITLE,
   setActiveLevel,
   setLayer,
   setPresets,
@@ -110,6 +112,20 @@ const ELAPSED_TICK_MS = 500;
 type RequestChannel = PanelLayer | 'followup';
 
 /**
+ * 在途的调用查询。
+ *
+ * 旧实现只存一个 `AbortController`，于是「在途时又来一次查询」只能靠
+ * `this.callRequest !== undefined` 直接丢弃——用户对 B 点的「调用关系」在 A 的请求
+ * 回来之前会被静默吃掉。加上 `key` 后就能区分「同一查询的重复点击」（返回）与
+ * 「另一个主体的新查询」（抢占：abort 旧的再发新的）。
+ */
+interface CallRequest {
+  controller: AbortController;
+  /** 主体 + 文档版本；相同表示同一查询。 */
+  key: string;
+}
+
+/**
  * 在途请求的表键 = **符号身份 + 通道**。
  *
  * 为什么不能只用通道当键：`inFlight.has(layer)` 的语义是「这个符号的这一层已经在请求」，
@@ -134,16 +150,15 @@ interface InFlight {
   startedAt: number;
 }
 
-/** 层标题（用于复制到剪贴板与日志；与 `panel-model.ts` 的 `SECTION_TITLE` 同口径）。 */
-const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = {
-  L0: '一句话',
-  L1: '在这里的角色',
-  L2: '为什么这么写',
-  L3: '关联与数据流',
-};
+/**
+ * 层标题（用于复制到剪贴板与日志）：**直接复用** `panel-model.ts` 导出的
+ * `SECTION_TITLE`，不再在本地抄一份。分区标题与复制文本、`layerTitle()` 必须
+ * 同口径，复用一份常量后改文案只需改一个文件。
+ */
+const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = SECTION_TITLE;
 
 export interface PanelDeps {
-  /** L2 / L3 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
+  /** 深层解释 / 相关调用 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
   requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup: (
     symbol: PanelSymbol,
@@ -257,7 +272,7 @@ export class PanelController {
   private codeAnalysisSelection?: string;
   private codeAnalysisSourceUris: readonly string[] = [];
   private codeAnalysisActions: CodeAnalysisActions = {};
-  private callRequest?: AbortController;
+  private callRequest?: CallRequest;
   private callNavigation?: AbortController;
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
@@ -445,12 +460,12 @@ export class PanelController {
   }
 
   /**
-   * 把顶部分级条拨回 L1（不改层内容、不发请求）。
+   * 把顶部分级条拨回第一级「详细解释」（协议 key `L1`；不改层内容、不发请求）。
    *
-   * 编辑器面板切符号时用：`switchSymbol` 会把 L2/L3 重置成骨架（旧符号的内容不能
-   * 挂到新符号上），如果此时 `activeLevel` 还停在上一个符号选的 L3，正文就只剩
-   * L0 + 一层没人请求过的骨架——用户看到灰条却不知道要再点一次。拨回 L1 与
-   * `showSymbol` 请求的 L0/L1 对齐，读到的是「有内容的当前级」。
+   * 编辑器面板切符号时用：`switchSymbol` 会把其余分级重置成骨架（旧符号的内容不能
+   * 挂到新符号上），如果此时 `activeLevel` 还停在上一个符号选的「相关调用」（`L3`），
+   * 正文就只剩 L0（一句话概括）+ 一层没人请求过的骨架——用户看到灰条却不知道要再点一次。
+   * 拨回 `L1` 与 `showSymbol` 请求的 L0/L1 对齐，读到的是「有内容的当前级」。
    */
   protected resetActiveLevel(): void {
     this.state = setActiveLevel(this.state, 'L1');
@@ -537,9 +552,9 @@ export class PanelController {
    * 相同，抽出来两边共用，改归档/abort/预置口径时只改一处。
    *
    * 返回值：**四层内容被重置**（符号身份变了，或同一符号的源码版本变了）时返回切换
-   * 前的符号；否则返回 `null`。编辑器面板用它决定「要不要把分级条拨回 L1」——
-   * 层内容被清空后，旧符号选中的 L2/L3 会变成没人请求过的骨架，留着只会让用户
-   * 看到灰条却不知道要再点一次。
+   * 前的符号；否则返回 `null`。编辑器面板用它决定「要不要把分级条拨回第一级
+   * （详细解释）」——层内容被清空后，旧符号选中的「深入解释 / 相关调用」会变成没人
+   * 请求过的骨架，留着只会让用户看到灰条却不知道要再点一次。
    *
    * 判据必须是 `symbolId` + `revisionChanged`，不能比较符号对象引用：`switchSymbol`
    * 对同一 `symbolId` 也会返回新对象（`{ ...state, symbol: next }`），而调用方
@@ -578,12 +593,12 @@ export class PanelController {
       // （`panel-model.ts` 的实现），不在这里补就永远是空的——`generatePresets`
       // 此前生产零调用方，面板上的「推荐：」一行因此从不出现。
       //
-      // 输入只有 `name` 与（可能有的）`kind`：`trap`（来自 L1）、`callerCount`
+      // 输入只有 `name` 与（可能有的）`kind`：`trap`（来自详细解释层 L1）、`callerCount`
       // （跨文件索引，恒 null）、`returnType` / `paramNames`（要解析签名）此刻都拿
       // 不到。`presetInputOf` 对缺字段一律填 `null`/空数组、不伪造，于是结果退化成
       // 「基于名字和种类的通用问题」，而兜底那条永远存在——不会空一行。
       //
-      // 调用方显式传 `opts.presets` 时以它为准（拿到 L1 trap 之后再算更贴切的一版）。
+      // 调用方显式传 `opts.presets` 时以它为准（拿到详细解释的 trap 之后再算更贴切的一版）。
       this.state = setPresets(this.state, presetsForSymbol(symbol));
     }
     return switched ? previousSymbol : null;
@@ -714,7 +729,7 @@ export class PanelController {
   }
 
   private resetCalls(): void {
-    this.callRequest?.abort();
+    this.callRequest?.controller.abort();
     this.callRequest = undefined;
     this.callNavigation?.abort();
     this.callNavigation = undefined;
@@ -727,21 +742,53 @@ export class PanelController {
 
   /** The webview holds only opaque IDs. Paths and ranges stay in the extension host. */
   private async loadCalls(): Promise<void> {
+    if (this.disposed) return;
     const { symbol, needsRefresh, codeAnalysis } = this.state;
+    // 「支持面」判定与 `requestLayer` 同源：L3 在 ArkTS/TS 上永远不可能有结果，
+    // 发出去只会白扣一次查询、再显示一个本可避免的失败。这里直接落到一句与层置灰
+    // 同文案的提示（调用清单只有 `message` 一种「不加载」形态），webview 的
+    // `refresh-calls`（「刷新」按钮）也经过这里。
+    const unsupported = symbol === null || codeAnalysis !== undefined
+      ? null
+      : layerStateForUnsupported('L3', symbol.languageId);
+    if (unsupported !== null) {
+      this.deps.log('panel.calls.unsupported', { languageId: symbol?.languageId ?? '' });
+      const note: CallSectionState = { kind: 'message', message: unsupported.message };
+      this.state = { ...this.state, incomingCalls: note, outgoingCalls: note, callGraph: undefined };
+      this.pushState();
+      return;
+    }
+    // 查询的身份键：同一符号的同一版本重复点「刷新」直接返回，不同主体**抢占**
+    // （abort 旧的再发新的）而不是丢弃。旧实现在在途时 `return`，于是「A 的调用
+    // 请求还没回来，用户又对 B 点了调用关系」会把 B 的查询静默吃掉，最后落地的是 A。
+    const source: CallQuerySource = codeAnalysis === undefined ? 'panel' : 'code-analysis';
+    const key = source === 'panel'
+      ? (symbol === null ? '' : `${source}\u0000${symbol.symbolId}\u0000${symbol.documentVersion ?? -1}`)
+      : `${source}\u0000${this.state.codeAnalysis?.id ?? -1}\u0000${this.codeAnalysisSelection ?? ''}`;
+    if (this.callRequest?.key === key) return;
+
     const find = codeAnalysis === undefined
       ? (symbol !== null && !needsRefresh && this.deps.findCalls !== undefined
         ? (signal: AbortSignal) => this.deps.findCalls!(symbol, signal) : undefined)
       : (codeAnalysis.canShowCalls ? this.codeAnalysisActions.findCalls : undefined);
-    if (this.disposed || find === undefined || this.callRequest !== undefined) return;
-    this.resetCalls();
+    if (find === undefined) return;
+
+    // 抢占在途请求：它的结果已无意义，而且留着它会让新请求排队等一个过期的答案。
+    // **必须真的 abort 旧的**：结果虽会按 controller 身份被丢弃，但 clangd 查询与
+    // `withTimeout` 的定时器会继续跑满（最长 8s）。同 symbolId 仅版本变化时尤其容易
+    // 踩到——那条路径不经过 `enterSymbol`/`resetCalls`，没有别的地方替你 abort。
+    this.callRequest?.controller.abort();
     const controller = new AbortController();
-    this.callRequest = controller;
-    this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' } };
+    this.callRequest = { controller, key };
+    this.callLocations = new Map();
+    this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' }, callGraph: undefined };
     this.pushState();
     try {
       const result = await this.withTimeout(find(controller.signal), controller);
-      if (this.callRequest !== controller) return;
+      if (this.callRequest?.controller !== controller) return;
       this.callLocations = result.locations;
+      // 主体随结果回来（`CallRelationships.subject`），不再从 `this.state.symbol` 反推：
+      // 代码分析路径查询的是编辑器选区里的 B，而 `state.symbol` 可能还是面板里的 A。
       this.state = {
         ...this.state,
         incomingCalls: result.incoming,
@@ -750,15 +797,22 @@ export class PanelController {
       };
       this.deps.log('panel.calls.loaded', {
         count: this.callLocations.size,
+        subjectId: result.subject?.symbolId ?? '',
+        source,
         graphEdges: this.state.callGraph?.kind === 'ready' ? this.state.callGraph.graph.edges.length : 0,
       });
     } catch (err) {
-      if (this.callRequest !== controller) return;
+      if (this.callRequest?.controller !== controller) return;
       this.deps.log('panel.calls.failed', { error: errorText(err) });
-      const message = { kind: 'message', message: '调用关系查询失败或超时，请等待 C++ 索引后刷新。' } as const;
+      // 文案不写「C++ 索引」：调用关系对 C/C++ 走 clangd，对其他支持的语言走各自的
+      // 语言服务；写死一种语言的索引，其他语言的读者会以为自己等错了东西。
+      const message: CallSectionState = {
+        kind: 'message',
+        message: '调用关系查询失败或超时，索引就绪后可点「刷新」重试。',
+      };
       this.state = { ...this.state, incomingCalls: message, outgoingCalls: message, callGraph: undefined };
     } finally {
-      if (this.callRequest === controller) {
+      if (this.callRequest?.controller === controller) {
         this.callRequest = undefined;
         this.pushState();
       }
@@ -768,6 +822,10 @@ export class PanelController {
   /**
    * 由刚拿到的调用关系造一张小图（`core/project/graph.ts`）。
    *
+   * **主体必须由参数传入**，不能读 `this.state.symbol`——旧实现正是从这里取主体，
+   * 而查询来自另一个符号，于是图中心是 A、边来自 B。没有主体（`unavailable` 的
+   * 结果）时不造图。
+   *
    * 证据翻译在这层做：`toReadingGraph` 拿不到 `vscode.Uri`，而 `callLocations`
    * 里存的是绝对路径。相对路径按工作区根算（`relativePathOf`），与地图、阅读路径
    * 同一个口径——三处若各算各的，同一个文件在图里与在地图里会是两个不同的字符串。
@@ -776,8 +834,8 @@ export class PanelController {
    * 据此不显示图区，而不是显示一个空框。
    */
   private buildCallGraph(result: CallRelationships): CallGraphState | undefined {
-    const symbol = this.state.symbol;
-    if (symbol === null) return undefined;
+    const subject = result.subject;
+    if (subject === undefined) return undefined;
     const site = (id: string): GraphCallSite | null => {
       const location = result.locations.get(id);
       if (location === undefined) return null;
@@ -785,11 +843,11 @@ export class PanelController {
     };
     const graph = toReadingGraph({
       subject: {
-        symbolId: symbol.symbolId,
-        name: symbol.name,
-        relPath: symbol.relPath,
-        line: symbol.line,
-        ...(symbol.kind !== undefined ? { kind: symbol.kind } : {}),
+        symbolId: subject.symbolId,
+        name: subject.name,
+        relPath: subject.relPath,
+        line: subject.line,
+        ...(subject.kind !== undefined ? { kind: subject.kind } : {}),
       },
       incoming: result.incoming,
       outgoing: result.outgoing,
@@ -876,18 +934,20 @@ export class PanelController {
   }
 
   /**
-   * 编辑器面板顶部的分级切换（`set-level`）。**只请求被点的那一层**。
+   * 编辑器面板顶部的分级切换（`set-level`；协议 key 为 L1/L2/L3，用户看到的是
+   * 「详细解释 / 深入解释 / 相关调用」）。**只请求被点的那一层**。
    *
    * 三条约束（与任务要求逐条对应）：
-   * 1. **不预请求**：点 L2 只发 L2，L3 仍是骨架等用户自己点——预请求会让一次点击
-   *    变成多次计费，也和「点哪个看哪个」的交互承诺不符。
+   * 1. **不预请求**：点「深入解释」（L2）只发 L2，「相关调用」（L3）仍是骨架等用户
+   *    自己点——预请求会让一次点击变成多次计费，也和「点哪个看哪个」的交互承诺不符。
    * 2. **已有内容不重发**：该层已是 `content` 时只切 `activeLevel` 并重推状态，
    *    不发请求。判定放在这里而不是 `requestLayer` 里，是因为 `retry` 需要能强制
    *    重发（失败后的重试）；两者共用 `requestLayer` 会让「重试」也被吞掉。
    * 3. 只对**当前符号**生效：`set-level` 不带符号身份，切到别的符号后旧消息到达时
    *    由 `requestLayer` 自己的符号校验/去重兜住（它按「符号 + 层」建键）。
    *
-   * L0 不在协议里（见 `PanelLevel`）；webview 只发 L1/L2/L3。
+   * L0 不在协议里（见 `PanelLevel`）；webview 只发 L1/L2/L3（短标签见 `media/panel.js`
+   * 的 `LEVEL_LABELS`）。
    */
   async setLevel(level: PanelLevel): Promise<void> {
     if (this.disposed) return;
@@ -1083,12 +1143,13 @@ export class PanelController {
    * 局限（受现有 `PanelState` 形状所限，`panel-model.ts` 不在本次授权内）：
    * 1. 没有「只读地看归档、同时保留当前符号」的表达，所以这是一次真正的**切回**：
    *    面板当前符号变成被展开的那个符号，头部标题随之变化。
-   * 2. `switchSymbol` 会把 `layers` 重置为骨架（旧符号的 L2/L3 不能挂到新符号上）。
-   *    这里补请求 L0/L1 把面板从四个骨架里救出来。**这两层没有任何缓存，就是两次真实的
+   * 2. `switchSymbol` 会把 `layers` 重置为骨架（旧符号的深层解释与相关调用不能挂到
+   *    新符号上）。这里补请求 L0/L1（一句话概括 + 详细解释）把面板从四个骨架里救出来。
+   *    **这两层没有任何缓存，就是两次真实的
    *    网关请求**（`03 §4.2` 第 1466 行的「渲染标题 + L0/L1 + L2 骨架」描述的是**渲染顺序**，
    *    不是「L0/L1 已就绪」；原注释把它读成「0ms 出内容」是误读，见
    *    `docs/notes/commander-open-issues.md` §44.1）。
-   *    L2/L3 保持骨架，等用户自己深入或重试，与首次打开符号的行为一致。
+   *    其余两层保持骨架，等用户自己深入或重试，与首次打开符号的行为一致。
    *
    * 找不到 `symbolId` 时不抛错、不改状态，只记日志（webview 可能持有过期列表）。
    */
@@ -1194,6 +1255,28 @@ export class PanelController {
     const key = channelKey(symbol.symbolId, layer);
     if (this.inFlight.has(key)) {
       this.deps.log('panel.layer.busy', { layer });
+      return;
+    }
+
+    // 「支持面」判定在**发请求之前**：L3 在 ArkTS/TS 上永远不可能有结果，发出去只会
+    // 白扣一次额度、再显示一个本可避免的失败。判定是纯函数（`layerStateForUnsupported`），
+    // 与命令层 `showRelations` 的拦截同源；这里补上是因为悬停卡片的「相关调用」、
+    // `openPanel` 的四层并发、编辑器面板的分级切换都直接走 `requestLayer`，不经过命令层。
+    // 置 `unsupported` 后立即返回，状态与「置灰且提示原因」一致（webview 的
+    // `panel-unsupported` 分支此时才真正可达）。
+    const unsupported = layerStateForUnsupported(layer, symbol.languageId);
+    if (unsupported !== null) {
+      // 已经有内容的层不被「不支持」覆盖：`symbol.languageId` 可能是后来才补上的
+      // （先经 `layerStateForUnsupported` 的「拿不到语言就按支持处理」拿到过一次内容），
+      // 把已显示的讲解换成一句置灰提示，等于用状态变化抹掉用户正在读的东西。没有内容时
+      // 才置 `unsupported`，让 webview 的 `panel-unsupported` 分支显示置灰与原因。
+      if (this.state.layers[layer].kind === 'content') {
+        this.deps.log('panel.layer.unsupported.kept', { layer, languageId: symbol.languageId ?? '' });
+        return;
+      }
+      this.state = setLayer(this.state, layer, unsupported);
+      this.deps.log('panel.layer.unsupported', { layer, languageId: symbol.languageId ?? '' });
+      this.pushState();
       return;
     }
 
@@ -1696,7 +1779,7 @@ function layerPlainText(state: LayerState): string | null {
   }
 }
 
-/** 给接线者：层的中文标题（`retryThis` 之类命令若要提示「正在重试 L2」可直接用）。 */
+/** 给接线者：层的用户可见标题（`retryThis` 之类命令若要提示「正在重试详细解释」可直接用）。 */
 export function layerTitle(layer: PanelLayer): string {
   return LAYER_TITLE[layer];
 }

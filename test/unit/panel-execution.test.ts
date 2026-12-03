@@ -251,7 +251,7 @@ test('启动：默认状态（与 initialState 同形）下四个分区都在、
   await h.pushState();
 
   const layers = ['L0', 'L1', 'L2', 'L3'];
-  const titles = ['一句话', '在这里的角色', '为什么这么写', '关联与数据流'];
+  const titles = ['一句话概括', '详细解释', '深入解释', '相关调用'];
   layers.forEach((layer, index) => {
     const host = sectionOf(h, layer);
     assert.equal(host.querySelector('.panel-section-title')?.textContent, titles[index]);

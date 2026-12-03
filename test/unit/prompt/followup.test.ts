@@ -417,11 +417,26 @@ test('trail: 有路径时写出每一步的名字、位置与来源', () => {
     ],
   });
   assert.equal(parts.meta.trailSteps, 2);
-  assert.ok(parts.user.includes('阅读路径'));
+  // 段标题从「阅读路径」改成「阅读历史（都不是当前符号…）」：旧标题旁边那句
+  // “末项是当前符号”把上一步说成了当前符号（问题 4 的原始形态）。
+  assert.ok(parts.user.includes('【阅读历史（都不是当前符号，从早到晚）】'));
   assert.ok(parts.user.includes('RSMainThread::Run — rosen/modules/a.cpp:120（从悬停卡片打开）'));
   assert.ok(parts.user.includes('RSSurface::Consume — rosen/modules/b.cpp:44'));
   // 没有来源时不能出现空括号。
   assert.ok(!parts.user.includes('（)') && !parts.user.includes('（）'));
+});
+
+test('trail: 旧标题那句「末项是当前符号」不得再出现', () => {
+  const parts = buildFollowupPrompt({
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [],
+    question: '这里为什么要传下去？',
+    promptVersion: 1,
+    trail: [{ name: '上一站', relPath: 'a/b.cpp', line: 7 }],
+  });
+  assert.ok(!parts.user.includes('最后一项'), '不得再断言末项是谁');
+  assert.ok(parts.user.includes('以上只是背景'), '应当明确「这里」指的是符号上下文块');
 });
 
 test('trail: 多于 TRAIL_PROMPT_STEPS 步只带最近的几步', () => {

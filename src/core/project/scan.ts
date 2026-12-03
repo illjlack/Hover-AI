@@ -110,6 +110,15 @@ const CHINESE_README_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * 目录条目「先读哪份文档」的候选顺序（**唯一定义在 `entry-open.ts`**）。
+ *
+ * 从那里转出而不是在这里再写一份：扫描摘要按中文优先（见 `CHINESE_README_NAMES`），
+ * 打开入口也必须按同一顺序，否则会出现「地图摘要来自中文 README、点开却是英文
+ * README」。两处各写一份的话，改了一边忘了另一边是最容易发生的事。
+ */
+export { MODULE_DOC_NAMES, MODULE_MANIFEST_NAME } from './entry-open.ts';
+
+/**
  * 第三方目录名：**排在队尾**扫描，而不是跳过。
  *
  * 用户问「图形子框架」时，答案几乎总在第一方源码里；但 `third_party/ffmpeg` 这类

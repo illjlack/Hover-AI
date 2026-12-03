@@ -22,7 +22,7 @@ import type { BudgetDecision } from './budget.ts';
 import { budgetBlockedMessage } from './budget-port.ts';
 import type { BudgetGuard } from './budget-port.ts';
 import type { Logger } from './log.ts';
-import { ALLOWED_COMMANDS, LOW_CONFIDENCE_NOTE, isLowConfidence, sanitizeModelText } from './render.ts';
+import { ALLOWED_COMMANDS, LOW_CONFIDENCE_NOTE, definitionMarkdown, isLowConfidence, sanitizeModelText } from './render.ts';
 import type { HoverViewModel, RenderOptions } from './render.ts';
 import type { SymbolKind, SymbolRef } from './types.ts';
 
@@ -66,6 +66,14 @@ export interface HoverCached {
    * 缺省即拿不到，不解析。
    */
   signature?: string | null;
+  /**
+   * clangd 校验过的真定义位置（`path` + `line` + 完整 `file:` `uri`，不含 `#L`）。
+   *
+   * 与 `kind` / `signature` 同属**符号级**事实、与「哪一层内容」无关：由 `adapters.ts`
+   * 的 `toHoverCached` 在成功时从定义探测结果填入，随镜像与层合并一起传递。缺省即
+   * 「不知道定义在哪」，渲染层据此不画定义行（比画一个指错地方的链接安全）。
+   */
+  definition?: { path: string; line: number; uri: string } | null;
   /**
    * 符号定位置信度（`SymbolContext.confidence`）。与 `kind` / `signature` 同属**符号级**
    * 事实、与「哪一层内容」无关：由 `adapters.ts` 的 `toHoverCached` 从 `ExplainResult.ctx`
@@ -429,6 +437,8 @@ export function layerFromMemory(
     ...(hit.kindLabel !== undefined ? { kindLabel: hit.kindLabel } : {}),
     ...(hit.kind !== undefined ? { kind: hit.kind } : {}),
     ...(hit.signature !== undefined ? { signature: hit.signature } : {}),
+    // 定义位置同样是符号级事实：面板与二次悬停要能画「定义」链接，出口处不能吞掉它。
+    ...(hit.definition !== undefined ? { definition: hit.definition } : {}),
     // `confidence` 与 `kind` 同一口径：符号级事实，随「按层取回」一起带出，否则面板/
     // 二次悬停会把「这个符号定位不可信」这条已经在镜像里的事实丢掉。
     ...(hit.confidence !== undefined ? { confidence: hit.confidence } : {}),
@@ -457,11 +467,15 @@ export function mergeLayerIntoMemory(
   const base: HoverCached = prev ?? { l0: null, l1: null };
   // `kind` / `signature` 与**符号**同源，两层的取值必然一致；后到的那层没带时沿用
   // 先到的那层已写入的值（后台 L1 常常不带 kind，不能把它冲成 undefined）。
-  const carried: Pick<HoverCached, 'kind' | 'signature' | 'terms' | 'confidence'> = {};
+  const carried: Pick<HoverCached, 'kind' | 'signature' | 'definition' | 'terms' | 'confidence'> = {};
   const kind = result.kind ?? base.kind;
   const signature = result.signature ?? base.signature;
   if (kind !== undefined) carried.kind = kind;
   if (signature !== undefined) carried.signature = signature;
+  // `definition` 与 `signature` 同口径：后到的那层没带（常见于后台 L1 的探测超时）
+  // 时沿用先到层已经写过的值，不能把它冲成 undefined——那会让定义行在第二次悬停时消失。
+  const definition = result.definition ?? base.definition;
+  if (definition !== undefined) carried.definition = definition;
   // `confidence` 与 `kind` 同源、与「哪一层」无关：两层取值必然一致，后到的那层没带时
   // 沿用先到的那层已写入的值（理由同 `signature`——不能把已渲染过的 `low` 冲成 undefined）。
   const confidence = result.confidence ?? base.confidence;
@@ -728,11 +742,14 @@ export function symbolSubtitle(relPath: string, line: number, kindLabel: string 
  * 第一块只陈述**恒定事实**：标题、种类/位置、行内定位。绝不能含「正在解释」
  * 「加载中」这类时效性文字——累加语义下删不掉，替换语义下又白闪一次（`03` §2.3）。
  *
- * 第三行的链接**不是定义跳转**：`definitionUri` 由 `definitionUriOf` 拼出，就是
- * 「当前文档 + 当前行」，点了不会离开这一行。所以标签只能写「定位到本行」，不能写
- * 「定义在此」——那会让读者以为点它能到实现处（§74.40）。真定义要看 VS Code 的
- * 「转到定义」（F12），且需要 clangd；这一点用同一行的灰字提示补上，不再加第四行
- * （悬停框会变高）。
+ * 第三行有两种形态，互斥：
+ * - 手上有**已校验的真定义**（`definition` 非空）→ `[定义：path:line](uri#Lline)`，
+ *   这是 clangd 给过的位置，可以照实叫「定义」；
+ * - 否则 → `[定位到本行](definitionUri)`，`definitionUri` 由 `definitionUriOf` 拼出，
+ *   就是「当前文档 + 当前行」，点了不会离开这一行，所以**不能**叫它「定义在此」
+ *   （§74.40）。没有 clangd 时既不知道真定义在哪，就不给一个可能指错的链接。
+ *
+ * 两种形态都是**一行**：悬停框高度不因是否有定义而变。
  */
 export function symbolFactsMarkdown(
   name: string,
@@ -747,18 +764,26 @@ export function symbolFactsMarkdown(
    * 抽取符号（抽取在随后的内容请求里做），拿不到置信度。缺省即「未知」，按不提示处理
    * ——对没有任何依据的符号擅自加一句警告，会把正常的卡片也变成警告。
    *
-   * 当前接线状态：真实取值只能来自**已有抽取结果的复用**（同一符号的第二次悬停、或把
-   * 摘要缓存喂回来时）。`src/vscode/hover.ts` 尚未把 `confidence` 传进来（该文件的改动
-   * 不在本轮范围），所以生产里这个参数目前恒为缺省 null，行为与改造前逐字节相同。
-   * 内容块那条路径（`contentViewModel` → `renderHoverModel`）已完整接通，是当前 `low`
-   * 真正能被用户看到的路径。
+   * 当前接线状态：真实取值来自**已有抽取结果的复用**——`src/vscode/hover.ts` 用
+   * `confidenceFromMemory` 从共享镜像取同一符号的 `HoverCached.confidence`，取不到才
+   * 是缺省。内容块那条路径（`contentViewModel` → `renderHoverModel`）一直是完整接通的。
    */
   confidence: 'high' | 'low' | null = null,
+  /**
+   * clangd 校验过的真定义位置，可选（`HoverCached.definition`）。
+   *
+   * 与 `confidence` 同源：符号块同步返回时还没有这次悬停的探测结果，能拿到它只有
+   * 「同一符号已有抽取结果」这一条路（`hover.ts` 从共享镜像取）。缺省 / `null` 时
+   * 第三行退回「定位到本行」，行为与改造前逐字节相同。
+   */
+  definition: { path: string; line: number; uri: string } | null = null,
 ): string[] {
   const lines = [
     `**AI 解释** · \`${name}\``,
     symbolSubtitle(relPath, line, kindLabel),
-    `[定位到本行](${definitionUri}) · 转到定义请按 F12（需 clangd）`,
+    definition === null
+      ? `[定位到本行](${definitionUri})`
+      : definitionMarkdown(definition),
   ];
   // 提示行放在三行之后再追加，不改动前三行的内容：既有用例逐字断言了这三行，`high`
   // 或未知时必须一字不多。文案复用渲染层的常量，符号块与内容块的说法不会漂移。
@@ -819,6 +844,10 @@ export function contentViewModel(
     // 置信度随镜像一起带进渲染模型：这是 `low` 真正能到读者眼前的唯一入口（符号块在
     // 抽取前返回、拿不到它）。缺省即未知，`renderContentBlock` 会按 `high` 处理、不提示。
     ...(content.confidence !== undefined ? { confidence: content.confidence } : {}),
+    // 签名与定义位置随镜像一起进渲染模型：内容块的顺序是「L0 → 签名 → 真定义」。
+    // 用条件展开而不是写 `undefined`，让「镜像里没有」不在 vm 上留下键（深比较不会凭空多字段）。
+    ...(content.signature !== undefined ? { signature: content.signature } : {}),
+    ...(content.definition !== undefined ? { definition: content.definition } : {}),
     // 只在镜像里真的有术语时才带出去：缺省即「没有可标注的术语」，不塞空数组——
     // 空数组会让渲染层多走一遍 `termFootnotes`，也让「没有」与「有但被裁光」分不清。
     ...(content.terms !== undefined ? { terms: content.terms } : {}),
@@ -857,7 +886,9 @@ export function offlineViewModel(
       : reason === 'auth-error'
         ? 'AI 连接鉴权失败，请检查 Key 或令牌。'
         : hasCached ? 'AI 服务暂时不可用，正在显示上次生成的讲解。' : '本次未能生成讲解。可以重试。';
-  // 有缓存时连同它的 kind / signature 一起带给面板：这两项与内容同源，一起带才自洽。
+  // 有缓存时连同它的 kind / signature / confidence 一起带给面板：这些与内容同源，一起带才自洽。
+  // `confidence` 尤其不能漏：离线卡展示的是缓存内容，缓存里标了 `low` 就必须照样提示
+  // 「符号位置可能识别有误」——换一种卡片形态不该让警告消失。
   const extra = hasCached ? { kind: cached.kind, signature: cached.signature } : {};
   return sanitizeCachedFields({
     title: ref.word ?? '',
@@ -873,8 +904,11 @@ export function offlineViewModel(
         : [...SET_TOKEN_LINKS, ...(hasCached ? contentLinks(ref, extra) : localCallLinks(ref))],
     truncated: false,
     kind: 'offline',
-    // 与 kind / signature 同一口径：有缓存内容就带上它的术语，没有缓存就不带。
+    // 与 kind / signature 同一口径：有缓存内容就带上它的术语与置信度，没有缓存就不带。
     ...(hasCached && cached.terms !== undefined ? { terms: cached.terms } : {}),
+    ...(hasCached && cached.confidence !== undefined ? { confidence: cached.confidence } : {}),
+    // 真定义与网关无关：离线时「至少能跳到实现看一眼」比平时更需要，缓存里有就带上。
+    ...(hasCached && cached.definition !== undefined ? { definition: cached.definition } : {}),
   });
 }
 
@@ -897,6 +931,7 @@ export function budgetViewModel(
 ): HoverViewModel {
   const notice = budgetBlockedMessage(verdict);
   const hasCached = cached !== null && cached.l0 !== null;
+  // 与 `offlineViewModel` 同一口径：内容与它的符号级事实（kind / signature / confidence）一起带。
   const extra = hasCached ? { kind: cached.kind, signature: cached.signature } : {};
   return sanitizeCachedFields({
     title: ref.word ?? '',
@@ -907,8 +942,11 @@ export function budgetViewModel(
     links: [...BUDGET_LINKS, ...(hasCached ? contentLinks(ref, extra) : [])],
     truncated: false,
     kind: 'offline',
-    // 同 `offlineViewModel`：只有真的展示缓存内容时才带上它的术语。
+    // 同 `offlineViewModel`：只有真的展示缓存内容时才带上它的术语与置信度。
     ...(hasCached && cached.terms !== undefined ? { terms: cached.terms } : {}),
+    ...(hasCached && cached.confidence !== undefined ? { confidence: cached.confidence } : {}),
+    // 同 `offlineViewModel`：真定义不受额度影响，缓存里有就带出去。
+    ...(hasCached && cached.definition !== undefined ? { definition: cached.definition } : {}),
   });
 }
 
@@ -1132,17 +1170,30 @@ export async function resolveContentHover(
             // prev（用户看到的就是它），退化到 L1 这次的。
             const kind = prev?.kind ?? l1Content.kind;
             const signature = prev?.signature ?? l1Content.signature;
+            // 定义位置同 `kind` / `signature`：L0 已探测到的那份优先（符号块可能已经
+            // 用它画过「定义」链接），L1 没探测到时沿用 prev，不能在这里被冲掉。
+            const definition = prev?.definition ?? l1Content.definition;
             // `terms` 与 `kindLabel` 同一理由：prev 的那份已经被渲染、用户已经看过，
             // 换成 L1 这次的会让同一符号的术语脚注在两次悬停之间跳变。只有 prev 完全
             // 没带术语（L0 超时、或该层本来就没有术语）时才用 L1 这次的。
             const terms = prev?.terms ?? l1Content.terms;
+            // `confidence` 与 `kind` 同一口径：prev 的那份已经被渲染过（用户看到的就是
+            // 它），退化到 L1 这次的。早先只靠 `...prev` 展开保留——prev 没有时 L1 本次
+            // 算出的 low 会被直接丢掉，第二次悬停的警告反而消失。
+            const confidence = prev?.confidence ?? l1Content.confidence;
+            // 基线整段取 `prev`，再按上面的优先级覆盖：新增的符号级字段不必在这里逐项
+            // 再列一遍（早先从零构造对象字面量，漏抄的 `confidence` 让「第一次悬停有低
+            // 置信度警告、第二次命中缓存就没了」）。
             deps.memory.set(key, {
+              ...(prev ?? {}),
               l0: prev?.l0 ?? content.l0,
               l1: l1Content.l1,
               ...(kindLabel !== undefined ? { kindLabel } : {}),
               ...(kind !== undefined ? { kind } : {}),
               ...(signature !== undefined ? { signature } : {}),
+              ...(definition !== undefined ? { definition } : {}),
               ...(terms !== undefined ? { terms } : {}),
+              ...(confidence !== undefined ? { confidence } : {}),
             });
           },
           (err: unknown) => {
