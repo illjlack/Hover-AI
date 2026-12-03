@@ -205,6 +205,43 @@ export function isShortQuery(query: string): boolean {
   return query.length <= SHORT_QUERY_MAX_CHARS && !/\s/u.test(query);
 }
 
+type WorkspaceLocation = ReturnType<typeof workspaceLocation>;
+type CandidateFile = Pick<FuzzyCandidate, 'path' | 'workspacePath'> & {
+  fsPath: string;
+  sameFile: boolean;
+  sharedDirectoryDepth: number;
+};
+type DescribeFile = (uri: vscode.Uri, location: WorkspaceLocation) => CandidateFile;
+
+function describeFilesFrom(activeUri: vscode.Uri, active: WorkspaceLocation): DescribeFile {
+  const directories = active?.relative.split('/').slice(0, -1) ?? [];
+  const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+  return (uri, location) => {
+    const relative = location?.relative ?? path.basename(uri.fsPath);
+    const sameRoot = active !== undefined && active.folder.uri.fsPath === location?.folder.uri.fsPath;
+    let depth = active !== undefined && !sameRoot ? -1 : 0;
+    if (sameRoot) {
+      const parts = relative.split('/');
+      while (depth < directories.length && depth < parts.length - 1 && directories[depth] === parts[depth]) depth++;
+    }
+    // 文件夹可以同名。序号沿用 VS Code 的工作区顺序，路径仍可独立打开。
+    const workspacePath = multiRoot && location !== undefined
+      ? `[${location.folder.index + 1}] ${location.folder.name}/${relative}`
+      : undefined;
+    return {
+      path: relative,
+      fsPath: uri.fsPath,
+      workspacePath,
+      sameFile: uri.fsPath === activeUri.fsPath || (sameRoot && relative === active?.relative),
+      sharedDirectoryDepth: depth,
+    };
+  };
+}
+
+function lineKey(file: Pick<FuzzyCandidate, 'workspacePath' | 'path'>, line: number): string {
+  return `${file.workspacePath ?? file.path}:${line}`;
+}
+
 interface PoolCandidate {
   candidate: FuzzyCandidate;
   sameFile: boolean;
@@ -216,34 +253,30 @@ interface PoolCandidate {
 function pushScanResults(
   pool: Map<string, PoolCandidate>,
   defs: readonly ScannedDefinition[],
-  relativePath: string,
-  fsPath: string,
-  sameFile: boolean,
+  file: CandidateFile,
   query: string,
   minScore: number,
 ): void {
   for (const def of defs) {
+    const key = lineKey(file, def.line);
     const candidate: FuzzyCandidate = {
-      id: `${relativePath}:${def.line}:${def.column}`,
+      ...file,
+      id: `${key}:${def.column}`,
       name: def.name,
       kind: def.kind,
-      path: relativePath,
       line: def.line,
       column: def.column,
       signature: def.signature,
-      sameFile,
-      fsPath,
     };
     if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
-    const key = `${candidate.path}:${candidate.line}`;
     const existing = pool.get(key);
     if (existing !== undefined) {
       // 同 path:line 已有条目时保留先来的（符号 provider 的种类更可信），
       // 但补上同文件标记。
-      if (sameFile) existing.sameFile = true;
+      if (file.sameFile) existing.sameFile = true;
       continue;
     }
-    pool.set(key, { candidate, sameFile });
+    pool.set(key, { candidate, sameFile: file.sameFile });
   }
 }
 
@@ -251,7 +284,7 @@ function pushScanResults(
 function compactPool(pool: Map<string, PoolCandidate>, query: string, limit: number): void {
   if (pool.size <= limit * 4) return;
   const ranked = rankCandidates([...pool.values()].map((entry) => entry.candidate), query, limit);
-  const keep = new Set(ranked.map((candidate) => `${candidate.path}:${candidate.line}`));
+  const keep = new Set(ranked.map((candidate) => lineKey(candidate, candidate.line)));
   for (const key of [...pool.keys()]) {
     if (!keep.has(key)) pool.delete(key);
   }
@@ -319,7 +352,7 @@ async function pushDefinitionResults(
   pool: Map<string, PoolCandidate>,
   document: vscode.TextDocument,
   selection: vscode.Selection,
-  currentPath: string,
+  describeFile: DescribeFile,
   signal: AbortSignal,
 ): Promise<boolean> {
   // 限定名的各段是不同的语义目标。选中完整名字时取末段，空选区时取光标所在段。
@@ -361,12 +394,13 @@ async function pushDefinitionResults(
     const target = location.range ?? location.targetSelectionRange ?? location.targetRange;
     if (uri === undefined || target === undefined) continue;
     if (uri.scheme !== 'file') continue;
-    const relPath = workspaceLocation(uri)?.relative;
-    if (relPath === undefined || !isCandidatePath(relPath)) continue;
+    const locationInfo = workspaceLocation(uri);
+    if (locationInfo === undefined || !isCandidatePath(locationInfo.relative)) continue;
+    const file = describeFile(uri, locationInfo);
 
     const line = target.start.line + 1;
     const column = target.start.character + 1;
-    const key = `${relPath}:${line}`;
+    const key = lineKey(file, line);
     if (pool.has(key)) {
       // 正则扫描/符号 provider 已经收录了同一个位置：把那条标成权威，保留它的签名。
       const existing = pool.get(key);
@@ -387,19 +421,17 @@ async function pushDefinitionResults(
     }
     pool.set(key, {
       candidate: {
-        id: `${relPath}:${line}:${column}`,
+        ...file,
+        id: `${key}:${column}`,
         name: word,
         kind: 'symbol',
-        path: relPath,
         line,
         column,
         endColumn: target.end?.line === target.start.line ? target.end.character + 1 : undefined,
         signature,
-        sameFile: relPath === currentPath,
-        fsPath: uri.fsPath,
         pinned: true,
       },
-      sameFile: relPath === currentPath,
+      sameFile: file.sameFile,
     });
     added = true;
   }
@@ -430,7 +462,7 @@ function pushIndexResults(
   indexes: readonly TagIndex[],
   query: string,
   short: boolean,
-  currentPath: string,
+  describeFile: DescribeFile,
   minScore: number,
 ): void {
   // 短查询也要补限定名的后缀：光标停在 `RSMainThread::CheckAndUpdateTransactionIndex`
@@ -463,23 +495,22 @@ function pushIndexResults(
         // 相对路径的索引（`.reading-index`）在 `createTagIndex` 里已经折成绝对路径。
         if (!path.isAbsolute(entry.file)) continue;
         const uri = vscode.Uri.file(entry.file);
-        const relPath = workspaceLocation(uri)?.relative;
-        if (relPath === undefined || !isCandidatePath(relPath)) continue;
+        const location = workspaceLocation(uri);
+        if (location === undefined || !isCandidatePath(location.relative)) continue;
+        const file = describeFile(uri, location);
         if (entry.line <= 0) continue;
+        const key = lineKey(file, entry.line);
         const candidate: FuzzyCandidate = {
-          id: `${relPath}:${entry.line}:1`,
+          ...file,
+          id: `${key}:1`,
           name: entry.name,
-          kind: ctagsKindName(entry.kind, relPath),
-          path: relPath,
+          kind: ctagsKindName(entry.kind, file.path),
           line: entry.line,
           column: 1,
           signature: entry.scope === null || entry.name.includes('::') ? entry.name : `${entry.scope}::${entry.name}`,
-          sameFile: relPath === currentPath,
-          fsPath: entry.file,
           fromTagIndex: true,
         };
         if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
-        const key = `${candidate.path}:${candidate.line}`;
         if (!pool.has(key)) pool.set(key, { candidate, sameFile: candidate.sameFile === true });
         taken += 1;
       }
@@ -514,7 +545,9 @@ export async function collectCandidates(
   if (query === '') return [];
   const short = isShortQuery(query);
   const minScore = short ? Number.EPSILON : 0;
-  const currentPath = workspaceRelativePath(document.uri);
+  const active = workspaceLocation(document.uri);
+  const describeFile = describeFilesFrom(document.uri, active);
+  const current = describeFile(document.uri, active);
 
   const pool = new Map<string, PoolCandidate>();
   // 光标处的定义：唯一一条不按名字匹配的候选，**先**放进池并标 `pinned`。
@@ -522,15 +555,13 @@ export async function collectCandidates(
   // 放在最前面不只是为了排序：下面的 `minScore` 只作用于扫描/符号 provider 收进来的
   // 候选，而这一条是在过滤之前入库的，所以哪怕中文查询给所有符号都打 0 分，它也不会
   // 被短查询的过滤规则误删。`rankCandidates` 再把 `pinned` 提到最前。
-  await pushDefinitionResults(pool, document, selection, currentPath, signal);
+  await pushDefinitionResults(pool, document, selection, describeFile, signal);
   // 当前文档：直接使用已打开的内容，避免再读一次磁盘。
-  if (isCandidatePath(currentPath)) {
+  if (isCandidatePath(current.path)) {
     pushScanResults(
       pool,
-      scanDefinitions(document.getText(), currentPath),
-      currentPath,
-      document.uri.fsPath,
-      true,
+      scanDefinitions(document.getText(), current.path),
+      current,
       query,
       minScore,
     );
@@ -541,7 +572,7 @@ export async function collectCandidates(
   // 可用的按名字来源。
   const tagIndexes = options.tagIndex?.(document.uri) ?? [];
   if (tagIndexes.length > 0 && !signal.aborted) {
-    pushIndexResults(pool, tagIndexes, query, short, currentPath, minScore);
+    pushIndexResults(pool, tagIndexes, query, short, describeFile, minScore);
     compactPool(pool, query, cap);
   }
 
@@ -569,32 +600,30 @@ export async function collectCandidates(
       if (signal.aborted) break;
       if (pool.size >= cap * LONG_QUERY_POOL_FACTOR) break;
       const uri = symbol.location.uri;
-      const relPath = workspaceRelativePath(uri);
-      if (!isCandidatePath(relPath)) continue;
+      const file = describeFile(uri, workspaceLocation(uri));
+      if (!isCandidatePath(file.path)) continue;
       const line = symbol.location.range.start.line + 1;
       const column = symbol.location.range.start.character + 1;
+      const key = lineKey(file, line);
       const candidate: FuzzyCandidate = {
-        id: `${relPath}:${line}:${column}`,
+        ...file,
+        id: `${key}:${column}`,
         name: symbol.name,
         kind: symbolKindName(symbol.kind) ?? 'symbol',
-        path: relPath,
         line,
         column,
         signature: await symbolSignature(
           uri, line - 1, symbol.name, symbol.containerName ?? '', documents,
         ),
-        sameFile: relPath === currentPath,
-        fsPath: uri.fsPath,
       };
       if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
-      const key = `${candidate.path}:${candidate.line}`;
       if (!pool.has(key)) pool.set(key, { candidate, sameFile: candidate.sameFile === true });
     }
     compactPool(pool, query, cap);
   }
 
   // 文件扫描。只扫工作区文件夹里的文件；没有工作区时当前文档已经在池里。
-  if (workspaceFolderForUri(document.uri) !== undefined && !signal.aborted) {
+  if (active !== undefined && !signal.aborted) {
     let uris: vscode.Uri[] = [];
     try {
       uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_SCANNED_FILES);
@@ -608,14 +637,13 @@ export async function collectCandidates(
       if (signal.aborted) break;
       const batch = files.slice(start, start + FILE_SCAN_CONCURRENCY);
       const results = await Promise.all(batch.map(async (uri) => {
-        const relPath = workspaceRelativePath(uri);
-        if (!isCandidatePath(relPath)) return null;
+        const file = describeFile(uri, workspaceLocation(uri));
+        if (!isCandidatePath(file.path)) return null;
         try {
           const bytes = await vscode.workspace.fs.readFile(uri);
           if (bytes.byteLength > MAX_FILE_BYTES) return null;
           return {
-            relPath,
-            fsPath: uri.fsPath,
+            file,
             text: new TextDecoder().decode(bytes),
           };
         } catch {
@@ -627,10 +655,8 @@ export async function collectCandidates(
         if (result === null) continue;
         pushScanResults(
           pool,
-          scanDefinitions(result.text, result.relPath),
-          result.relPath,
-          result.fsPath,
-          result.relPath === currentPath,
+          scanDefinitions(result.text, result.file.path),
+          result.file,
           query,
           minScore,
         );
@@ -731,7 +757,7 @@ interface FuzzyPickItem extends vscode.QuickPickItem {
 function toPickItems(candidates: readonly FuzzyCandidate[]): FuzzyPickItem[] {
   return candidates.map((candidate) => ({
     label: candidate.name,
-    description: `${candidate.pinned === true ? '$(symbol-method) 当前光标处 · ' : ''}${candidate.path}:${candidate.line}`,
+    description: `${candidate.pinned === true ? '$(symbol-method) 当前光标处 · ' : ''}${lineKey(candidate, candidate.line)}`,
     detail: candidate.signature,
     candidate,
   }));

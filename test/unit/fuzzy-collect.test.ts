@@ -75,6 +75,9 @@ export const TextEditorRevealType = { InCenter: 2 };
 export const workspace = {
   get workspaceFolders() { return host().workspaceFolders; },
   getWorkspaceFolder(uri) {
+    if (host().workspaceFolders?.length > 1) {
+      return host().workspaceFolders.find((item) => uri.fsPath.startsWith(item.uri.fsPath + '/'));
+    }
     const folder = host().folder;
     if (folder === undefined) return undefined;
     const root = folder.uri && folder.uri.fsPath ? String(folder.uri.fsPath) : '';
@@ -796,4 +799,63 @@ test('stripStringsAndComments：字符串与行注释里的名字不算命中', 
     true,
     '转义引号不应把后面的代码吞掉',
   );
+});
+
+test('同名同分的跨文件定义优先选择调用方所在源码树，两份实现都可选', async () => {
+  const { collectCandidates } = await fuzzyPromise;
+  const dirs = ['source/render/core', 'tmp/experiment/source/render/core'];
+  const targets = dirs.map((dir) => '/ws/' + dir + '/target.cpp');
+  resetState({
+    files: targets.map(uriOf),
+    fileContents: Object.fromEntries(targets.map((file) => [file, cppSource(['DrawFrame'])])),
+  });
+  for (const [index, dir] of dirs.entries()) {
+    const doc = fakeDocument('/ws/' + dir + '/caller.cpp', 'DrawFrame();', 'DrawFrame');
+    const hits = await collectCandidates(doc as never, fakeSelection(false) as never);
+    assert.deepEqual(hits.map((hit) => hit.fsPath), [targets[index], targets[1 - index]]);
+  }
+});
+
+test('多根工作区中的同名文件同一行保留两个目标，公用目录只在活动根内计算', async () => {
+  const { collectCandidates } = await fuzzyPromise;
+  const roots = ['/one/project', '/two/project'];
+  const folders = roots.map((root, index) => ({ index, name: 'project', uri: { fsPath: root } }));
+  const targets = roots.map((root) => root + '/render/core/target.cpp');
+  resetState({
+    workspaceFolders: folders,
+    files: targets.map(uriOf),
+    fileContents: Object.fromEntries(targets.map((file) => [file, cppSource(['DrawFrame'])])),
+  });
+  for (const [index, root] of roots.entries()) {
+    const doc = fakeDocument(root + '/render/core/caller.cpp', 'DrawFrame();', 'DrawFrame');
+    const hits = await collectCandidates(doc as never, fakeSelection(false) as never);
+    assert.deepEqual(hits.map((hit) => hit.fsPath), [targets[index], targets[1 - index]]);
+    assert.deepEqual(hits.map((hit) => hit.sharedDirectoryDepth), [2, -1]);
+    assert.equal(new Set(hits.map((hit) => hit.id)).size, 2);
+  }
+});
+
+test('跨工作区根的平局：调用与本根定义不共享子目录时，仍应优先本根', async () => {
+  const { collectCandidates } = await fuzzyPromise;
+  const roots = ['/one/project', '/two/project'];
+  const targets = roots.map((root) => root + '/include/target.cpp');
+  const state = resetState({
+    workspaceFolders: roots.map((root, index) => ({ index, name: 'project', uri: { fsPath: root } })),
+    files: targets.map(uriOf),
+    fileContents: Object.fromEntries(targets.map((file) => [file, cppSource(['DrawFrame'])])),
+  });
+  for (const caller of ['caller.cpp', 'src/caller.cpp']) {
+    for (const [index, root] of roots.entries()) {
+      const doc = fakeDocument(root + '/' + caller, 'DrawFrame();', 'DrawFrame');
+      const hits = await collectCandidates(doc as never, fakeSelection(false) as never);
+      assert.deepEqual(hits.map((hit) => hit.fsPath), [targets[index], targets[1 - index]], doc.uri.fsPath);
+    }
+  }
+  const symbol = (file: string) => ({
+    name: 'DrawFrame', kind: 11, location: { uri: uriOf(file), range: { start: { line: 0, character: 4 } } },
+  });
+  const outside = fakeDocument('/outside/caller.cpp', 'DrawFrame();', 'DrawFrame');
+  state.symbols.DrawFrame = targets.map(symbol).reverse();
+  const hits = await collectCandidates(outside as never, fakeSelection(false) as never);
+  assert.deepEqual(hits.map((hit) => hit.fsPath), [...targets].reverse(), '活动文件在根外时保留原顺序');
 });

@@ -274,27 +274,42 @@ test('`.ets` + parse 返回 null：没有 struct 时文本层取不到符号，�
   assert.equal(ctx, null, '文本层取不到具名符号时必须返回 null，不能用最近的名字顶上');
 });
 
-/**
- * 已知缺陷登记（**不是本次接线引入的**，行为来自 `arkts.ts` 早已实现并写进注释的
- * 归属策略，见 `arkts.ts` 第 720–727 行「悬停在装饰器行应返回这个 struct」）。
- *
- * 现象：光标停在 `@Entry` / `@Component` 这些**装饰器行**上时，`extractSymbol` 返回
- * 的是下一行 `struct A`，而不是 null。AST 路径同样如此（`@Entry class Foo` 的第 1、2
- * 行都返回 `Foo`），并且 `test/unit/parse/arkts.test.ts` 第 610 行已经把这个行为
- * **固定成了期望**（`atDecorator?.name === 'fancy'`）。
- *
- * 为什么标 `todo` 而不是直接断言：`04 §7.7 第 1 条`「宁可 null 不要猜」与「装饰器属于
- * 被装饰的符号」是两条都成立但在此处冲突的设计意图，取舍不在本次接线范围（`arkts.ts`
- * 原有 41 条测试依赖该行为，改它要单独一单）。所以这里既不断言它为正确（会锁死一个
- * 可能有争议的行为），也不断言它为错误（会让套件变红、掩盖真正要守的分派）。
- */
-test.todo('待定：装饰器行（@Entry / @Component）应返回被装饰的 struct 还是 null', () => {
-  // 现状（实测）：`extractSymbol(STRUCT_SOURCE, 'pages/Counter.ets', 4, …)` → name = 'Counter'。
-  const ctx = extractSymbol(STRUCT_SOURCE, 'pages/Counter.ets', 4, {
-    detail: 'brief',
-    syntax: NULL_SYNTAX,
-  });
-  assert.equal(ctx, null, '待裁定：见本用例的说明');
+test('组件装饰器归属具名 struct，空白与注释不改变归属或声明签名', () => {
+  const source = ['@Entry', '// component', '', '@Component', 'struct Counter {', '}'].join('\n');
+  for (const parser of [syntax, NULL_SYNTAX]) {
+    for (const line of [1, 4, 5]) {
+      const ctx = extractSymbol(source, 'pages/Counter.ets', line, { detail: 'brief', syntax: parser });
+      assert.equal(ctx?.name, 'Counter');
+      assert.equal(ctx?.kind, 'struct');
+      assert.equal(ctx?.signature, 'struct Counter {');
+    }
+  }
+});
+
+test('具名导出与默认导出组件可从装饰器、声明和 build 方法定位', () => {
+  for (const declaration of ['export struct NavigationBar', 'export default struct NavigationBar']) {
+    const source = ['@Component', declaration + ' {', '  build() {', '    Column() {}', '  }', '}'].join('\n');
+    for (const parser of [syntax, NULL_SYNTAX]) {
+      for (const line of [1, 2]) {
+        const ctx = extractSymbol(source, 'NavigationBar.ets', line, { detail: 'brief', syntax: parser });
+        assert.equal(ctx?.name, 'NavigationBar');
+        assert.equal(ctx?.kind, 'struct');
+        assert.equal(ctx?.signature, declaration + ' {');
+      }
+      const member = extractSymbol(source, 'NavigationBar.ets', 3, { detail: 'brief', syntax: parser });
+      assert.equal(member?.name, 'build');
+      assert.equal(member?.enclosingContext, 'NavigationBar');
+    }
+  }
+});
+
+test('缺少明确被装饰的声明时不借用下一个具名符号', () => {
+  for (const source of ['???\nfunction unrelated() {}', '@Entry\nconst separate = 1;\nstruct Other {}',
+    '@Entry\n"separate"\nstruct Other {}', '@Component']) {
+    for (const parser of [syntax, NULL_SYNTAX]) {
+      assert.equal(extractSymbol(source, 'pages/Counter.ets', 1, { detail: 'brief', syntax: parser }), null);
+    }
+  }
 });
 
 // ===========================================================================
