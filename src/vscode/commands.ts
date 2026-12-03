@@ -29,6 +29,7 @@ import { GatewayError } from '../core/llm/errors.ts';
 import type { Logger } from '../core/log.ts';
 import { layerStateForUnsupported, panelSymbolOfRef } from '../core/panel-model.ts';
 import type { PanelSymbol } from '../core/panel-model.ts';
+import type { TrailFrom } from '../core/project/types.ts';
 import { buildAnchor, documentRevisionOf, findOpenDocument, panelSymbolOf, relativePathOf, WORD_PATTERN } from './adapters.ts';
 import type { AnchorInDocument } from './adapters.ts';
 import { isCpp } from './code-analysis.ts';
@@ -137,6 +138,13 @@ export interface CommandDeps {
 
   /** 打开面板展示当前符号（`openPanel`，只看不抢焦点）。 */
   openPanel?: (symbol: PanelSymbol) => Promise<void> | void;
+  /**
+   * 在编辑器区（`ViewColumn.Beside`）打开讲解（`openEditorPanel`）。
+   *
+   * 与 `openPanel` 同一套「从悬停链接 / 光标取符号」的入口，差别只在承载区域：
+   * 编辑器面板顶部有 L1/L2/L3 分级条，打开时只请求 L0/L1（不预请求 L2/L3）。
+   */
+  openEditorPanel?: (symbol: PanelSymbol) => Promise<void> | void;
   /** 深入解释 L2（`explainDeeper`）。 */
   explainDeeper?: (symbol: PanelSymbol) => Promise<void> | void;
   /** 查看调用关系 L3（`showRelations`）。 */
@@ -145,10 +153,34 @@ export interface CommandDeps {
   askAbout?: (symbol: PanelSymbol) => Promise<void> | void;
   /** 清空当前符号的对话（`clearChat`）。不需要符号：清的是面板「当前」会话。 */
   clearPanelChat?: () => Promise<void> | void;
+  /**
+   * 记一步阅读路径（`core/project/trail.ts`）。
+   *
+   * 由 `extension.ts` 注入——阅读路径是扩展级的、跨面板状态，命令层不持有它。
+   * 未注入即「没有阅读路径」：追问 prompt 与引入这一项之前逐字节相同。
+   *
+   * `from` 说明用户是**怎么**来到这个符号的，决定路径里那一步的说明文字。只有命令层
+   * 知道这件事：同一个 `openPanel` 钩子既服务「悬停卡片点进来」也服务「命令面板 +
+   * 光标」，两者对读者是不同的入口，而钩子本身分不清。
+   */
+  recordTrail?: (symbol: PanelSymbol, from: TrailFrom) => void;
+
+  /**
+   * 模糊跳转（`gotoFuzzy`）的完整实现。由 `extension.ts` 装配——只有它持有令牌
+   * 读取器、配额护栏与 LLM 客户端工厂；命令层只负责「有没有接上」的反馈。
+   * 未注入时降级为状态栏一句人话，绝不静默。
+   */
+  gotoFuzzy?: () => Promise<void>;
+
+  /**
+   * 「问项目」的完整实现。与 `gotoFuzzy` 同一装配口径：令牌、配额、LLM 客户端
+   * 与项目地图服务都只有 `extension.ts` 拿得到。命令层只负责「有没有接上」。
+   */
+  askProject?: () => Promise<void>;
 }
 
-/** 里程碑标签。M6b 是笔记功能所在的分段（06 §3.3）。 */
-type Milestone = 'M3' | 'M4' | 'M5' | 'M6b';
+/** 里程碑标签。M6b 是笔记功能所在的分段（06 §3.3）；M7 是模糊跳转。 */
+type Milestone = 'M3' | 'M4' | 'M5' | 'M6b' | 'M7';
 
 /** M3 已实装（本轮到骨架）的命令工厂：拿到依赖，返回真正的处理函数。 */
 type CommandFactory = (deps: CommandDeps) => CommandHandler;
@@ -163,16 +195,17 @@ interface CommandBase {
  * 命令规格。用可辨识联合而不是 `handler?` 可选字段：
  * M3 的 5 条**必须有** `factory`（漏写在 `tsc` 阶段就红）；M4/M6b **不许有**。
  *
- * M5 的 `factory` 现在是**必填**：6 条 M5 命令全部实装（5 条面板命令 + `diagnose`）。
+ * M5 的 `factory` 现在是**必填**：7 条 M5 命令全部实装（6 条面板命令 + `diagnose`）。
  * 之前它是可选的，唯一理由是 `diagnose` 还没有实现；`diagnose` 落地后继续留着可选，
  * 就等于给下一条「忘了写 factory」的 M5 命令留了一个静默退回桩的口子——
  * 那种漏写不会编译报错，只会在用户点下去时弹「将在 M5 提供」。
- * 「6 条 M5 命令确实各有一个 factory」由 `M5_HANDLERS` 的
+ * 「7 条 M5 命令确实各有一个 factory」由 `M5_HANDLERS` 的
  * `Record<M5CommandId, …>` 在编译期保证。
  */
 type CommandSpec =
   | (CommandBase & { milestone: 'M3'; factory: CommandFactory })
   | (CommandBase & { milestone: 'M5'; factory: CommandFactory })
+  | (CommandBase & { milestone: 'M7'; factory: CommandFactory })
   | (CommandBase & { milestone: 'M4' | 'M6b' });
 
 /**
@@ -770,11 +803,12 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
 };
 
 /**
- * M5 的命令 id（6 条：5 条面板命令 + `diagnose`）。与 M3 一样写成联合类型：
+ * M5 的命令 id（7 条：6 条面板命令 + `diagnose`）。与 M3 一样写成联合类型：
  * 漏写一条 `tsc` 直接报错。
  */
 type M5CommandId =
   | 'hoverAi.openPanel'
+  | 'hoverAi.openEditorPanel'
   | 'hoverAi.explainDeeper'
   | 'hoverAi.showRelations'
   | 'hoverAi.askAbout'
@@ -813,7 +847,7 @@ function panelSymbolFromLink(link: HoverLinkSymbol): PanelSymbol | null {
 }
 
 /**
- * M5 的 5 条面板命令体。
+ * M5 的 6 条面板命令体。
  *
  * 共同流程：优先取悬停链接携带的符号（`args` 非空且合法）；没有则
  * `cursorAnchorDetailed()` 读当前光标——命令面板触发走的就是这条退路。取到符号后调
@@ -826,7 +860,7 @@ function panelSymbolFromLink(link: HoverLinkSymbol): PanelSymbol | null {
  */
 function m5Handler(
   deps: CommandDeps,
-  hook: keyof Pick<CommandDeps, 'openPanel' | 'explainDeeper' | 'showRelations' | 'askAbout'>,
+  hook: keyof Pick<CommandDeps, 'openPanel' | 'openEditorPanel' | 'explainDeeper' | 'showRelations' | 'askAbout'>,
   noSymbolMessage: string,
 ): CommandHandler {
   /**
@@ -849,6 +883,16 @@ function m5Handler(
     deps.statusBar.set('offline', unsupported.message);
     return true;
   };
+
+  /**
+   * 这一条命令对应「怎么来到这个符号」。只影响阅读路径里那一步的说明文字。
+   *
+   * - `explainDeeper` / `showRelations` / `askAbout` 都是**从当前符号继续**，不是
+   *   跳到新位置，所以不记路径——记了会让路径里出现同一个符号的重复步（`pushTrail`
+   *   虽会去重，但「再点一次深入解释」不该被算作一次移动）。
+   * - 悬停链接与光标两种来源对 `openPanel` 来说是同一个动作（打开讲解），都记 `panel`。
+   */
+  const trailFrom: TrailFrom | null = hook === 'openPanel' || hook === 'openEditorPanel' ? 'panel' : null;
 
   return async (...args: unknown[]) => {
     if (deps[hook] === undefined) {
@@ -873,6 +917,7 @@ function m5Handler(
         name: symbol.name,
         source: 'hover-link',
       });
+      if (trailFrom !== null) deps.recordTrail?.(symbol, trailFrom);
       await deps[hook]?.(symbol);
       return;
     }
@@ -891,12 +936,14 @@ function m5Handler(
       name: resolved.symbol.name,
       source: 'cursor',
     });
+    if (trailFrom !== null) deps.recordTrail?.(resolved.symbol, trailFrom);
     await deps[hook]?.(resolved.symbol);
   };
 }
 
 const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHandler>> = {
   'hoverAi.openPanel': (deps) => m5Handler(deps, 'openPanel', '光标处没有可展示的符号'),
+  'hoverAi.openEditorPanel': (deps) => m5Handler(deps, 'openEditorPanel', '光标处没有可展示的符号'),
   'hoverAi.explainDeeper': (deps) => m5Handler(deps, 'explainDeeper', '光标处没有可深入解释的符号'),
   'hoverAi.showRelations': (deps) => m5Handler(deps, 'showRelations', '光标处没有可查看关系的符号'),
   'hoverAi.askAbout': (deps) => m5Handler(deps, 'askAbout', '光标处没有可提问的符号'),
@@ -933,6 +980,38 @@ const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHa
 };
 
 /**
+ * M7 的命令 id。目前只有模糊跳转一条；写成联合类型是为了与 M3/M5 同一口径：
+ * 漏写一条时由 `Record` 在编译期报错。
+ */
+type M7CommandId = 'hoverAi.gotoFuzzy' | 'hoverAi.askProject';
+
+/**
+ * M7 的命令体。模糊跳转的全部逻辑在 `vscode/fuzzy.ts`，问项目的在
+ * `vscode/project-map.ts`；`extension.ts` 负责装配依赖（令牌、配额、LLM 客户端、
+ * 项目地图服务）；命令层只做「钩子有没有接上」的反馈。
+ */
+const M7_HANDLERS: Readonly<Record<M7CommandId, (deps: CommandDeps) => CommandHandler>> = {
+  'hoverAi.gotoFuzzy': (deps) => async () => {
+    if (deps.gotoFuzzy === undefined) {
+      deps.logger.warn('command.gotoFuzzy.no-hook', {});
+      deps.statusBar.set('offline', '模糊跳转尚未接入');
+      return;
+    }
+    deps.logger.info('command.gotoFuzzy', {});
+    await deps.gotoFuzzy();
+  },
+  'hoverAi.askProject': (deps) => async () => {
+    if (deps.askProject === undefined) {
+      deps.logger.warn('command.askProject.no-hook', {});
+      deps.statusBar.set('offline', '问项目尚未接入');
+      return;
+    }
+    deps.logger.info('command.askProject', {});
+    await deps.askProject();
+  },
+};
+
+/**
  * 命令清单，包括 03 §3.4 的原有命令和连接配置入口。
  * id 与 title 必须与 `package.json` 的 `contributes.commands` 逐字相同
  * （`test/unit/extension-manifest.test.ts` 锁的是 `package.json` 那一侧）。
@@ -942,6 +1021,7 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
   { id: 'hoverAi.explainSelection', title: '解释选中代码', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSelection'] },
   { id: 'hoverAi.explainSelectionHistory', title: '解释这次提交的改动', milestone: 'M3', factory: M3_HANDLERS['hoverAi.explainSelectionHistory'] },
   { id: 'hoverAi.openPanel', title: '打开讲解面板', milestone: 'M5', factory: M5_HANDLERS['hoverAi.openPanel'] },
+  { id: 'hoverAi.openEditorPanel', title: '在编辑器区打开讲解', milestone: 'M5', factory: M5_HANDLERS['hoverAi.openEditorPanel'] },
   { id: 'hoverAi.setToken', title: '设置网关令牌', milestone: 'M3', factory: M3_HANDLERS['hoverAi.setToken'] },
   { id: 'hoverAi.configureConnection', title: '配置 AI 连接', milestone: 'M3', factory: M3_HANDLERS['hoverAi.configureConnection'] },
   { id: 'hoverAi.selectOpenAiModel', title: '选择 OpenAI 模型', milestone: 'M3', factory: M3_HANDLERS['hoverAi.selectOpenAiModel'] },
@@ -960,6 +1040,8 @@ const COMMAND_SPECS: readonly CommandSpec[] = [
   { id: 'hoverAi.editNote', title: '编辑笔记', milestone: 'M6b' },
   { id: 'hoverAi.searchNotes', title: '搜索笔记', milestone: 'M6b' },
   { id: 'hoverAi.exportNotes', title: '导出笔记', milestone: 'M6b' },
+  { id: 'hoverAi.gotoFuzzy', title: '跳到相关定义…', milestone: 'M7', factory: M7_HANDLERS['hoverAi.gotoFuzzy'] },
+  { id: 'hoverAi.askProject', title: '问项目：从哪开始读', milestone: 'M7', factory: M7_HANDLERS['hoverAi.askProject'] },
 ];
 
 /**
@@ -975,7 +1057,7 @@ export function registerCommands(deps: CommandDeps): vscode.Disposable[] {
     // M3/M5 必有 factory；M4/M6b 一定没有——这个分叉由 `CommandSpec` 联合类型在
     // 编译期保证，所以这里不需要再判 `factory !== undefined`。
     const handler =
-      spec.milestone === 'M3' || spec.milestone === 'M5'
+      spec.milestone === 'M3' || spec.milestone === 'M5' || spec.milestone === 'M7'
         ? spec.factory(deps)
         : notYetAvailable(spec.title, spec.milestone);
     disposables.push(vscode.commands.registerCommand(spec.id, handler));

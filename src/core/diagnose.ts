@@ -115,6 +115,13 @@ export interface CodeindexDetail {
   tagsPath?: string;
   /** 命中索引的那一层相对工作区根向上跳了几层；0 = 工作区根本层。 */
   upLevels?: number;
+  /**
+   * 同时打开并参与查询的索引个数（缺省 = 不报告）。
+   *
+   * 多个索引是互补关系（`.reading-index/graphic` 只覆盖 graphic 子树，`all` 覆盖全仓），
+   * 只报第一个 `tagsPath` 会让人误以为只有一个在生效。大于 1 时报告里会写明个数。
+   */
+  indexCount?: number;
   /** 「文件在但打不开」的候选路径。 */
   openFailures?: readonly string[];
   /** 失败结论的有效期（毫秒）：过期后下一次悬停会重新探测。 */
@@ -233,10 +240,13 @@ function headlineOf(input: DiagnoseInput): string {
     return '可用但受限：网关可达，但符号索引未找到';
   }
 
-  // 9. clangd / compile_commands 不完整：只影响 VS Code 原生的跳转与类型提示，
-  //    hover-ai 卡片不受影响（签名是本地文本切片）。
+  // 9. clangd / compile_commands 不完整：调用关系（L3）与 L1 的「定义位置」都来自
+  //    语言服务，缺它时这两处会不完整；卡片其余部分（签名、正文）是本地文本切片，
+  //    仍然可用。结论句给的补救项必须真的缺：编译库在而扩展不在时让人「配
+  //    compile_commands.json」是错的引导（正是这类「照错的怎么办去改」要避免的事）。
   if (!env.clangdConfigured || !env.compileCommandsFound) {
-    return '可用但受限：网关可达，但 clangd 环境未配置完整';
+    const fix = !env.compileCommandsFound ? '建议配置 compile_commands.json' : '建议安装 clangd 扩展';
+    return `可用但受限：网关可达，但调用关系可能不完整，${fix}`;
   }
 
   // 10. 只剩设置被 clamp 的提醒：功能可用，但用户的配置没有按原值生效。
@@ -442,25 +452,61 @@ function languageLine(input: DiagnoseInput): DiagnoseLine {
  * 加载器只看工作区根这一层。现在加载器会向上找（最多 `MAX_UP_LEVELS` 层），
  * 诊断报告「在第几层命中」，用户就能自己判断是不是找错了子系统。
  */
+/** 「工作区根上 N 层的 X/（path）」这段定位文案；成功路径与 general 剖面共用。 */
+function describeLoaded(detail: CodeindexDetail): string {
+  // 目录名要按**实际命中的那个**写：`.reading-index/` 是另一套布局（分代存放、
+  // 相对路径），把它说成 `.codeindex/` 会让人去改错目录、也看不懂为什么里面
+  // 没有 `graphic.tags` 这个文件名。
+  const dirName =
+    detail.tagsPath !== undefined && detail.tagsPath.includes('/.reading-index/')
+      ? '.reading-index/'
+      : '.codeindex/';
+  const where =
+    detail.upLevels === undefined || detail.upLevels === 0
+      ? `工作区根的 ${dirName}`
+      : `工作区根上 ${detail.upLevels} 层的 ${dirName}`;
+  const file = detail.tagsPath === undefined ? '' : `（${detail.tagsPath}）`;
+  // 多个索引互补时写清个数；只说第一个 tagsPath 会让人以为只开了它。
+  const many =
+    detail.indexCount !== undefined && detail.indexCount > 1
+      ? `，共 ${detail.indexCount} 个索引互补`
+      : '';
+  return `已加载${where}${file}${many}`;
+}
+
 function indexLine(input: DiagnoseInput): DiagnoseLine {
+  const detail = input.env.codeindexDetail;
+  const profileHint = 'OpenHarmony 图形栈项目可在工作区设置 hoverAi.projectProfile 为 openharmony。';
+
   if (input.projectProfile === 'general') {
+    // 通用剖面下悬停与面板不读索引，但「跳到相关定义…」**照用** tags 索引
+    // （`gotoFuzzy` 的装配不看剖面）。所以不能整行藏掉：索引死没死是排障
+    // 必看的事实，只是要说明它在通用剖面里的用途仅限于跳转。
+    if (detail === undefined || !detail.attempted) {
+      return infoLine(
+        '项目背景',
+        '通用 C/C++，使用当前源码和本文件中的调用关系。',
+        profileHint,
+      );
+    }
+    if (detail.opened) {
+      return infoLine(
+        '符号索引',
+        `${describeLoaded(detail)}；通用剖面下只用于「跳到相关定义…」，悬停与面板不读索引`,
+        profileHint,
+      );
+    }
     return infoLine(
-      '项目背景',
-      '通用 C/C++，使用当前源码和本文件中的调用关系。',
-      'OpenHarmony 图形栈项目可在工作区设置 hoverAi.projectProfile 为 openharmony。',
+      '符号索引',
+      '未找到 tags 索引：只有「跳到相关定义…」少一个候选来源，悬停与面板不受影响',
+      profileHint,
     );
   }
-  const detail = input.env.codeindexDetail;
 
   if (input.env.codeindexTagsFound) {
     // 成功：有细节就说清命中哪一层。upLevels=0 是常规情形，不用额外解释。
     if (detail !== undefined && detail.opened) {
-      const where =
-        detail.upLevels === undefined || detail.upLevels === 0
-          ? '工作区根的 .codeindex/'
-          : `工作区根上 ${detail.upLevels} 层的 .codeindex/`;
-      const file = detail.tagsPath === undefined ? '' : `（${detail.tagsPath}）`;
-      return okLine('符号索引', `已加载${where}${file}：本地符号查询与索引过期对照可用`);
+      return okLine('符号索引', `${describeLoaded(detail)}：本地符号查询与索引过期对照可用`);
     }
     return okLine('符号索引', '.codeindex 已加载：本地符号查询与索引过期对照可用');
   }
@@ -509,8 +555,14 @@ function indexLine(input: DiagnoseInput): DiagnoseLine {
 }
 
 /**
- * clangd / compile_commands 行。它们只决定 **VS Code 原生**的跳转与类型提示，
- * 与 hover-ai 卡片无关（签名是本地文本切片，不用 clangd），所以措辞必须点名归属。
+ * clangd / compile_commands 行。
+ *
+ * 为什么这行必须点明归属：这两项**只**影响依赖语言服务的部分——L3 调用关系，以及
+ * L1 的「定义位置」。签名、正文、常量这类本地文本切片不受影响。此前这里写成
+ * 「hover-ai 卡片不依赖 clangd」，在补上定义查询之后已经不成立：没有 clangd 时
+ * 卡片会少一行「定义位置」。现在的措辞只说「调用关系与定义位置可能不完整」，
+ * 并给出补救办法，不声称任何没实际验证过的能力。
+ *
  * 缺哪一项、怎么补不一样，因此 detail 按组合写，action 把缺项各自的补法都给出。
  */
 function clangdLine(input: DiagnoseInput): DiagnoseLine {
@@ -519,7 +571,7 @@ function clangdLine(input: DiagnoseInput): DiagnoseLine {
   if (clangdConfigured && compileCommandsFound) {
     return okLine(
       'clangd 环境',
-      'clangd 已配置，compile_commands.json 已找到：VS Code 原生的悬停与 F12 可给出精确定义与类型；hover-ai 卡片不依赖 clangd',
+      'clangd 已配置，compile_commands.json 已找到：调用关系与「定义位置」来自语言服务，索引完成后可给出精确定义；签名与正文不依赖 clangd',
     );
   }
 
@@ -528,20 +580,20 @@ function clangdLine(input: DiagnoseInput): DiagnoseLine {
   if (!clangdConfigured) {
     missing.push('未检测到 clangd 配置');
     fixes.push(
-      '安装 clangd 扩展（llvm-vs-code-extensions.vscode-clangd），并确认它在 cpp 文件上能给出悬停与跳转（这是另一个扩展的能力，不影响 hover-ai 卡片内容）',
+      '安装 clangd 扩展（llvm-vs-code-extensions.vscode-clangd），并确认它在 cpp 文件上能给出悬停与跳转',
     );
   }
   if (!compileCommandsFound) {
     missing.push('未找到 compile_commands.json');
     fixes.push(
-      '生成 compile_commands.json（CMake 用 CMAKE_EXPORT_COMPILE_COMMANDS=ON，或用 Bear 等工具），并在 .clangd 的 CompilationDatabase 里指向它（供 clangd 使用，不影响 hover-ai 卡片）',
+      '生成 compile_commands.json（CMake 用 CMAKE_EXPORT_COMPILE_COMMANDS=ON，或用 Bear 等工具），并在 .clangd 的 CompilationDatabase 里指向它',
     );
   }
 
   return problemLine(
     'warn',
     'clangd 环境',
-    `${missing.join('；')}：hover-ai 的符号识别不依赖 clangd；缺它只影响 VS Code 原生的跳转与类型提示`,
+    `${missing.join('；')}：调用关系与部分符号的「定义位置」可能不完整；签名、正文与常量仍来自本地文本切片，不受影响`,
     fixes.join('；'),
   );
 }

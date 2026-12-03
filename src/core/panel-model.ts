@@ -18,6 +18,7 @@
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
 import type { CodeAnalysisKind, CodeAnalysisResult } from './code-analysis.ts';
+import type { ReadingGraph } from './project/types.ts';
 
 /* ------------------------------------------------------------------ */
 /* 一、数据结构（03 §4.2 / §4.3 / §4.4）                                */
@@ -134,8 +135,37 @@ function panelSubtitleOf(relPath: string, line: number, kind: string | undefined
   return noun === undefined ? `符号 · ${relPath}:${line}` : `${noun} · ${relPath}:${line}`;
 }
 
-/** 面板承载的四层内容。L0/L1 来自缓存，L2/L3 是惰性请求（01 §1.2 的五层定义里 L4 是对话）。 */
+/**
+ * 面板承载的四层内容。L0/L1 来自缓存，L2/L3 是惰性请求（01 §1.2 的五层定义里 L4 是对话）。
+ *
+ * 层号（L0–L3）只是**内部协议 key**，用户看不到；对用户这四层依次是
+ * 「一句话概括 → 详细解释 → 深入解释 → 相关调用」（见 {@link SECTION_TITLE}）。
+ */
 export type PanelLayer = 'L0' | 'L1' | 'L2' | 'L3';
+
+/**
+ * 面板所在的区域。
+ *
+ * - `'sidebar'`：侧栏 `WebviewView`（默认；行为与引入编辑器面板之前完全一致）；
+ * - `'editor'`：编辑器区的 `WebviewPanel`（`ViewColumn.Beside`），顶部多一条
+ *   「详细解释 / 深入解释 / 相关调用」分级切换条，且不显示「其他符号的对话」归档区。
+ *
+ * **为什么是状态字段而不是两份 webview 脚本**：两种面板的讲解正文、追问区与
+ * 层状态完全同构，差异只有「顶部分级条」与「归档区」两处。把模式写进
+ * `PanelState`，`media/panel.js` 只按一个字段分支，就不会出现两份逐渐漂移的
+ * 渲染代码（复制 webview 代码是本任务明确要避免的）。
+ */
+export type PanelMode = 'sidebar' | 'editor';
+
+/**
+ * 编辑器面板顶部的分级：**只允许 L1/L2/L3**（协议 key；用户看到的是
+ * 「详细解释 / 深入解释 / 相关调用」）。
+ *
+ * 为什么不含 L0：L0 是「一句话概括」，任何分级下都该显示（它是讲解的入口），因此不
+ * 参与切换。点哪个分级就**只请求该层**，不预请求其余层——预请求会把「点哪个看哪个」
+ * 变成「点一个、付三次钱」。
+ */
+export type PanelLevel = 'L1' | 'L2' | 'L3';
 
 /** 一层内容的状态：骨架 / 有内容 / 失败 / 不支持（ArkTS 的 L3 置灰，01 §6.5 第 3 条）。 */
 export type LayerState =
@@ -145,14 +175,19 @@ export type LayerState =
   | { kind: 'unsupported'; message: string };
 
 /**
- * 「L3 + ArkTS 类语言」的置灰文案，与 `core/parse/arkts.ts` 的 `NOTE_CALLERS_DISABLED`
- * 逐字一致（那里是私有常量，这里只能照抄；两边改字必须一起改，`01` §6.5 是唯一出处）。
+ * 「L3 + ArkTS 类语言」的置灰文案。**会原样显示给用户**（状态栏 tooltip、面板复制文本），
+ * 所以不带设计文档编号——`（01 §6.5）` 对用户是噪声。设计出处见 `01` §6.5 与本文件注释。
+ *
+ * 与 `core/parse/arkts.ts` 的私有常量 `NOTE_CALLERS_DISABLED` **措辞相同、但那里多一个
+ * 编号后缀**：那条只进 prompt 的「数据完整性」段（给模型看，便于追溯规则来源），
+ * 不会显示给用户。两处措辞必须同步改（用户侧差异只能是编号后缀，见
+ * `test/unit/panel-symbol-facts.test.ts` 与 `test/unit/parse/arkts.test.ts`）。
  *
  * 为什么把文案复制到 core：`panel-model.ts` 不能 import `parse/arkts.ts`——后者
  * 依赖 `web-tree-sitter` 的**类型**与 tree-sitter 抽取链路，面板模型不该被拖进那条
  * 初始化路径。复制一小段中文比引入一条无关依赖更便宜。
  */
-export const L3_UNSUPPORTED_MESSAGE = '当前语言暂不支持调用关系（01 §6.5）';
+export const L3_UNSUPPORTED_MESSAGE = '当前语言暂不支持调用关系';
 
 /**
  * 语言 id 是否属于「L3 调用关系不支持」的语言（`01` §6.5：「悬停在 ArkTS/TS 上 …
@@ -219,6 +254,17 @@ export type CallSectionState =
   | { kind: 'message'; message: string }
   | { kind: 'ready'; groups: CallGroup[] };
 
+/**
+ * 小图在面板上的三种形态。
+ *
+ * `graph` 里的节点 id 与 `CallSite.id` 无关（那是调用点，这是符号位置），所以点节点
+ * 走的是另一条消息 `jump-to-graph-node`，由控制器把 `path:line` 翻成真位置。
+ */
+export type CallGraphState =
+  | { kind: 'loading' }
+  | { kind: 'message'; message: string }
+  | { kind: 'ready'; graph: ReadingGraph };
+
 export type PanelCodeAnalysis = { id: number; kind: CodeAnalysisKind; subtitle: string; sourceLine?: number; canShowCalls?: boolean } & (
   | { status: 'loading' }
   | ({ status: 'ready'; chat?: {
@@ -233,6 +279,14 @@ export interface PanelState {
   codeAnalysis?: PanelCodeAnalysis;
   incomingCalls?: CallSectionState;
   outgoingCalls?: CallSectionState;
+  /**
+   * 调用关系的小图（`core/project/graph.ts`）。只在**有证据的边**存在时出现——
+   * `null` / 缺省即「这张图不值得画」，webview 不显示图区。
+   *
+   * 与 `incomingCalls`/`outgoingCalls` 同源（同一份调用关系），但用途不同：那两个是
+   * 清单（每一处调用都列出来），这张图是**一条路径的骨架**（只看「谁调谁」）。
+   */
+  callGraph?: CallGraphState;
   layers: Record<PanelLayer, LayerState>;
   /** 追问历史（按时间正序） */
   turns: ChatTurn[];
@@ -244,6 +298,23 @@ export interface PanelState {
   busy: boolean;
   /** 本次请求已用时长（ms），用于 8s 上限的进度提示 */
   busyElapsedMs: number;
+  /**
+   * 面板所在区域：侧栏（默认）或编辑器区。
+   *
+   * 侧栏的 `initialState()` 永远是 `'sidebar'`，于是 `media/panel.js` 的编辑器分支
+   * （顶部分级条、隐藏归档区）对侧栏是死代码——侧栏行为逐像素不变。编辑器面板
+   * 在发起状态时显式覆盖成 `'editor'`（见 `src/vscode/editor-panel.ts`）。
+   */
+  mode: PanelMode;
+  /**
+   * 编辑器面板当前展示到哪一级（协议 key `L1` / `L2` / `L3`，用户看到的是
+   * 「详细解释 / 深入解释 / 相关调用」）。侧栏恒为 `'L1'`（不读它）。
+   *
+   * 它只是**展示选择**，不是请求状态：`set-level` 消息改这个字段，控制器据此只
+   * 请求对应层。已请求过的层不会被「降级」成骨架，切回去时直接复用已到的内容
+   * （`LayerState.content` 是幂等的，`setLayer` 拒绝 content→skeleton）。
+   */
+  activeLevel: PanelLevel;
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,7 +365,7 @@ export const SLOW_HINT_MS = 3000;
 /** 慢速提示文案（与 `media/panel.js` 的同名常量逐字一致，有漂移守卫）。 */
 export const SLOW_HINT_TEXT = '还在生成…（可点「停止」）';
 
-/** L3 默认折叠（03 §4.3 的示意图：「关联与数据流 [调用关系] ← L3，默认折叠」）。 */
+/** L3「相关调用」默认折叠（03 §4.3 的示意图：「关联与数据流 [调用关系] ← L3，默认折叠」）。 */
 const DEFAULT_COLLAPSED: Readonly<Record<PanelLayer, boolean>> = {
   L0: false,
   L1: false,
@@ -302,12 +373,21 @@ const DEFAULT_COLLAPSED: Readonly<Record<PanelLayer, boolean>> = {
   L3: true,
 };
 
-/** 分区标题来自固定 schema，不等模型（03 §4.3 要点 2；01 §5.1）。 */
-const SECTION_TITLE: Readonly<Record<PanelLayer, string>> = {
-  L0: '一句话',
-  L1: '在这里的角色',
-  L2: '为什么这么写',
-  L3: '关联与数据流',
+/**
+ * 四个分区标题（用户可见文案）。
+ *
+ * 分区标题来自固定 schema，不等模型（03 §4.3 要点 2；01 §5.1）。内部 key 仍是
+ * L0–L3，用户看不到层号；四层对用户是「一句话概括 → 详细解释 → 深入解释 → 相关调用」。
+ *
+ * **导出**给 `src/vscode/panel.ts` 复用（`layerTitle` 与复制到剪贴板的标题），
+ * 避免两处各抄一份后漂移；`media/panel.js` 是手写 webview 脚本不能 import，
+ * 仍抄一份，由 `test/unit/panel-constants-drift.test.ts` 守卫逐字一致。
+ */
+export const SECTION_TITLE: Readonly<Record<PanelLayer, string>> = {
+  L0: '一句话概括',
+  L1: '详细解释',
+  L2: '深入解释',
+  L3: '相关调用',
 };
 
 /** 头部工具处理当前代码，清空对话放在追问区。 */
@@ -342,6 +422,10 @@ export function initialState(): PanelState {
     presets: [],
     busy: false,
     busyElapsedMs: 0,
+    // 默认侧栏：侧栏 `initialState()` 的调用方一个字段都不用改，行为逐字不变。
+    mode: 'sidebar',
+    // 默认 L1：编辑器面板首屏显示「一句话概括 + 详细解释」；切到更深的分级才发对应请求。
+    activeLevel: 'L1',
   };
 }
 
@@ -388,6 +472,13 @@ export function switchSymbol(state: PanelState, next: PanelSymbol): PanelState {
     presets: [],
     busy: false,
     busyElapsedMs: 0,
+    // `mode` / `activeLevel` 必须显式保留：这里返回的是**新对象字面量**，漏写就丢字段。
+    // `switchSymbol` 的语义是「换符号」，不是「换面板区域」或「重置分级」：这个纯函数
+    // 自身不判断「该不该拨回 L1」。是否拨回由调用方决定——编辑器面板在**符号身份
+    // 变了**时显式 `setActiveLevel(…, 'L1')`（旧符号选中的 L2/L3 已是骨架），
+    // 同一符号重开则保留用户的选择。
+    mode: state.mode,
+    activeLevel: state.activeLevel,
   };
 }
 
@@ -494,6 +585,21 @@ export function setPresets(state: PanelState, presets: readonly string[]): Panel
 /** 预置问题上限（`03` §4.4：「取前 3 条」）。 */
 const PRESET_LIMIT = 3;
 
+/**
+ * 切到某个分级（编辑器面板顶部的「详细解释 / 深入解释 / 相关调用」；协议 key 为 L1/L2/L3）。
+ *
+ * 纯状态变换：只改 `activeLevel`，**不请求**、不碰 `layers`。请求由控制器发
+ * （`PanelController.setLevel`），这样「是否已有内容、要不要重发」的判定与其它
+ * 层请求走同一套 `requestLayer`（包括它自带的去重、符号校验与超时）。
+ *
+ * 已经是该级别时返回**同一个引用**（`Object.is` 相等），避免每点一次都触发一次
+ * 无意义的 webview 重画——`media/panel.js` 的 `signatureOf` 会因对象不同而整页重绘。
+ */
+export function setActiveLevel(state: PanelState, level: PanelLevel): PanelState {
+  if (state.activeLevel === level) return state;
+  return { ...state, activeLevel: level };
+}
+
 /** 两个字符串数组是否逐项相等。 */
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -578,6 +684,15 @@ export type PanelInboundMessage =
   | { type: 'locate' }
   | { type: 'refresh-calls' }
   | { type: 'jump-to-call'; id: string }
+  /**
+   * 点了小图上的节点：`path` 是相对工作区根的路径，`line` 是 1-based 行号。
+   *
+   * 为什么不复用 `jump-to-call`：那里传的是扩展侧发出去时才知道的 site id，
+   * 而小图的节点来自 `ReadingGraph`（已翻译成相对路径），webview 手上没有 id，
+   * 只有它正在显示的那份位置。让 webview 把位置原样传回来，扩展侧再校验路径
+   * 是否真在工作区里——不信任 webview 给的字符串直接拼 `Uri`。
+   */
+  | { type: 'jump-to-graph-node'; path: string; line: number }
   | { type: 'copy' }
   | { type: 'clear-chat' }
   | { type: 'close-code-analysis' }
@@ -585,7 +700,15 @@ export type PanelInboundMessage =
   | { type: 'retry-code-analysis' }
   /** 用户点了「停止」：abort 全部在途请求。无字段，幂等。 */
   | { type: 'stop' }
-  | { type: 'expand-archived'; symbolId: string };
+  | { type: 'expand-archived'; symbolId: string }
+  /**
+   * 编辑器面板顶部的分级切换：只允许 `L1` / `L2` / `L3`。
+   *
+   * `L0` 不在协议里：「一句话概括」是所有分级的公共头部，不参与切换；把它放进协议会让
+   * webview 能请求一个「没有任何差异」的状态。非法值一律在 `parseInboundMessage`
+   * 返回 null（不抛错），由调用方记日志后丢弃。
+   */
+  | { type: 'set-level'; level: PanelLevel };
 
 export type PanelOutboundMessage =
   | { type: 'state'; payload: PanelState }
@@ -604,6 +727,17 @@ function isPanelLayer(value: unknown): value is PanelLayer {
 }
 
 /**
+ * 是否是编辑器分级切换允许的级别（**不含 L0**，理由见 {@link PanelLevel}）。
+ *
+ * 单独一个谓词而不是复用 `isPanelLayer`：后者认 L0，直接复用它会让 `{type:'set-level',
+ * level:'L0'}` 通过校验，而 webview 端并不画 L0 的分级按钮——那是一条永远对不上 UI
+ * 的协议入口。
+ */
+function isPanelLevel(value: unknown): value is PanelLevel {
+  return value === 'L1' || value === 'L2' || value === 'L3';
+}
+
+/**
  * 取非空字符串：必须是 string 且去掉首尾空白后非空。返回**去掉首尾空白**的值，
  * 因为 webview 的 textarea 允许用户多敲回车，纯空白不算一个问题。
  */
@@ -611,6 +745,22 @@ function nonEmptyString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * 小图节点回传的路径：只接受**工作区内的相对路径**。
+ *
+ * 拒绝绝对路径、反斜杠、盘符/协议里的冒号与 `..` 段——这几类拼进
+ * `vscode.Uri.joinPath` 就能指到工作区之外。webview 是不可信输入，校验放在这里，
+ * 与 `workspaceDocumentUri` 对命令链接的口径一致。
+ */
+function graphNodePath(value: unknown): string | null {
+  const path = nonEmptyString(value);
+  if (path === null) return null;
+  if (path.startsWith('/') || /[\\:]/.test(path)) return null;
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
+  return path;
 }
 
 /**
@@ -663,9 +813,22 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       const id = nonEmptyString(raw['id']);
       return id === null ? null : { type, id };
     }
+    case 'jump-to-graph-node': {
+      const path = graphNodePath(raw['path']);
+      const line = raw['line'];
+      if (path === null || typeof line !== 'number' || !Number.isInteger(line) || line <= 0) return null;
+      return { type, path, line };
+    }
     case 'jump-to-selection-line': {
       const line = raw['line'];
       return typeof line === 'number' && Number.isInteger(line) && line > 0 ? { type, line } : null;
+    }
+
+    case 'set-level': {
+      // 严格校验：level 必须是 L1/L2/L3 三个字面量之一。L0、数字、缺字段、多余类型
+      // 一律 null；不在这里「帮用户改成 L1」——静默纠正会让前端 bug 永远看不见。
+      const level = raw['level'];
+      return isPanelLevel(level) ? { type: 'set-level', level } : null;
     }
 
     default:
@@ -691,7 +854,7 @@ const NARROW_BREAKPOINT_PX = 320;
  * 结构化字段，`media/panel.js` 一律用 `textContent` / `createTextNode` 拼 DOM。
  *
  * - `header`：sticky 头部（03 §4.3 要点 1）的标题、副标题与工具行；
- * - `sections`：L0–L3 四个分区，标题来自固定 schema，不等模型（要点 2）；
+ * - `sections`：四个分区（「一句话概括 / 详细解释 / 深入解释 / 相关调用」），标题来自固定 schema，不等模型（要点 2）；
  * - `chat`：追问历史（带 stale 标注）、预置问题、忙闲与超时提示。
  *
  * `collapsed` 只给默认值；窄面板下的 `<details>` 折叠由 webview 按
@@ -769,7 +932,7 @@ function elapsedLabelOf(ms: number): string | null {
 
 /**
  * 供 `media/panel.css` 与 webview 脚本对齐的窄面板断点（03 §4.3 要点 5：
- * 面板被拖窄 <320px 时，L2 四段变成可折叠的 `<details>`）。
+ * 面板被拖窄 <320px 时，四个分区变成可折叠的 `<details>`）。
  *
  * 导出成值而不是让 webview 侧再写一个 320：两边写死同一个数，改一处就能被发现
  * （虽然 webview 不 import 本模块，`panel.ts` 会把它作为常量传给 HTML 里的

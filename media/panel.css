@@ -64,6 +64,42 @@ body {
   margin-top: 8px;
 }
 
+/* ---------------- 编辑器面板的 L1/L2/L3 分级条 ---------------- */
+
+/*
+ * 只出现在编辑器面板（`PanelState.mode === 'editor'`）；侧栏模式下 `panel.js`
+ * 把整个 `<nav>` 设为 `hidden`，这里再补一条显式规则，避免 `display:flex`
+ * 覆盖 `hidden` 的默认 `display:none`（与 `.panel-archived[hidden]` 同一类坑）。
+ */
+.panel-levels {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+  background: var(--vscode-editor-background, transparent);
+}
+
+.panel-levels[hidden] {
+  display: none;
+}
+
+.panel-level {
+  background: transparent;
+  border-color: transparent;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-level.is-active {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  font-weight: 600;
+}
+
+.panel-level:hover {
+  color: var(--vscode-foreground);
+}
+
 .panel-reading-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -360,6 +396,64 @@ body {
   font-size: 0.95em;
   font-weight: 600;
   color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+}
+
+/* 小图：不画 SVG，用缩进列表表达「调用者 → 当前 → 被调用」。
+   列表本身与调用清单共用 `.panel-call-site`，点击行为一致。 */
+.panel-graph-badge {
+  flex: 0 0 auto;
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+  border-radius: 8px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-label {
+  margin: 6px 0 2px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-root {
+  margin: 6px 0;
+  padding: 3px 8px;
+  border-inline-start: 3px solid var(--vscode-focusBorder);
+  background: var(--vscode-editor-background);
+  overflow-wrap: anywhere;
+}
+
+.panel-graph-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.panel-graph-edge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 0 2px 10px;
+  overflow-wrap: anywhere;
+}
+
+.panel-graph-name {
+  font-weight: 600;
+}
+
+.panel-graph-verb {
+  flex: 0 0 auto;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+}
+
+.panel-graph-verb::before {
+  content: '→ ';
+}
+
+.panel-graph-evidence {
+  font-size: 0.85em;
 }
 
 .panel-content {

@@ -24,7 +24,11 @@ import type { GlossaryEntry } from './glossary.ts';
  */
 export const PROMPT_VERSIONS: Readonly<Record<'L0' | 'L1' | 'L2' | 'L3', number>> = Object.freeze({
   L0: 2,
-  L1: 2,
+  // 3：L1 的【材料】在签名之后可以多出「定义位置：path:line」+ 一行源码（宿主查到
+  // 定义且校验通过时才有）。模板本身没改，但同一符号在 clangd 就绪前后会渲染出不同的
+  // user 段，而 `content_key` 不含「有没有定义位置」。不升版本会让旧 key 继续命中
+  // 「没有定义位置」的旧内容，正是本文件开头说的那类静默旧答案。
+  L1: 3,
   L2: 1,
   L3: 1,
 });
@@ -36,6 +40,27 @@ export const PROMPT_VERSIONS: Readonly<Record<'L0' | 'L1' | 'L2' | 'L3', number>
  * 首次落地取 1，理由同 `PROMPT_VERSIONS`。
  */
 export const PROJECT_CTX_VERSION = 1;
+
+/**
+ * 叠加了「本文件所属模块的一句话角色」的 `project_ctx_version`。
+ *
+ * 为什么不能只改 prompt、不动 key：`{{module_role}}` 会进入 L0/L1 的 user 段，而它的
+ * 值来自项目地图（扫描完成前为空、扫描完成后有值）。若版本号不变，地图就绪前后生成的
+ * 内容会落在同一个 `content_key` 上——先写进缓存的那一份（通常是没有模块角色的）
+ * 会一直被命中，用户升级到「有模块角色」的状态后仍看到旧答案，且没有任何报错。
+ * 这与 `prompt/version.ts` 文件头说的「模块角色映射变更时 +1」是同一条纪律，只是这里
+ * 的映射不再是一张手写表，而是按仓库扫出来的，变化点必须自动进 key。
+ *
+ * 口径与 {@link glossaryVersion} 一致：对稳定输入取 sha256、取前 4 字节按大端读成整数。
+ * 角色为空时原样返回 `base`，于是「没有地图」的工作区 key 与引入本函数之前逐字节相同。
+ */
+export function projectCtxVersionWith(base: number, moduleRole: string | null | undefined): number {
+  if (moduleRole === null || moduleRole === undefined || moduleRole === '') return base;
+  const digest = createHash('sha256')
+    .update(`${base}\u0000${moduleRole}`, 'utf8')
+    .digest();
+  return digest.readUInt32BE(0);
+}
 
 /**
  * 术语表版本：由内容哈希派生，**不手填**。

@@ -53,12 +53,15 @@ function cached(overrides: { l0?: string | null; l1?: { what: string; why: strin
 /* hoverCachedToLayerState                                             */
 /* ------------------------------------------------------------------ */
 
-test('hoverCachedToLayerState：L0 为 null → failed', async () => {
+test('hoverCachedToLayerState：L0 为 null → failed，文案用用户可见的分区名而不是内部层号', async () => {
   const { hoverCachedToLayerState } = await adaptersPromise;
   const state = hoverCachedToLayerState('L0', cached({ l0: null }));
   assert.equal(state.kind, 'failed');
   // null 必须是「失败」而不是空内容：空 content 在面板上是一片空白，用户分不清。
-  if (state.kind === 'failed') assert.match(state.message, /L0/);
+  if (state.kind === 'failed') {
+    assert.match(state.message, /一句话概括/, '用户看到的是「一句话概括」，不是 L0');
+    assert.doesNotMatch(state.message, /\bL[0-3]\b/, '不得向用户暴露内部层号');
+  }
 });
 
 test('hoverCachedToLayerState：L0 有值 → content，text 逐字相等', async () => {
@@ -67,11 +70,14 @@ test('hoverCachedToLayerState：L0 有值 → content，text 逐字相等', asyn
   assert.deepEqual(state, { kind: 'content', text: '打开日志文件并写入一行。', truncated: false });
 });
 
-test('hoverCachedToLayerState：L1 为 null → failed', async () => {
+test('hoverCachedToLayerState：L1 为 null → failed，文案用「详细解释」', async () => {
   const { hoverCachedToLayerState } = await adaptersPromise;
   const state = hoverCachedToLayerState('L1', cached({ l1: null }));
   assert.equal(state.kind, 'failed');
-  if (state.kind === 'failed') assert.match(state.message, /L1/);
+  if (state.kind === 'failed') {
+    assert.match(state.message, /详细解释/);
+    assert.doesNotMatch(state.message, /\bL[0-3]\b/);
+  }
 });
 
 test('hoverCachedToLayerState：L1 有值 → content，含 what 与 why，且不含 markdown 星号', async () => {

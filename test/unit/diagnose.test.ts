@@ -134,14 +134,30 @@ test('索引缺失：结论是「可用但受限」，index 行是 warn 带 acti
   assert.ok(indexLine.action !== undefined && indexLine.action.length > 0);
 });
 
-test('clangd 未配置但索引在：结论是「可用但受限：clangd 环境未配置完整」', () => {
+test('clangd 未配置但索引在：结论说「调用关系可能不完整」，补救项是装扩展', () => {
   const report = buildDiagnoseReport(
     input({ env: { ...input().env, clangdConfigured: false } }),
   );
-  assert.equal(report.headline, '可用但受限：网关可达，但 clangd 环境未配置完整');
+  assert.equal(report.headline, '可用但受限：网关可达，但调用关系可能不完整，建议安装 clangd 扩展');
+  // 标题必须承认依赖 clangd 的那部分可能残缺，而不是说「卡片不受影响」。
+  assert.match(report.headline, /调用关系可能不完整/);
+  // 缺的是扩展，不是编译库：别把人引到 compile_commands.json 上去。
+  assert.doesNotMatch(report.headline, /compile_commands/);
+  assert.doesNotMatch(report.headline, /不依赖 clangd/);
   const clangdLine = lineOf(report.lines, 'clangd 环境');
   assert.equal(clangdLine.ok, 'warn');
   assert.ok(clangdLine.action !== undefined);
+});
+
+test('两项同时缺失：结论优先提示编译库（clangd 自身也会去找它）', () => {
+  const report = buildDiagnoseReport(
+    input({ env: { ...input().env, clangdConfigured: false, compileCommandsFound: false } }),
+  );
+  assert.equal(report.headline, '可用但受限：网关可达，但调用关系可能不完整，建议配置 compile_commands.json');
+  const clangdLine = lineOf(report.lines, 'clangd 环境');
+  // 两项的补法都要出现在 action 里，用户不必猜第二项。
+  assert.match(clangdLine.action ?? '', /clangd 扩展/);
+  assert.match(clangdLine.action ?? '', /CMAKE_EXPORT_COMPILE_COMMANDS=ON/);
 });
 
 test('compile_commands 缺失但 clangd 在：也归入 clangd 行，detail 只点名缺的那项', () => {
@@ -152,17 +168,22 @@ test('compile_commands 缺失但 clangd 在：也归入 clangd 行，detail 只�
   assert.equal(clangdLine.ok, 'warn');
   assert.match(clangdLine.detail, /compile_commands\.json/);
   assert.doesNotMatch(clangdLine.detail, /未检测到 clangd 配置/);
-  // 归因：缺 clangd 只影响 VS Code 原生能力，hover-ai 卡片不依赖它。
-  assert.match(clangdLine.detail, /hover-ai/);
-  assert.match(clangdLine.detail, /不依赖 clangd/);
+  // 归因：缺编译库影响调用关系与「定义位置」，这一点必须明说；
+  // 同时不能反向宣称「完全不依赖 clangd」（补上定义查询后这句话已不成立）。
+  assert.match(clangdLine.detail, /调用关系/);
+  assert.match(clangdLine.detail, /定义位置/);
+  assert.doesNotMatch(clangdLine.detail, /不依赖 clangd/);
 });
 
-test('clangd 与 compile_commands 齐全：ok 行说清是 VS Code 原生能力，hover-ai 不依赖', () => {
+test('clangd 与 compile_commands 齐全：ok 行说明只有部分能力来自语言服务', () => {
   const clangdLine = lineOf(buildDiagnoseReport(input()).lines, 'clangd 环境');
   assert.equal(clangdLine.ok, 'ok');
   assert.equal(clangdLine.action, undefined);
-  assert.match(clangdLine.detail, /VS Code 原生/);
-  assert.match(clangdLine.detail, /hover-ai 卡片不依赖 clangd/);
+  assert.match(clangdLine.detail, /调用关系/);
+  assert.match(clangdLine.detail, /定义位置/);
+  // 签名与正文来自本地文本切片，不随 clangd 有无而变——这句话仍然成立。
+  assert.match(clangdLine.detail, /签名与正文不依赖 clangd/);
+  assert.doesNotMatch(clangdLine.detail, /hover-ai 卡片不依赖 clangd/);
 });
 
 test('Node 版本低于 22：运行环境行是 warn，其余正常时结论仍是「可以用」', () => {
@@ -560,8 +581,7 @@ test('索引细节：opened 但 upLevels 缺省 → 不出现「上 N 层」，�
   assert.match(line.detail, /工作区根的 \.codeindex\//);
 });
 
-test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不抛错', () => {
-  const report = buildDiagnoseReport(
+test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不抛错', () => {  const report = buildDiagnoseReport(
     input({ env: { ...input().env, codeindexTagsFound: false } }),
   );
   assert.equal(report.headline, '可用但受限：网关可达，但符号索引未找到');
@@ -575,4 +595,121 @@ test('索引细节：codeindexDetail 完全缺失 → 退回通用措辞，不�
   const ok = lineOf(okReport.lines, '符号索引');
   assert.equal(ok.ok, 'ok');
   assert.match(ok.detail, /已加载/);
+});
+
+test('索引细节：命中的是 .reading-index → 写它的目录名，不写成 .codeindex/', () => {
+  const report = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/graphic/generations/gen-7/tags',
+          upLevels: 0,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.equal(line.ok, 'ok');
+  assert.match(line.detail, /\.reading-index\//);
+  // 说成 .codeindex/ 会让人去改错目录：那里面根本没有上表中的文件名。
+  assert.doesNotMatch(line.detail, /\.codeindex\//);
+});
+
+test('索引细节：多个索引互补 → 写明个数；只有一个时不出现这条', () => {  const many = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/graphic/generations/gen-7/tags',
+          upLevels: 0,
+          indexCount: 2,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  assert.match(lineOf(many.lines, '符号索引').detail, /共 2 个索引互补/);
+
+  const one = buildDiagnoseReport(
+    input({
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.codeindex/graphic.tags',
+          upLevels: 0,
+          indexCount: 1,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  assert.doesNotMatch(lineOf(one.lines, '符号索引').detail, /索引互补/);
+});
+
+test('通用剖面：索引已加载也要报（跳转照用索引），并说明只影响跳转', () => {
+  // 回归：general 剖面下 `indexLine` 曾整行换成「项目背景」，于是
+  // `gotoFuzzy` 明明用着 tags 索引，诊断却看不到它死活。跳转装配不看剖面，
+  // 索引状态是排障必看的事实。
+  const report = buildDiagnoseReport(
+    input({
+      projectProfile: 'general',
+      env: {
+        ...input().env,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: true,
+          tagsPath: '/ws/.reading-index/all/generations/gen-3/tags',
+          upLevels: 0,
+          indexCount: 2,
+          openFailures: [],
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.match(line.detail, /\.reading-index\//);
+  assert.match(line.detail, /共 2 个索引互补/);
+  assert.match(line.detail, /跳到相关定义/);
+  assert.match(String(line.action), /projectProfile/);
+});
+
+test('通用剖面：索引没找到也报一行，但不升成结论（悬停不受影响）', () => {
+  const report = buildDiagnoseReport(
+    input({
+      projectProfile: 'general',
+      env: {
+        ...input().env,
+        codeindexTagsFound: false,
+        codeindexDetail: {
+          workspaceRoot: '/ws',
+          attempted: true,
+          opened: false,
+          failureRetryMs: 30_000,
+        },
+      },
+    }),
+  );
+  const line = lineOf(report.lines, '符号索引');
+  assert.equal(line.ok, 'info');
+  assert.match(line.detail, /未找到 tags 索引/);
+  assert.equal(report.headline, '可以用：网关可达，令牌已配置');
+});
+
+test('通用剖面：还没探测过 → 保持原「项目背景」一行，不凭空报索引', () => {
+  const report = buildDiagnoseReport(input({ projectProfile: 'general' }));
+  const line = lineOf(report.lines, '项目背景');
+  assert.match(line.detail, /通用 C\/C\+\+/);
+  assert.equal(report.lines.some((each) => each.label === '符号索引'), false);
 });

@@ -97,6 +97,13 @@ interface FakeHost {
   }[];
   /** 所有 `registerWebviewViewProvider` 调用。 */
   readonly webviewRegistrations: { viewType: string; provider: WebviewViewProviderLike; options: unknown }[];
+  /**
+   * 所有 `window.createWebviewPanel` 调用（编辑器区面板）。
+   *
+   * 假宿主此前没有这个成员：`activate` 路径从不碰它时无所谓，但 `hoverAi.openEditorPanel`
+   * 一旦真的打开编辑器面板，缺了它就会以「`createWebviewPanel` is not a function」炸掉。
+   */
+  readonly webviewPanels: { viewType: string; title: string; showOptions: unknown; panel: WebviewPanelLike }[];
   /** 命令 id → handler。 */
   readonly commands: Map<string, (...args: unknown[]) => unknown>;
   /** 假配置：`section` → `key` → 值。`undefined` 表示「未设置」，走 core 默认值。 */
@@ -130,6 +137,19 @@ interface HoverProviderLike {
 
 interface WebviewViewProviderLike {
   resolveWebviewView(view: unknown, context: unknown, token: unknown): void;
+}
+
+/** 假 `WebviewPanel`：与 `vscode.WebviewPanel` 的结构子集一致。 */
+interface WebviewPanelLike {
+  readonly viewType: string;
+  title: string;
+  readonly webview: unknown;
+  reveal(column?: unknown, preserveFocus?: boolean): void;
+  onDidDispose(cb: () => void): DisposableLike;
+  dispose(): void;
+  disposed: boolean;
+  readonly posted: unknown[];
+  readonly revealCalls: unknown[];
 }
 
 interface OutputChannelLike extends DisposableLike {
@@ -172,6 +192,7 @@ interface UriLike {
 function createFakeHost(): FakeHost {
   const hoverRegistrations: FakeHost['hoverRegistrations'] = [];
   const webviewRegistrations: FakeHost['webviewRegistrations'] = [];
+  const webviewPanels: FakeHost['webviewPanels'] = [];
   const commands = new Map<string, (...args: unknown[]) => unknown>();
   const config: Record<string, Record<string, unknown>> = {};
   const secrets = new Map<string, string>();
@@ -221,7 +242,10 @@ function createFakeHost(): FakeHost {
       return new Uri('file', fsPath, fsPath);
     }
     static joinPath(uri: UriLike, ...segments: string[]): Uri {
-      return Uri.file(join(uri.fsPath, ...segments));
+      // 真实宿主**保留原 scheme**（`vscode.Uri.joinPath(vscode.Uri.file(x), 'y')` 仍是
+      // `file`，`joinPath(vscode-userdata:…)` 仍是 `vscode-userdata`）。早先这里硬编码成
+      // `Uri.file()`，会让 `logDirOf()` 在非 file scheme 的上下文里算出错误的落点。
+      return new Uri(uri.scheme, join(uri.path, ...segments), join(uri.fsPath, ...segments));
     }
   }
 
@@ -327,6 +351,8 @@ function createFakeHost(): FakeHost {
     TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     ProgressLocation: { Notification: 15 },
     TextEditorRevealType: { InCenter: 2 },
+    /** 编辑器区面板的打开位置（`hoverAi.openEditorPanel` 用 `ViewColumn.Beside`）。 */
+    ViewColumn: { Active: -1, Beside: -2, One: 1 },
     workspace: {
       getConfiguration(section: string) {
         const values = config[section] ??= {};
@@ -375,8 +401,14 @@ function createFakeHost(): FakeHost {
       showQuickPick(_choices: readonly unknown[]) {
         return Promise.resolve(undefined);
       },
-      withProgress(_options: unknown, run: () => Promise<unknown>) {
-        return run();
+      withProgress(_options: unknown, run: (progress: unknown, token: unknown) => Promise<unknown>) {
+        // 真实宿主总是给一个 `CancellationToken`（至少要有 `onCancellationRequested`）。
+        // 早先这里不带参数调用，`askProject` 的「等待建图」分支会以
+        // 「Cannot read properties of undefined (reading 'onCancellationRequested')」炸掉。
+        return run(
+          { report() {} },
+          { isCancellationRequested: false, onCancellationRequested() { return new Disposable(); } },
+        );
       },
       showInputBox() {
         return Promise.resolve(undefined);
@@ -388,6 +420,83 @@ function createFakeHost(): FakeHost {
       ) {
         webviewRegistrations.push({ viewType, provider, options });
         return new Disposable();
+      },
+      /**
+       * 编辑器区面板（`hoverAi.openEditorPanel`）。
+       *
+       * 只实现控制器真正用到的那几项：`webview`（html / options / asWebviewUri /
+       * postMessage / onDidReceiveMessage）、`reveal`、`onDidDispose`、`dispose`、`title`。
+       * `viewType` 原样记录，测试据此核对「开的是编辑器区而不是侧栏」。
+       */
+      createWebviewPanel(
+        viewType: string,
+        title: string,
+        showOptions: unknown,
+        _options: unknown,
+      ): WebviewPanelLike {
+        const posted: unknown[] = [];
+        const revealCalls: unknown[] = [];
+        const disposables: Disposable[] = [];
+        let onMessage: ((raw: unknown) => void) | undefined;
+        let onDispose: (() => void) | undefined;
+        const webview = {
+          options: undefined as unknown,
+          html: '',
+          cspSource: 'vscode-resource:',
+          asWebviewUri(uri: UriLike) {
+            return uri;
+          },
+          postMessage(message: unknown) {
+            posted.push(message);
+            return Promise.resolve(true);
+          },
+          onDidReceiveMessage(cb: (raw: unknown) => void) {
+            onMessage = cb;
+            const d = new Disposable(() => {
+              onMessage = undefined;
+            });
+            disposables.push(d);
+            return d;
+          },
+        };
+        const panel: WebviewPanelLike & {
+          __send(raw: unknown): void;
+          __userClose(): void;
+        } = {
+          viewType,
+          title,
+          webview,
+          posted,
+          revealCalls,
+          disposed: false,
+          reveal(column?: unknown, preserveFocus?: boolean) {
+            revealCalls.push({ column, preserveFocus });
+          },
+          onDidDispose(cb: () => void) {
+            onDispose = cb;
+            const d = new Disposable(() => {
+              onDispose = undefined;
+            });
+            disposables.push(d);
+            return d;
+          },
+          dispose() {
+            if (panel.disposed) return;
+            panel.disposed = true;
+            const fn = onDispose;
+            onDispose = undefined;
+            fn?.();
+            for (const d of disposables.slice()) d.dispose();
+          },
+          __send(raw: unknown) {
+            onMessage?.(raw);
+          },
+          __userClose() {
+            panel.dispose();
+          },
+        };
+        webviewPanels.push({ viewType, title, showOptions, panel });
+        return panel;
       },
       activeTextEditor: undefined,
       async showTextDocument(): Promise<never> {
@@ -422,6 +531,7 @@ function createFakeHost(): FakeHost {
   return {
     hoverRegistrations,
     webviewRegistrations,
+    webviewPanels,
     commands,
     config,
     secrets,
@@ -457,6 +567,7 @@ function createFakeHost(): FakeHost {
     reset(): void {
       hoverRegistrations.length = 0;
       webviewRegistrations.length = 0;
+      webviewPanels.length = 0;
       commands.clear();
       configListeners.length = 0;
       outputLines.length = 0;
@@ -829,9 +940,13 @@ test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对�
   assert.ok(requests.some((req) => req.marker === '303' && req.system.includes('OpenHarmony')));
 
   const getLink = (text: string) => {
-    const encoded = /command:hoverAi\.explainDeeper\?([^\s)]+)/.exec(text)?.[1];
-    assert.ok(encoded, text);
-    return (JSON.parse(decodeURIComponent(encoded)) as unknown[])[0] as { documentUri: string };
+    // 默认走极简悬停：卡片里唯一的命令链接是「展开」，身份参数与 `openPanel` 同源
+    // （`renderHoverCompact` 复用 `contentLinks` 挂在 `openPanel` 上的 args）。
+    // 点「展开」在**分级视图已接好**前等价于打开面板，因此这里直接取出它携带的身份，
+    // 交给线下面板命令。
+    const expand = /command:hoverAi\.(?:openEditorPanel|openPanel)\?([^\s)]+)/.exec(text);
+    assert.ok(expand, text);
+    return (JSON.parse(decodeURIComponent(expand[1] ?? '')) as unknown[])[0] as { documentUri: string };
   };
   const panelEntry = HOST.commands.get('hoverAi.explainDeeper');
   assert.ok(panelEntry);
@@ -1458,8 +1573,8 @@ test('enabled 从 false 改成 true：配置事件触发后补上 HoverProvider 
   ext.deactivate();
 
   assert.ok(hoverCount >= 2, `补注册后应有两个 HoverProvider（符号块 + 内容块），实际 ${hoverCount}`);
-  assert.equal(webviewCount, 2, `补注册后应有两个 WebviewViewProvider，实际 ${webviewCount}`);
-  assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel', 'hoverAi-panel-left']);
+  assert.equal(webviewCount, 1, `补注册后应有一个 WebviewViewProvider，实际 ${webviewCount}`);
+  assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel']);
 });
 
 test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover 返回非空 Hover（离线路径，零网络）', async (t) => {
@@ -1468,6 +1583,12 @@ test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover �
   freshHost();
 
   const ext = await loadExtension();
+  // 这一组断言钉的是**两个 provider 的累加契约**（03 §2.3）：同一位置各自返回、
+  // 共用同一个 range。但极简悬停（`hoverAi.hoverCompact`，默认开）下符号块会主动
+  // 让位（见 `hover.ts` 的 `symbolProvider`），那时只剩内容块，累加语义无从检验。
+  // 所以这里显式关掉极简模式——被钉住的是两种形态共用的注册与 range 契约，
+  // 极简形态本身由 `hover-compact.test.ts` 逐条覆盖。
+  HOST.config['hoverAi'] = { hoverCompact: false };
   const context = HOST.createContext();
   await ext.activate(context);
   // 等探针落定：无令牌时 hasTokenFlag 变 false，悬停走 offline 分支。
@@ -1525,6 +1646,45 @@ test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover �
   assert.deepEqual(contentRange, symbolRange, '符号块与内容块的 range 必须完全相同');
 
   assert.equal(fetchCalls.length, 0, `离线路径不得访问网络，实际发起了：${fetchCalls.join(', ')}`);
+});
+
+test('极简悬停（默认）：符号块让位，悬停只剩内容块，总计 3 行正文', async (t) => {
+  const restoreFetch = installFetchTrap();
+  t.after(restoreFetch);
+  freshHost();
+
+  const ext = await loadExtension();
+  const context = HOST.createContext();
+  await ext.activate(context);
+  await tick();
+
+  const document = createDemoDocument(HOST.api);
+  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
+  docBag.push(document);
+
+  const Position = HOST.api['Position'] as new (line: number, character: number) => { line: number; character: number };
+  const position = new Position(4, 7);
+  const token = createCancellationToken();
+
+  const symbolProvider = HOST.hoverRegistrations[0]?.provider;
+  const contentProvider = HOST.hoverRegistrations[1]?.provider;
+  assert.ok(symbolProvider);
+  assert.ok(contentProvider);
+
+  // 让位：符号块返回 undefined。VS Code 的累加语义下，它若仍返回三行，
+  // 用户看到的就是「符号块 3 行 + 极简卡 3 行」，标题与位置各重复一遍。
+  // 断言用 `?? null` 兼容「返回 undefined」与「同步返回空值」两种写法。
+  const symbolHover = symbolProvider.provideHover(document, position, token);
+  assert.equal(await symbolHover ?? null, null, '极简模式下符号块必须让位（返回 undefined）');
+
+  const contentHover = await contentProvider.provideHover(document, position, token);
+  const hover = contentHover as { contents: { value: string }[] } | undefined;
+  assert.ok(hover, '内容块仍必须返回');
+  const text = hover.contents.map((entry) => entry.value).join('\n');
+  // 离线块必须自包含（03 §6.1）：让位后它是悬停里唯一的一块，不能是空白。
+  assert.ok(text.includes('log_write'), `离线块必须仍带符号名，实际：${text}`);
+
+  ext.deactivate();
 });
 
 test('WebviewViewProvider.resolveWebviewView 不抛，ready 后 postMessage 的初始消息结构合法', async (t) => {
@@ -1787,6 +1947,122 @@ test('openPanel：四层并发发起——L1 的网关请求在 L0 结算之前�
   assert.equal(layers['L0']?.kind, 'content', `L0 应拿到内容，实际：${JSON.stringify(layers['L0'])}`);
   assert.equal(layers['L1']?.kind, 'content', `L1 应拿到内容，实际：${JSON.stringify(layers['L1'])}`);
   assert.ok(probeCalls >= 1, '前置条件：激活时应探测过一次网关');
+
+  ext.deactivate();
+});
+
+/**
+ * `hoverAi.openEditorPanel`：编辑器区面板真的被创建，且不预请求 L2/L3。
+ *
+ * 这条必须端到端（跑 `dist/extension.js`）：编辑器面板的创建只发生在命令钩子里，
+ * 而「打开时只请求 L0/L1」是 `EditorPanelController.showSymbol` 的取舍，
+ * 命令层与控制器各占一半。只测控制器时，命令若把它接到 `explainDeeper` 之类的
+ * 路径上去，测试照样绿。
+ *
+ * 断言方式与上面的 `openPanel` 用例相同：`fetch` 换成记账桩，用 `max_tokens`
+ * 区分层。打开后只允许出现 L0（66）与 L1（158）两条请求。
+ */
+test('openEditorPanel：创建 ViewColumn.Beside 的编辑器面板，且只请求 L0/L1（不预请求）', async (t) => {
+  freshHost();
+  HOST.secrets.set('hoverAi.token', 'test-token');
+
+  const layers: ('L0' | 'L1' | 'other')[] = [];
+  const okResponse = (body: unknown): unknown => ({
+    ok: true,
+    status: 200,
+    async text(): Promise<string> {
+      return JSON.stringify(body);
+    },
+    async json(): Promise<unknown> {
+      return body;
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((input: unknown, init?: { body?: unknown }) => {
+    const url = String(input);
+    if (url.endsWith('/v1/models')) {
+      return Promise.resolve(okResponse({ data: [{ id: 'fake-model' }] }));
+    }
+    if (!url.endsWith('/v1/chat/completions')) throw new Error(`只允许 /v1/models 与 /v1/chat/completions，实际：${url}`);
+    const raw = typeof init?.body === 'string' ? init.body : '{}';
+    const maxTokens = (JSON.parse(raw) as { max_tokens?: number }).max_tokens;
+    layers.push(maxTokens === 66 ? 'L0' : maxTokens === 158 ? 'L1' : 'other');
+    const body = maxTokens === 66
+      ? { text: '记录一行日志并累加计数', terms: [] }
+      : { what: '把消息写到标准输出', why: '让调用者能看到运行痕迹', terms: [] };
+    return Promise.resolve(okResponse({ choices: [{ message: { content: JSON.stringify(body) }, finish_reason: 'stop' }], usage: {}, model: 'fake-model' }));
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const ext = await loadExtension();
+  const context = HOST.createContext();
+  await ext.activate(context);
+  await tick();
+
+  const document = createDemoDocument(HOST.api);
+  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
+  docBag.push(document);
+  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
+  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
+    document,
+    selection: { active: new Position(4, 7) },
+  };
+  await tick();
+
+  const handler = HOST.commands.get('hoverAi.openEditorPanel');
+  assert.ok(handler !== undefined, 'hoverAi.openEditorPanel 必须已注册');
+  await handler();
+  const deadline = Date.now() + 3000;
+  while (layers.length < 2 && Date.now() < deadline) await tick(20);
+  await tick(50);
+
+  assert.equal(HOST.webviewPanels.length, 1, '应创建且只创建一个编辑器区面板');
+  const created = HOST.webviewPanels[0]!;
+  assert.equal(created.viewType, 'hoverAi-panel-editor');
+  assert.deepEqual(created.showOptions, { viewColumn: -2, preserveFocus: true }, '必须开在 ViewColumn.Beside 且不抢焦点');
+  assert.match((created.panel.webview as { html: string }).html, /data-mode="editor"/);
+  assert.deepEqual(
+    layers.slice().sort(),
+    ['L0', 'L1'],
+    `打开编辑器面板只应请求 L0/L1，实际：${JSON.stringify(layers)}`,
+  );
+
+  ext.deactivate();
+  assert.equal(created.panel.disposed, true, '扩展停用必须收掉编辑器区面板（否则留下一块仍能发消息的 webview）');
+});
+
+test('openEditorPanel：命令再点一次同一符号复用面板，不新建第二个', async (t) => {
+  freshHost();
+  HOST.secrets.set('hoverAi.token', 'test-token');
+  const restoreFetch = installFetchTrap();
+  t.after(restoreFetch);
+
+  const ext = await loadExtension();
+  const context = HOST.createContext();
+  await ext.activate(context);
+  await tick();
+
+  const document = createDemoDocument(HOST.api);
+  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
+  docBag.push(document);
+  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
+  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
+    document,
+    selection: { active: new Position(4, 7) },
+  };
+  await tick();
+
+  const handler = HOST.commands.get('hoverAi.openEditorPanel');
+  assert.ok(handler !== undefined);
+  await handler();
+  await handler();
+  await tick(50);
+
+  assert.equal(HOST.webviewPanels.length, 1, '同一符号连续点两次只能有一个编辑器面板');
+  const created = HOST.webviewPanels[0]!;
+  assert.ok(created.panel.revealCalls.length >= 1, '复用时应 reveal 已有面板');
 
   ext.deactivate();
 });
@@ -2294,6 +2570,80 @@ test('authMode=env：探测使用 ANTHROPIC_AUTH_TOKEN 环境变量', async (t) 
   const probe = seen.find((s) => s.url.endsWith('/v1/models'));
   assert.ok(probe !== undefined, `authMode=env 时必须用环境变量的令牌探测网关，实际请求：${JSON.stringify(seen.map((s) => s.url))}`);
   assert.equal(probe.authorization, `Bearer ${envToken}`, 'authMode=env 必须使用 ANTHROPIC_AUTH_TOKEN');
+});
+
+/**
+ * 本地桌面窗口的 `globalStorageUri.scheme` 是 `vscode-userdata`（实测 VS Code 1.148.0）。
+ *
+ * 回归：`globalStorageFilePath()` 曾只认 `'file'`，于是本地桌面窗口里「问项目」永远
+ * 回「当前没有打开的项目文件夹，无法建立项目地图。」，持久缓存也永久降级——而
+ * Remote-SSH 下 scheme 是 `file`，该缺陷在真机日常使用中完全不可见。
+ *
+ * 断言点在**日志**上：`projectMap.attached` 只有 `ensureProjectMap()` 成功建出服务
+ * 后才写，`askProject` 之后还会写 `command.askProject.goto`（用户取消 QuickPick 时
+ * 没有）。两个事件同时出现，就证明「地图服务被建起来了、命令没有走空服务分支」。
+ */
+test('globalStorageUri 是 vscode-userdata（本地桌面窗口）：问项目仍能建立项目地图', async (t) => {
+  const restoreFetch = installFetchTrap();
+  t.after(restoreFetch);
+  freshHost();
+  const folder = mkdtempSync(join(tmpdir(), 'hover-ai-userdata-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  // 与真实 `graphic_2d` 同构：一个带 README 的组件目录，问「图形子框架」时检索命中它。
+  mkdirSync(join(folder, 'foundation/graphic/graphic_2d'), { recursive: true });
+  writeFileSync(join(folder, 'foundation/graphic/graphic_2d/README_zh.md'), '# 图形 2D\n\n2D 渲染组件。\n');
+  const workspace = HOST.api['workspace'] as {
+    workspaceFolders?: { uri: UriLike }[];
+  };
+  const UriApi = HOST.api['Uri'] as { file(path: string): UriLike };
+  const previousFolders = workspace.workspaceFolders;
+  workspace.workspaceFolders = [{ uri: UriApi.file(folder) }];
+  t.after(() => { workspace.workspaceFolders = previousFolders; });
+  // 假宿主的 `activeTextEditor` 是 `undefined`；但 `askProject` 会先看它有没有选区。
+  // 保留为 undefined 会走到 `delete editSessions` 之外的另一条崩溃路径，这里只让
+  // 输入框给出问题（而不是编辑器选区）。
+  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = undefined;
+
+  const ext = await loadExtension();
+  const storage = join(folder, 'storage');
+  // 关键：把 scheme 换成桌面窗口真实用的那一个，fsPath 仍是可写本地路径。
+  const context = HOST.createContext();
+  context.globalStorageUri = {
+    scheme: 'vscode-userdata',
+    path: join(storage, 'globalStorage', 'liushisheng.hover-ai'),
+    fsPath: join(storage, 'globalStorage', 'liushisheng.hover-ai'),
+    toString: () => `vscode-userdata:${join(storage, 'globalStorage', 'liushisheng.hover-ai')}`,
+    with: (change: { path?: string }) => {
+      const next = change.path ?? '';
+      return { scheme: 'vscode-userdata', path: next, fsPath: next, toString: () => `vscode-userdata:${next}`, with: () => { throw new Error('不需要'); } };
+    },
+  };
+  await ext.activate(context);
+  t.after(() => ext.deactivate());
+
+  const handler = HOST.commands.get('hoverAi.askProject');
+  assert.equal(typeof handler, 'function', '前置：askProject 命令必须已注册');
+  // 输入框返回一句话；QuickPick 选第一项——走到 `learn` / `scopeFromAnswer` / `openEntry`
+  // 这一整段，日志里才会出现 `command.askProject.goto`。
+  t.mock.method(HOST.api['window'] as { showInputBox(): unknown }, 'showInputBox', async () => '图形子框架');
+  t.mock.method(
+    HOST.api['window'] as { showQuickPick(items: readonly unknown[]): unknown },
+    'showQuickPick',
+    async (items: readonly unknown[]) => items[0],
+  );
+  await handler?.();
+
+  const logDir = join(context.globalStorageUri.fsPath, 'logs');
+  const logFile = readdirSync(logDir).filter((name) => name.endsWith('.jsonl')).pop();
+  assert.ok(logFile !== undefined, `必须写出日志文件，实际目录：${logDir}`);
+  const events = readFileSync(join(logDir, logFile), 'utf8')
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string });
+  const names = events.map((entry) => entry.event);
+  assert.ok(names.includes('projectMap.attached'),
+    `vscode-userdata 下也必须建出项目地图服务（日志事件：${names.join(',')}）`);
+  assert.ok(names.includes('command.askProject.goto'),
+    `地图建起来后命令必须走到「打开入口」那一步（日志事件：${names.join(',')}）`);
+  assert.ok(!names.includes('command.askProject.no-hook'), '前置：钩子必须已注入');
 });
 
 /* 钩子只在进程内注册一次；测试结束注销，避免影响同进程后续加载。 */

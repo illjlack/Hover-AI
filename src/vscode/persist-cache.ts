@@ -50,7 +50,7 @@ import { extractSymbol } from '../core/parse/extract.ts';
 import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import type { GlossaryEntry } from '../core/prompt/glossary.ts';
 import { KIND_NOUNS } from '../core/prompt/presets.ts';
-import { glossaryVersion, PROJECT_CTX_VERSION, PROMPT_VERSIONS } from '../core/prompt/version.ts';
+import { glossaryVersion, PROJECT_CTX_VERSION, projectCtxVersionWith, PROMPT_VERSIONS } from '../core/prompt/version.ts';
 import type { SymbolKind, SymbolRef } from '../core/types.ts';
 
 /**
@@ -686,6 +686,14 @@ export interface ProfileBuilderOptions {
    * 缺省时与 `explain()` 不传索引时的行为、且同样不参与复用校验。
    */
   tagIndex?: TagIndex;
+  /**
+   * 本文件所属模块的一句话角色（与 `ExplainDeps.moduleRoleFor` 同一个回调）。
+   *
+   * 必须传同一个：画像算出的 `project_ctx_version` 要能被 `explain()` 的 `content_key`
+   * 命中。两边只要一边带角色、一边不带，查缓存时与写缓存时就是两个 key——命中率掉到 0，
+   * 而且两张表里会出现同一个符号的两份内容。
+   */
+  moduleRoleFor?: (ref: SymbolRef) => string | null;
   logger?: Logger;
 }
 
@@ -742,6 +750,9 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
     const glossary = typeof opts.glossary === 'function' ? opts.glossary(ref) : opts.glossary;
     const glossaryV = glossaryVersions.get(glossary) ?? glossaryVersion([...glossary]);
     glossaryVersions.set(glossary, glossaryV);
+    // 角色进画像的 projectCtxVersion：与 `core/explain.ts` 的 `computeContentKey` 同一个
+    // 派生函数，否则「查」与「写」算出的 key 不同（见 `ProfileBuilderOptions.moduleRoleFor`）。
+    const role = opts.moduleRoleFor?.(ref) ?? null;
     const profile: HoverContentProfile = {
       relPath: ctx.relPath,
       name: ctx.name,
@@ -753,7 +764,7 @@ export function createHoverProfileOf(opts: ProfileBuilderOptions): HoverProfileO
       kind: ctx.kind,
       line: ref.line,
       glossaryVersion: glossaryV,
-      projectCtxVersion: PROJECT_CTX_VERSION,
+      projectCtxVersion: projectCtxVersionWith(PROJECT_CTX_VERSION, role),
       ...(ref.documentUri === undefined ? {} : {
         explanationIdentity: memoryKeyOf(ref),
       }),
@@ -787,6 +798,20 @@ const TERMS_FIELD = 'terms';
  * 返回字符串，其余一律 null（= 不写这一格）。
  */
 const CONFIDENCE_FIELD = 'confidence';
+
+/**
+ * clangd 校验过的真定义位置在 payload 里的键名。
+ *
+ * 为什么也要落库：`definition` 与 `confidence` 一样**不是画像的一部分**（画像只算缓存键），
+ * 而悬停命中持久缓存时根本不会走到 `createL0L1Explainer` 那次定义探测——不落库的话，
+ * 同一个符号「本次会话有『定义』这一行、重启编辑器后就只剩一句话」，用户会以为跳转
+ * 功能时有时无。缓存键已经含 `body_hash`，文件改过就是另一个键，因此这里存的位置
+ * 与刚探测到的那份等价，不存在「指向已经挪走的代码」。
+ *
+ * 编成 JSON 字符串的理由与 `TERMS_FIELD` 相同：payload 契约是 `Record<string, string>`，
+ * 为一个可选格改契约会让所有读写方一起承担迁移风险。
+ */
+const DEFINITION_FIELD = 'definition';
 
 
 /** 单条术语的渲染形态（与 `HoverCached.terms` 的元素同型，起短名避免到处写长类型）。 */
@@ -897,6 +922,67 @@ function confidenceField(payload: Record<string, string>): { confidence?: HoverC
   return confidence === undefined ? {} : { confidence };
 }
 
+/** 真定义位置的渲染形态（与 `HoverCached.definition` 同型）。 */
+type HoverDefinition = NonNullable<HoverCached['definition']>;
+
+/** 真定义位置 → payload 里的一格 JSON；缺省 / `null` 返回 null（不写这一格）。 */
+function encodeDefinition(definition: HoverCached['definition']): string | null {
+  if (definition === undefined || definition === null) return null;
+  // 只落渲染层认识的三个键（`uri` 是宿主拼好的 `file:` 地址，不含 `#L`）。
+  return JSON.stringify({ path: definition.path, line: definition.line, uri: definition.uri });
+}
+
+/**
+ * payload 的一格 → 真定义位置；任何不合预期都返回 undefined（= 无定义），**绝不**让整条
+ * 缓存失效——理由与 `decodeTerms` 相同：正文是完好的，不该为一格位置重算一次网关请求。
+ *
+ * 与 `decodeConfidence` 的区别是这里会 warn：坏掉的 `definition` 意味着跳转链接丢失，
+ * 比「置信度提示没出来」更值得排查；但同样只在真的读到坏值时才记，缺键（旧行）不记。
+ */
+function decodeDefinition(
+  raw: string | undefined,
+  layer: 'L0' | 'L1',
+  logger: Logger | undefined,
+): HoverCached['definition'] {
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    logger?.warn('persist.cache.definition_dropped', { layer, reason: 'invalid_json' });
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    logger?.warn('persist.cache.definition_dropped', { layer, reason: 'not_object' });
+    return undefined;
+  }
+  const { path, line, uri } = parsed as Record<string, unknown>;
+  if (typeof path !== 'string' || typeof uri !== 'string' || typeof line !== 'number' || !Number.isInteger(line)) {
+    logger?.warn('persist.cache.definition_dropped', { layer, reason: 'bad_fields' });
+    return undefined;
+  }
+  // 渲染层会直接把这个 `uri` 拼进 markdown 链接目标，历史行也可能来自旧版本。空串会渲染成
+  // 一个不可点的链接，非 `file:` 目标（`http:`、`command:`）则会被 VS Code 当成外部链接
+  // 打开——都不是「定义在哪」该表达的东西。行号同理：0 或负数指向不了任何行。
+  // 校验放在这里而不是渲染层：坏值只该丢这一格，卡片与正文照常显示。
+  if (uri === '' || !uri.startsWith('file:') || path === '' || line < 1) {
+    logger?.warn('persist.cache.definition_dropped', { layer, reason: 'bad_range' });
+    return undefined;
+  }
+  const definition: HoverDefinition = { path, line, uri };
+  return definition;
+}
+
+/** 读侧的定义格 → 可直接展开进 `HoverCached` 的片段（无定义时是空对象）。 */
+function definitionField(
+  payload: Record<string, string>,
+  layer: 'L0' | 'L1',
+  logger: Logger | undefined,
+): { definition?: HoverCached['definition'] } {
+  const definition = decodeDefinition(payload[DEFINITION_FIELD], layer, logger);
+  return definition === undefined ? {} : { definition };
+}
+
 /**
  * 把一次成功的 `HoverCached` 转成落库的 payload；该层为空时返回 null。
  *
@@ -918,10 +1004,14 @@ function payloadOf(result: HoverCached, layer: 'L0' | 'L1'): Record<string, stri
   if (body === null) return null;
   const terms = encodeTerms(result.terms);
   const confidence = encodeConfidence(result.confidence);
-  // 两个可选格各自「有值才追加」，正文键永远不动：`terms` 与 `confidence` 都走
+  const definition = encodeDefinition(result.definition);
+  // 可选格各自「有值才追加」，正文键永远不动：`terms` / `confidence` / `definition` 都走
   // 「返回 null 即不写」的同一条规则，避免库里出现空值格。
-  const withTerms = terms === null ? body : { ...body, [TERMS_FIELD]: terms };
-  return confidence === null ? withTerms : { ...withTerms, [CONFIDENCE_FIELD]: confidence };
+  let payload = body;
+  if (terms !== null) payload = { ...payload, [TERMS_FIELD]: terms };
+  if (confidence !== null) payload = { ...payload, [CONFIDENCE_FIELD]: confidence };
+  if (definition !== null) payload = { ...payload, [DEFINITION_FIELD]: definition };
+  return payload;
 }
 
 /**
@@ -932,6 +1022,8 @@ function payloadOf(result: HoverCached, layer: 'L0' | 'L1'): Record<string, stri
  * `terms` 则是这一层内容的一部分，随 payload 落库、在这里读回（`decodeTerms`）。
  * `confidence` 同理落库读回（`decodeConfidence`）：它是抽取的产物、不在画像里，若不随
  * payload 往返，「⚠️ 符号位置可能识别有误」这条警告会在重启后消失。
+ * `definition`（真定义位置）同样落库读回（`decodeDefinition`）：持久命中根本不会走定义
+ * 探测，不随 payload 往返的话，重启后卡片上就没有可点的「定义」了。
  * 内容为空（库里存了空串 / 缺字段）时返回 null，让调用方当作未命中继续走网关——
  * 半条记录冒充命中会让用户看到一张没有正文的卡片。
  */
@@ -949,12 +1041,22 @@ function hitToHoverCached(
   if (layer === 'L0') {
     const text = hit.payload[L0_FIELD];
     if (typeof text !== 'string' || text === '') return null;
-    return { l0: text, l1: null, ...facts, ...termsField(hit.payload, layer, logger), ...confidenceField(hit.payload) };
+    return {
+      l0: text, l1: null, ...facts,
+      ...termsField(hit.payload, layer, logger),
+      ...confidenceField(hit.payload),
+      ...definitionField(hit.payload, layer, logger),
+    };
   }
   const what = hit.payload['what'];
   const why = hit.payload['why'];
   if (typeof what !== 'string' || typeof why !== 'string' || what === '' || why === '') return null;
-  return { l0: null, l1: { what, why }, ...facts, ...termsField(hit.payload, layer, logger), ...confidenceField(hit.payload) };
+  return {
+    l0: null, l1: { what, why }, ...facts,
+    ...termsField(hit.payload, layer, logger),
+    ...confidenceField(hit.payload),
+    ...definitionField(hit.payload, layer, logger),
+  };
 }
 
 export interface WrapExplainOptions {

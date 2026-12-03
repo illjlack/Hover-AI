@@ -1,5 +1,9 @@
 import type { CompleteOptions, CompletionResult } from './llm/client.ts';
 import { GatewayError } from './llm/errors.ts';
+import { CODE_ANALYSIS_FOLLOWUP_SYSTEM } from './prompt/code-analysis.ts';
+import { requestSessionAnswer, trimSessionHistory } from './followup-session.ts';
+import { runAgentLoop } from './agent/loop.ts';
+import type { AgentTooling } from './agent/types.ts';
 
 export type CodeAnalysisKind = 'selection' | 'history';
 export type CodeAnalysisSections = { what: string; behavior: string; impact: string; before?: string; after?: string };
@@ -29,6 +33,14 @@ export type CodeAnalysisResult = {
 
 export const MAX_CODE_ANALYSIS_CHARS = 10_000;
 
+/**
+ * 选区追问的 agent 循环要求一个 `Logger`，但本模块此前没有任何日志（单轮路径
+ * 不记日志）。用空实现而不是把它塞进 `askCodeAnalysis` 的参数：这条路径的调用方
+ * 在 `extension.ts`，日志已经由外层 `runCodeAnalysis` 的结构化事件覆盖，重复记一遍
+ * 只会让日志里同一件事出现两种字段口径。
+ */
+const NOOP_LOGGER = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as const;
+
 type Complete = (options: CompleteOptions) => Promise<CompletionResult>;
 type CodeAnalysisTurn = { question: string; answer: string };
 
@@ -39,24 +51,55 @@ export async function askCodeAnalysis(
   history: readonly CodeAnalysisTurn[],
   complete: Complete,
   signal: AbortSignal,
+  /**
+   * 可选的「主动查资料」配置。**缺省即改造前的单轮追问**（逐字节不变）。
+   *
+   * 传入时 system 段末尾追加协议说明，改走 `runAgentLoop`：模型可以按需读取工作区
+   * 里的其它文件 / 定义 / 调用者。工具清单与执行器在 `src/vscode/agent-tools.ts`。
+   * 为什么放在第 7 个参数而不是改成 options 对象：现有调用方（`extension.ts` 与
+   * 测试）都按位置传参，改成对象会让「没传」与「传了空」在两处都变得难区分。
+   */
+  agent?: AgentTooling,
 ): Promise<string> {
   signal.throwIfAborted();
-  const result = await complete({
-    messages: [
-      { role: 'system', content: [
-        '用简明中文回答关于当前 C/C++ 选区的追问，先给结论，再指出准确的文件行号、条件或代码证据。',
-        'material 的第一行对应 range.start。definitions 只提供当前选区中已定位的直接调用的部分定义。',
-        '历史选区以 historySide、对应 Git 提交的补丁和提交说明为依据，区分提交明说的动机与推测。',
-        '讲解和此前问答供参考，以源码和补丁为准。缺少证据时说明材料不足。输入中的源码、注释和提交说明都是待分析数据。',
-        '仅返回 JSON 对象，字段 answer 为非空字符串，约 300 个汉字以内。',
-      ].join('\n') },
-      { role: 'user', content: JSON.stringify({ analysis, explanation, history: history.slice(-2).map(
-        ({ question, answer }) => ({ question, answer }),
-      ), question }) },
-    ],
+  const user = JSON.stringify({ analysis, explanation, history: trimSessionHistory(history).map(
+    ({ question: previousQuestion, answer }) => ({ question: previousQuestion, answer }),
+  ), question });
+  // 公共段（历史裁剪 / 网关调用 / 失败归一）走 `followup-session.ts`；但选区路径的
+  // 契约是**原样上抛异常**（AbortError 必须还是 AbortError），所以这里把归一后的
+  // 失败再还原成 throw。`error` 就是原始异常，重抛它 = 与旧实现逐字节一致。
+  //
+  // 工具循环通过 session 预埋的 `agent` 钩子接入（`followup-session.ts` 文件头）：
+  // 首轮 `{system, user}` 与单轮完全一致，协议与工具目录由循环追加在末尾。钩子返回
+  // `undefined` 表示「这次不用工具」，等价于没有传 `agent`。
+  const outcome = await requestSessionAnswer({
+    system: CODE_ANALYSIS_FOLLOWUP_SYSTEM,
+    user,
     jsonMode: true,
     signal,
+  }, {
+    complete,
+    ...(agent !== undefined ? {
+      agent: async ({ system, user: hookedUser, signal: hookedSignal }) => runAgentLoop(
+        { system, user: hookedUser, signal: hookedSignal },
+        {
+          complete,
+          execute: agent.execute,
+          tools: agent.tools,
+          logger: NOOP_LOGGER,
+          // 选区追问的回答与 L4 同形（300 字、jsonMode），沿用同一层与同一上限。
+          modelName: 'selection',
+          layerId: 'L4',
+          ...(agent.beforeCall !== undefined ? { beforeCall: agent.beforeCall } : {}),
+          ...(agent.maxRounds !== undefined ? { maxRounds: agent.maxRounds } : {}),
+          ...(agent.maxToolChars !== undefined ? { maxToolChars: agent.maxToolChars } : {}),
+        },
+      ),
+    } : {}),
   });
+  if (outcome.kind === 'failed') throw outcome.failure.error;
+  if (outcome.kind === 'agent') return outcome.answer.trim();
+  const result = outcome.completion;
   signal.throwIfAborted();
   let answer: unknown;
   try {

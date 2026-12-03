@@ -21,16 +21,23 @@ import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
 import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
-import type { CallLocation, CallRelationships } from './call-hierarchy.ts';
+import type { CallLocation, CallQuerySource, CallRelationships } from './call-hierarchy.ts';
+import { toReadingGraph } from '../core/project/graph.ts';
+import type { GraphCallSite } from '../core/project/graph.ts';
+import type { CallGraphState, CallSectionState } from '../core/panel-model.ts';
+import { relativePathOf } from './adapters.ts';
 
 import {
   appendTurn,
   clearChat as clearChatModel,
   initialState,
+  layerStateForUnsupported,
   markStopped,
   PANEL_NARROW_BREAKPOINT_PX,
   parseInboundMessage,
   recentTurnsForPrompt,
+  SECTION_TITLE,
+  setActiveLevel,
   setLayer,
   setPresets,
   switchSymbol,
@@ -39,6 +46,8 @@ import {
   type LayerState,
   type PanelInboundMessage,
   type PanelLayer,
+  type PanelLevel,
+  type PanelMode,
   type PanelOutboundMessage,
   type PanelState,
   type PanelSymbol,
@@ -55,11 +64,24 @@ import {
  * 两处描述符都要给 `icon: media/panel.svg`（硬约束 4：schema 必需项）。
  */
 export const PANEL_VIEW_TYPE = 'hoverAi-panel' as const;
-export const PANEL_MIRROR_VIEW_TYPE = 'hoverAi-panel-left' as const;
-type PanelViewType = typeof PANEL_VIEW_TYPE | typeof PANEL_MIRROR_VIEW_TYPE;
+type PanelViewType = typeof PANEL_VIEW_TYPE;
 
 interface AttachedPanelView {
   view: vscode.WebviewView;
+  ready: boolean;
+  disposables: vscode.Disposable[];
+}
+
+/**
+ * 一个**非 WebviewView** 的 webview（编辑器区的 `WebviewPanel`）。
+ *
+ * 为什么不复用 {@link AttachedPanelView}：那个接口的 `view` 是 `WebviewView`，要调
+ * `view.show()` / `view.visible`，两者只存在于侧栏；编辑器面板只有 `webview` 本身。
+ * 两者的共同点（`ready` 握手、`postMessage`、消息订阅的释放）收在这里，差异留在
+ * 各自的管理方法里。
+ */
+interface AttachedWebview {
+  webview: vscode.Webview;
   ready: boolean;
   disposables: vscode.Disposable[];
 }
@@ -90,6 +112,20 @@ const ELAPSED_TICK_MS = 500;
 type RequestChannel = PanelLayer | 'followup';
 
 /**
+ * 在途的调用查询。
+ *
+ * 旧实现只存一个 `AbortController`，于是「在途时又来一次查询」只能靠
+ * `this.callRequest !== undefined` 直接丢弃——用户对 B 点的「调用关系」在 A 的请求
+ * 回来之前会被静默吃掉。加上 `key` 后就能区分「同一查询的重复点击」（返回）与
+ * 「另一个主体的新查询」（抢占：abort 旧的再发新的）。
+ */
+interface CallRequest {
+  controller: AbortController;
+  /** 主体 + 文档版本；相同表示同一查询。 */
+  key: string;
+}
+
+/**
  * 在途请求的表键 = **符号身份 + 通道**。
  *
  * 为什么不能只用通道当键：`inFlight.has(layer)` 的语义是「这个符号的这一层已经在请求」，
@@ -114,16 +150,15 @@ interface InFlight {
   startedAt: number;
 }
 
-/** 层标题（用于复制到剪贴板与日志；与 `panel-model.ts` 的 `SECTION_TITLE` 同口径）。 */
-const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = {
-  L0: '一句话',
-  L1: '在这里的角色',
-  L2: '为什么这么写',
-  L3: '关联与数据流',
-};
+/**
+ * 层标题（用于复制到剪贴板与日志）：**直接复用** `panel-model.ts` 导出的
+ * `SECTION_TITLE`，不再在本地抄一份。分区标题与复制文本、`layerTitle()` 必须
+ * 同口径，复用一份常量后改文案只需改一个文件。
+ */
+const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = SECTION_TITLE;
 
 export interface PanelDeps {
-  /** L2 / L3 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
+  /** 深层解释 / 相关调用 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
   requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup: (
     symbol: PanelSymbol,
@@ -163,6 +198,15 @@ export interface PanelDeps {
    * 不传时退回「`__dirname/../media`」（打包后 `dist/extension.js` 的上一级即扩展根）。
    */
   extensionUri?: vscode.Uri;
+  /**
+   * 这个控制器承载的面板区域：侧栏（默认）或编辑器区。
+   *
+   * 为什么由 deps 而不是每个状态自己决定：同一份 `PanelState` 形状、同一套层请求、
+   * 同一份追问历史要同时服务两种承载。差异只有两处——首屏 HTML 的 `data-mode`
+   * 与 `PanelState.mode` 的初值（编辑器面板顶部要画分级条、不显示归档区）。
+   * 默认 `'sidebar'`，侧栏的行为与引入编辑器面板之前逐字相同。
+   */
+  mode?: PanelMode;
 }
 
 /** 超时哨兵：`Promise.race` 用它区分「真超时」与「请求本身失败」。 */
@@ -214,20 +258,37 @@ export class PanelController {
 
   private readonly deps: PanelDeps;
   private readonly timeoutMs: number;
+  /**
+   * 承载区域。`'editor'` 时 `PanelState.mode` 的初值也是它（`state` 初始化在
+   * 构造函数里，所以必须是实例字段而不是局部变量）。
+   */
+  private readonly mode: PanelMode;
 
   /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
-  private state: PanelState = initialState();
+  private state: PanelState;
   private nextCodeAnalysisId = 0;
   private codeAnalysisRequest?: AbortController;
   private codeAnalysisFollowup?: AbortController;
   private codeAnalysisSelection?: string;
   private codeAnalysisSourceUris: readonly string[] = [];
   private codeAnalysisActions: CodeAnalysisActions = {};
-  private callRequest?: AbortController;
+  private callRequest?: CallRequest;
   private callNavigation?: AbortController;
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
   private readonly views = new Map<PanelViewType, AttachedPanelView>();
+
+  /**
+   * 编辑器区的 `WebviewPanel`（最多一个）。侧栏控制器的它恒为 null，
+   * 只有 `EditorPanelController` 通过 {@link registerEditorWebview} 挂上来。
+   *
+   * 为什么和 `views` 分开放：`AttachedPanelView` 需要 `view.show()` / `view.visible`，
+   * 编辑器面板没有这两个成员，塞进同一个 Map 会让每条既有路径都要加类型判断。
+   * 状态投递仍然只有一份（`pushState` → `post`），两条通道在 `post` 里汇合。
+   */
+  private editor: AttachedWebview | null = null;
+  /** 编辑器面板的宿主句柄。只用于在控制器 `dispose` 时把它一起关掉，避免留下死面板。 */
+  private editorPanelHandle: vscode.WebviewPanel | null = null;
 
   /**
    * 在途请求：`dispose()` 必须全部 abort（任务硬要求 8）。
@@ -261,6 +322,10 @@ export class PanelController {
       deps.panelTimeoutMs !== undefined && Number.isFinite(deps.panelTimeoutMs) && deps.panelTimeoutMs > 0
         ? deps.panelTimeoutMs
         : DEFAULT_PANEL_TIMEOUT_MS;
+    this.mode = deps.mode ?? 'sidebar';
+    // 初始状态用承载区域覆盖 `initialState()` 的默认 `'sidebar'`：编辑器面板的首屏
+    // （第一次 `state` 推送之前）就要按编辑器模式渲染，不能先闪一下侧栏布局。
+    this.state = this.mode === 'sidebar' ? initialState() : { ...initialState(), mode: this.mode };
   }
 
   /* ---------------------------------------------------------------- */
@@ -294,7 +359,7 @@ export class PanelController {
     }
     const mediaUri = this.mediaUri();
     view.webview.options = { enableScripts: true, localResourceRoots: [mediaUri] };
-    view.webview.html = this.renderHtml(view.webview, mediaUri);
+    view.webview.html = this.renderHtml(view.webview, mediaUri, this.mode);
     this.deps.log('panel.resolve', { viewType });
   }
 
@@ -304,18 +369,125 @@ export class PanelController {
     for (const disposable of attachment.disposables) disposable.dispose();
     if (viewType === PANEL_VIEW_TYPE) this.pendingFocusInput = false;
     this.onAnalysisViewsHidden();
-    if (this.views.size === 0) this.abortAll();
+    if (this.views.size === 0 && this.editor === null) this.abortAll();
     this.deps.log('panel.viewDisposed', { viewType });
   }
 
+  /* ---------------------------------------------------------------- */
+  /* 二、编辑器面板（WebviewPanel）的挂载点                              */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 把一个新创建的 `WebviewPanel` 挂到控制器上：设资源根、写 HTML、订阅消息与销毁。
+   *
+   * 由 `src/vscode/editor-panel.ts` 的 `EditorPanelController` 在「当前没有面板」时调用；
+   * 面板已挂载时应由调用方复用，不重复调用（这里再防御一次：已挂载就只把面板露出来）。
+   *
+   * 与侧栏视图的差异只有「谁提供容器」：消息解析（`parseInboundMessage`）、消息分发
+   * （`dispatch`）、状态投递（`pushState` → `post`）全部共用，所以编辑器面板里的分级条、
+   * 追问、重试、定位行为与侧栏逐字一致。
+   *
+   * 监听泄漏的防线：消息订阅与销毁订阅都收进 `attachment.disposables`，面板销毁时
+   * 由 {@link onEditorDisposed} 逐个 dispose，并从 `editor` 槽位摘掉——回调里再用
+   * `this.editor === attachment` 核对一次身份，迟到的消息不会作用到新面板上。
+   */
+  protected attachEditorWebview(panel: vscode.WebviewPanel, preserveFocus: boolean): void {
+    if (this.disposed) {
+      // 控制器已释放：调用方刚建出来的面板不能再挂上来（不关掉就会留一块
+      // 无人管理、仍能发消息的 webview）。
+      panel.dispose();
+      return;
+    }
+    if (this.editor !== null) {
+      panel.dispose();
+      this.editorPanelHandle?.reveal(undefined, preserveFocus);
+      return;
+    }
+    const attachment: AttachedWebview = { webview: panel.webview, ready: false, disposables: [] };
+    this.editor = attachment;
+    this.editorPanelHandle = panel;
+    attachment.disposables.push(
+      panel.webview.onDidReceiveMessage((raw: unknown) => {
+        if (this.editor === attachment) this.onMessage(raw, PANEL_VIEW_TYPE, attachment);
+      }),
+      panel.onDidDispose(() => this.onEditorDisposed(attachment)),
+    );
+    const mediaUri = this.mediaUri();
+    panel.webview.options = { enableScripts: true, localResourceRoots: [mediaUri] };
+    panel.webview.html = this.renderHtml(panel.webview, mediaUri, 'editor');
+    this.deps.log('panel.editor.resolve', {});
+  }
+
+  private onEditorDisposed(attachment: AttachedWebview): void {
+    if (this.editor !== attachment) return;
+    this.editor = null;
+    this.editorPanelHandle = null;
+    for (const disposable of attachment.disposables) disposable.dispose();
+    attachment.disposables.length = 0;
+    this.pendingFocusInput = false;
+    // 编辑器面板关闭时侧栏通常根本没解析过，`views.size === 0` 会走到这里：
+    // 与侧栏视图销毁同一口径，abort 全部在途请求（`abortAll` 自带幂等）。
+    if (this.views.size === 0) this.abortAll();
+    this.deps.log('panel.editor.disposed', {});
+  }
+
+  /** 编辑器面板是否已挂载（子类用它决定「复用」还是「新建」）。 */
+  protected hasEditorWebview(): boolean {
+    return this.editor !== null;
+  }
+
+  /** 让已有面板可见并（可选）抢焦点。没有面板时是空操作。 */
+  protected revealEditor(preserveFocus: boolean): void {
+    this.editorPanelHandle?.reveal(undefined, preserveFocus);
+  }
+
+  /**
+   * 改编辑器面板的标题。面板是「同一块区域」复用的，标题不跟着符号变会让用户
+   * 以为切符号没生效（内容已换、头衔仍是上一个符号）。
+   */
+  protected setEditorTitle(title: string): void {
+    if (this.editorPanelHandle !== null) this.editorPanelHandle.title = title;
+  }
+
+  /** 控制器是否已 dispose。子类的公开方法用它做早退（`disposed` 本身是私有字段）。 */
+  protected isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /** 某一层当前是否还是骨架（编辑器面板打开时只请求骨架层，不重发已有内容）。 */
+  protected layerIsSkeleton(layer: PanelLayer): boolean {
+    return this.state.layers[layer].kind === 'skeleton';
+  }
+
+  /**
+   * 把顶部分级条拨回第一级「详细解释」（协议 key `L1`；不改层内容、不发请求）。
+   *
+   * 编辑器面板切符号时用：`switchSymbol` 会把其余分级重置成骨架（旧符号的内容不能
+   * 挂到新符号上），如果此时 `activeLevel` 还停在上一个符号选的「相关调用」（`L3`），
+   * 正文就只剩 L0（一句话概括）+ 一层没人请求过的骨架——用户看到灰条却不知道要再点一次。
+   * 拨回 `L1` 与 `showSymbol` 请求的 L0/L1 对齐，读到的是「有内容的当前级」。
+   */
+  protected resetActiveLevel(): void {
+    this.state = setActiveLevel(this.state, 'L1');
+  }
+
+  /** 子类记一条日志。`deps` 是父类私有字段，子类不复制一份注入，统一从这个出口走。 */
+  protected log(event: string, data?: Record<string, unknown>): void {
+    this.deps.log(event, data);
+  }
+
   private onAnalysisViewsHidden(): void {
+    // 编辑器面板也是一块可见承载（侧栏收起时用户可能正看着它）。它没有 `visible`
+    // 字段可查，但已经挂载就说明用户主动打开了；宁可让一次背景标签页里的讲解
+    // 继续跑完，也不要因为侧栏被收起而把编辑器区的内容截断成「已停止解释」。
+    if (this.editor !== null) return;
     if ([...this.views.values()].some(({ view }) => view.visible !== false)) return;
     if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。');
     this.stopCodeAnalysisFollowup();
   }
 
   /* ---------------------------------------------------------------- */
-  /* 二、对外方法                                                       */
+  /* 三、对外方法                                                       */
   /* ---------------------------------------------------------------- */
 
   /**
@@ -342,44 +514,7 @@ export class PanelController {
   ): Promise<void> {
     if (this.disposed) return;
     this.resetCodeAnalysis();
-
-    const previousSymbol = this.state.symbol;
-    const previousSymbolId = previousSymbol?.symbolId ?? null;
-    const revisionChanged = previousSymbolId === symbol.symbolId && (
-      this.state.needsRefresh || previousSymbol?.documentRevision !== symbol.documentRevision
-    );
-    this.state = switchSymbol(this.state, symbol);
-    if (revisionChanged) {
-      this.state = { ...this.state, needsRefresh: false, layers: initialState().layers };
-    }
-    // 缺陷 1：切符号必须 abort 旧符号的全部在途请求。
-    //
-    // 仅在 `symbolId` 真的变化时才做：`switchSymbol` 对同一 `symbolId` 只更新元数据
-    // （`panel-model.ts:161`），此时旧请求的结论对新状态仍然有效，abort 掉会让
-    // 「悬停同一符号不同行」这种常见操作平白多一次重请求。唯一判据是
-    // `PanelSymbol.symbolId`——任务要求里唯一可靠的符号身份，不做别的推断。
-    if (previousSymbolId !== symbol.symbolId || revisionChanged) {
-      this.resetCalls();
-      const aborted = this.abortSymbolRequests(previousSymbolId);
-      if (aborted > 0) {
-        this.deps.log('panel.symbolSwitched.abort', { from: previousSymbolId, aborted });
-      }
-    }
-    if (opts.presets !== undefined) {
-      this.state = setPresets(this.state, opts.presets);
-    } else {
-      // 预置问题必须**每次切符号都重算**：`switchSymbol` 把 `presets` 重置成 `[]`
-      // （`panel-model.ts` 的实现），不在这里补就永远是空的——`generatePresets`
-      // 此前生产零调用方，面板上的「推荐：」一行因此从不出现。
-      //
-      // 输入只有 `name` 与（可能有的）`kind`：`trap`（来自 L1）、`callerCount`
-      // （跨文件索引，恒 null）、`returnType` / `paramNames`（要解析签名）此刻都拿
-      // 不到。`presetInputOf` 对缺字段一律填 `null`/空数组、不伪造，于是结果退化成
-      // 「基于名字和种类的通用问题」，而兜底那条永远存在——不会空一行。
-      //
-      // 调用方显式传 `opts.presets` 时以它为准（拿到 L1 trap 之后再算更贴切的一版）。
-      this.state = setPresets(this.state, presetsForSymbol(symbol));
-    }
+    this.enterSymbol(symbol, opts.presets);
     this.deps.log('panel.showSymbol', {
       symbolId: symbol.symbolId,
       preserveFocus: opts.preserveFocus,
@@ -405,6 +540,68 @@ export class PanelController {
       await this.requestLayer(opts.autoLayer);
     }
     if (opts.showCallRelationships === true && this.state.symbol === symbol) await this.loadCalls();
+  }
+
+  /**
+   * 「切到这个符号」的全部**本地状态**变更：清选区讲解、`switchSymbol`、按需 abort
+   * 旧符号在途请求、重算预置问题。**不发任何 webview 消息、不请求任何层**。
+   *
+   * 为什么不把它留在 {@link showSymbol} 里：编辑器面板（`src/vscode/editor-panel.ts`
+   * 的 `EditorPanelController`）是 `PanelController` 的子类，它的 `showSymbol` 不展开
+   * 侧栏视图、而是把状态推给 `WebviewPanel`。两条路径除了「谁来展示」之外这一段完全
+   * 相同，抽出来两边共用，改归档/abort/预置口径时只改一处。
+   *
+   * 返回值：**四层内容被重置**（符号身份变了，或同一符号的源码版本变了）时返回切换
+   * 前的符号；否则返回 `null`。编辑器面板用它决定「要不要把分级条拨回第一级
+   * （详细解释）」——层内容被清空后，旧符号选中的「深入解释 / 相关调用」会变成没人
+   * 请求过的骨架，留着只会让用户看到灰条却不知道要再点一次。
+   *
+   * 判据必须是 `symbolId` + `revisionChanged`，不能比较符号对象引用：`switchSymbol`
+   * 对同一 `symbolId` 也会返回新对象（`{ ...state, symbol: next }`），而调用方
+   * 每次悬停都会构造新对象——按引用判会把「同一符号重开」也当成切换，用户刚选的
+   * 分级会被无谓拨回。
+   */
+  protected enterSymbol(symbol: PanelSymbol, presets?: readonly string[]): PanelSymbol | null {
+    const previousSymbol = this.state.symbol;
+    const previousSymbolId = previousSymbol?.symbolId ?? null;
+    const revisionChanged = previousSymbolId === symbol.symbolId && (
+      this.state.needsRefresh || previousSymbol?.documentRevision !== symbol.documentRevision
+    );
+    this.state = switchSymbol(this.state, symbol);
+    const switched = previousSymbol !== null
+      && (previousSymbol.symbolId !== symbol.symbolId || revisionChanged);
+    if (revisionChanged) {
+      this.state = { ...this.state, needsRefresh: false, layers: initialState().layers };
+    }
+    // 缺陷 1：切符号必须 abort 旧符号的全部在途请求。
+    //
+    // 仅在 `symbolId` 真的变化时才做：`switchSymbol` 对同一 `symbolId` 只更新元数据
+    // （`panel-model.ts:161`），此时旧请求的结论对新状态仍然有效，abort 掉会让
+    // 「悬停同一符号不同行」这种常见操作平白多一次重请求。唯一判据是
+    // `PanelSymbol.symbolId`——任务要求里唯一可靠的符号身份，不做别的推断。
+    if (previousSymbolId !== symbol.symbolId || revisionChanged) {
+      this.resetCalls();
+      const aborted = this.abortSymbolRequests(previousSymbolId);
+      if (aborted > 0) {
+        this.deps.log('panel.symbolSwitched.abort', { from: previousSymbolId, aborted });
+      }
+    }
+    if (presets !== undefined) {
+      this.state = setPresets(this.state, presets);
+    } else {
+      // 预置问题必须**每次切符号都重算**：`switchSymbol` 把 `presets` 重置成 `[]`
+      // （`panel-model.ts` 的实现），不在这里补就永远是空的——`generatePresets`
+      // 此前生产零调用方，面板上的「推荐：」一行因此从不出现。
+      //
+      // 输入只有 `name` 与（可能有的）`kind`：`trap`（来自详细解释层 L1）、`callerCount`
+      // （跨文件索引，恒 null）、`returnType` / `paramNames`（要解析签名）此刻都拿
+      // 不到。`presetInputOf` 对缺字段一律填 `null`/空数组、不伪造，于是结果退化成
+      // 「基于名字和种类的通用问题」，而兜底那条永远存在——不会空一行。
+      //
+      // 调用方显式传 `opts.presets` 时以它为准（拿到详细解释的 trap 之后再算更贴切的一版）。
+      this.state = setPresets(this.state, presetsForSymbol(symbol));
+    }
+    return switched ? previousSymbol : null;
   }
 
   async showCodeAnalysis(
@@ -460,7 +657,7 @@ export class PanelController {
     }
   }
 
-  private resetCodeAnalysis(): void {
+  protected resetCodeAnalysis(): void {
     this.codeAnalysisRequest?.abort();
     this.codeAnalysisRequest = undefined;
     this.codeAnalysisFollowup?.abort();
@@ -532,46 +729,131 @@ export class PanelController {
   }
 
   private resetCalls(): void {
-    this.callRequest?.abort();
+    this.callRequest?.controller.abort();
     this.callRequest = undefined;
     this.callNavigation?.abort();
     this.callNavigation = undefined;
     this.callLocations = new Map();
-    if (this.state.incomingCalls !== undefined || this.state.outgoingCalls !== undefined) {
-      this.state = { ...this.state, incomingCalls: undefined, outgoingCalls: undefined };
+    if (this.state.incomingCalls !== undefined || this.state.outgoingCalls !== undefined
+      || this.state.callGraph !== undefined) {
+      this.state = { ...this.state, incomingCalls: undefined, outgoingCalls: undefined, callGraph: undefined };
     }
   }
 
   /** The webview holds only opaque IDs. Paths and ranges stay in the extension host. */
   private async loadCalls(): Promise<void> {
+    if (this.disposed) return;
     const { symbol, needsRefresh, codeAnalysis } = this.state;
+    // 「支持面」判定与 `requestLayer` 同源：L3 在 ArkTS/TS 上永远不可能有结果，
+    // 发出去只会白扣一次查询、再显示一个本可避免的失败。这里直接落到一句与层置灰
+    // 同文案的提示（调用清单只有 `message` 一种「不加载」形态），webview 的
+    // `refresh-calls`（「刷新」按钮）也经过这里。
+    const unsupported = symbol === null || codeAnalysis !== undefined
+      ? null
+      : layerStateForUnsupported('L3', symbol.languageId);
+    if (unsupported !== null) {
+      this.deps.log('panel.calls.unsupported', { languageId: symbol?.languageId ?? '' });
+      const note: CallSectionState = { kind: 'message', message: unsupported.message };
+      this.state = { ...this.state, incomingCalls: note, outgoingCalls: note, callGraph: undefined };
+      this.pushState();
+      return;
+    }
+    // 查询的身份键：同一符号的同一版本重复点「刷新」直接返回，不同主体**抢占**
+    // （abort 旧的再发新的）而不是丢弃。旧实现在在途时 `return`，于是「A 的调用
+    // 请求还没回来，用户又对 B 点了调用关系」会把 B 的查询静默吃掉，最后落地的是 A。
+    const source: CallQuerySource = codeAnalysis === undefined ? 'panel' : 'code-analysis';
+    const key = source === 'panel'
+      ? (symbol === null ? '' : `${source}\u0000${symbol.symbolId}\u0000${symbol.documentVersion ?? -1}`)
+      : `${source}\u0000${this.state.codeAnalysis?.id ?? -1}\u0000${this.codeAnalysisSelection ?? ''}`;
+    if (this.callRequest?.key === key) return;
+
     const find = codeAnalysis === undefined
       ? (symbol !== null && !needsRefresh && this.deps.findCalls !== undefined
         ? (signal: AbortSignal) => this.deps.findCalls!(symbol, signal) : undefined)
       : (codeAnalysis.canShowCalls ? this.codeAnalysisActions.findCalls : undefined);
-    if (this.disposed || find === undefined || this.callRequest !== undefined) return;
-    this.resetCalls();
+    if (find === undefined) return;
+
+    // 抢占在途请求：它的结果已无意义，而且留着它会让新请求排队等一个过期的答案。
+    // **必须真的 abort 旧的**：结果虽会按 controller 身份被丢弃，但 clangd 查询与
+    // `withTimeout` 的定时器会继续跑满（最长 8s）。同 symbolId 仅版本变化时尤其容易
+    // 踩到——那条路径不经过 `enterSymbol`/`resetCalls`，没有别的地方替你 abort。
+    this.callRequest?.controller.abort();
     const controller = new AbortController();
-    this.callRequest = controller;
-    this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' } };
+    this.callRequest = { controller, key };
+    this.callLocations = new Map();
+    this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' }, callGraph: undefined };
     this.pushState();
     try {
       const result = await this.withTimeout(find(controller.signal), controller);
-      if (this.callRequest !== controller) return;
+      if (this.callRequest?.controller !== controller) return;
       this.callLocations = result.locations;
-      this.state = { ...this.state, incomingCalls: result.incoming, outgoingCalls: result.outgoing };
-      this.deps.log('panel.calls.loaded', { count: this.callLocations.size });
+      // 主体随结果回来（`CallRelationships.subject`），不再从 `this.state.symbol` 反推：
+      // 代码分析路径查询的是编辑器选区里的 B，而 `state.symbol` 可能还是面板里的 A。
+      this.state = {
+        ...this.state,
+        incomingCalls: result.incoming,
+        outgoingCalls: result.outgoing,
+        callGraph: this.buildCallGraph(result),
+      };
+      this.deps.log('panel.calls.loaded', {
+        count: this.callLocations.size,
+        subjectId: result.subject?.symbolId ?? '',
+        source,
+        graphEdges: this.state.callGraph?.kind === 'ready' ? this.state.callGraph.graph.edges.length : 0,
+      });
     } catch (err) {
-      if (this.callRequest !== controller) return;
+      if (this.callRequest?.controller !== controller) return;
       this.deps.log('panel.calls.failed', { error: errorText(err) });
-      const message = { kind: 'message', message: '调用关系查询失败或超时，请等待 C++ 索引后刷新。' } as const;
-      this.state = { ...this.state, incomingCalls: message, outgoingCalls: message };
+      // 文案不写「C++ 索引」：调用关系对 C/C++ 走 clangd，对其他支持的语言走各自的
+      // 语言服务；写死一种语言的索引，其他语言的读者会以为自己等错了东西。
+      const message: CallSectionState = {
+        kind: 'message',
+        message: '调用关系查询失败或超时，索引就绪后可点「刷新」重试。',
+      };
+      this.state = { ...this.state, incomingCalls: message, outgoingCalls: message, callGraph: undefined };
     } finally {
-      if (this.callRequest === controller) {
+      if (this.callRequest?.controller === controller) {
         this.callRequest = undefined;
         this.pushState();
       }
     }
+  }
+
+  /**
+   * 由刚拿到的调用关系造一张小图（`core/project/graph.ts`）。
+   *
+   * **主体必须由参数传入**，不能读 `this.state.symbol`——旧实现正是从这里取主体，
+   * 而查询来自另一个符号，于是图中心是 A、边来自 B。没有主体（`unavailable` 的
+   * 结果）时不造图。
+   *
+   * 证据翻译在这层做：`toReadingGraph` 拿不到 `vscode.Uri`，而 `callLocations`
+   * 里存的是绝对路径。相对路径按工作区根算（`relativePathOf`），与地图、阅读路径
+   * 同一个口径——三处若各算各的，同一个文件在图里与在地图里会是两个不同的字符串。
+   *
+   * 没有图的合法情形（缺 clangd、只有调用组但没有位置）返回 `undefined`，webview
+   * 据此不显示图区，而不是显示一个空框。
+   */
+  private buildCallGraph(result: CallRelationships): CallGraphState | undefined {
+    const subject = result.subject;
+    if (subject === undefined) return undefined;
+    const site = (id: string): GraphCallSite | null => {
+      const location = result.locations.get(id);
+      if (location === undefined) return null;
+      return { relPath: relativePathOf(location.uri), line: location.range.start.line + 1 };
+    };
+    const graph = toReadingGraph({
+      subject: {
+        symbolId: subject.symbolId,
+        name: subject.name,
+        relPath: subject.relPath,
+        line: subject.line,
+        ...(subject.kind !== undefined ? { kind: subject.kind } : {}),
+      },
+      incoming: result.incoming,
+      outgoing: result.outgoing,
+      site,
+    });
+    return graph === null ? undefined : { kind: 'ready', graph };
   }
 
   private async jumpToCall(id: string): Promise<void> {
@@ -583,6 +865,36 @@ export class PanelController {
     try {
       await this.withTimeout(this.deps.revealCall(location, controller.signal), controller);
       if (this.callNavigation === controller) this.deps.log('panel.calls.jump', { kind: location.definition ? 'definition' : 'site' });
+    } catch (err) {
+      if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
+    } finally {
+      if (this.callNavigation === controller) this.callNavigation = undefined;
+    }
+  }
+
+  /**
+   * 小图节点 → 源码。节点只有「相对路径 + 1-based 行号」，没有 `CallLocation`，
+   * 所以不能走 `jumpToCall`。路径在这里再校验一次（`parseInboundMessage` 已经挡过
+   * 绝对路径与 `..`）：这一层是真正拼 `Uri` 的地方，多一道检查的成本只有一次正则。
+   */
+  private async jumpToGraphNode(path: string, line: number): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (folders.length !== 1 || folders[0] === undefined) {
+      this.notifyUser('工作区不是单一目录，无法从图里定位。', 'warning');
+      return;
+    }
+    this.callNavigation?.abort();
+    const controller = new AbortController();
+    this.callNavigation = controller;
+    try {
+      const uri = vscode.Uri.joinPath(folders[0].uri, ...path.split('/'));
+      const document = await vscode.workspace.openTextDocument(uri);
+      controller.signal.throwIfAborted();
+      const lineIndex = Math.max(0, Math.min(line - 1, document.lineCount - 1));
+      const range = document.lineAt(lineIndex).range;
+      const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
+      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+      if (this.callNavigation === controller) this.deps.log('panel.graph.jump', { path, line });
     } catch (err) {
       if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
     } finally {
@@ -621,6 +933,40 @@ export class PanelController {
     await this.requestLayer(layer);
   }
 
+  /**
+   * 编辑器面板顶部的分级切换（`set-level`；协议 key 为 L1/L2/L3，用户看到的是
+   * 「详细解释 / 深入解释 / 相关调用」）。**只请求被点的那一层**。
+   *
+   * 三条约束（与任务要求逐条对应）：
+   * 1. **不预请求**：点「深入解释」（L2）只发 L2，「相关调用」（L3）仍是骨架等用户
+   *    自己点——预请求会让一次点击变成多次计费，也和「点哪个看哪个」的交互承诺不符。
+   * 2. **已有内容不重发**：该层已是 `content` 时只切 `activeLevel` 并重推状态，
+   *    不发请求。判定放在这里而不是 `requestLayer` 里，是因为 `retry` 需要能强制
+   *    重发（失败后的重试）；两者共用 `requestLayer` 会让「重试」也被吞掉。
+   * 3. 只对**当前符号**生效：`set-level` 不带符号身份，切到别的符号后旧消息到达时
+   *    由 `requestLayer` 自己的符号校验/去重兜住（它按「符号 + 层」建键）。
+   *
+   * L0 不在协议里（见 `PanelLevel`）；webview 只发 L1/L2/L3（短标签见 `media/panel.js`
+   * 的 `LEVEL_LABELS`）。
+   */
+  async setLevel(level: PanelLevel): Promise<void> {
+    if (this.disposed) return;
+    // 入参类型就是 `PanelLevel`（L1–L3），L0 在编译期进不来；运行期的严格校验在
+    // `parseInboundMessage`（非法值返回 null，控制器不触碰状态）。这里不再重复判。
+    this.state = setActiveLevel(this.state, level);
+    this.pushState();
+    if (this.state.symbol === null) return;
+    // 已有内容（或该层正失败/不支持）时不重发：只有 skeleton 才值得为它打一次网关。
+    // failed 也不自动重发——用户想重试有一个明确的「重试」按钮，自动重发会让
+    // 「切一下分级」意外触发一次可能再次失败的请求。
+    const current = this.state.layers[level];
+    if (current.kind !== 'skeleton') {
+      this.deps.log('panel.setLevel.cached', { level });
+      return;
+    }
+    await this.requestLayer(level);
+  }
+
   /** `hoverAi.clearChat`：真删当前符号对话（面板关闭不算，03 §4.4 第 1597 行）。 */
   clearChat(): void {
     if (this.disposed) return;
@@ -656,6 +1002,12 @@ export class PanelController {
 
     this.resetCodeAnalysis();
     this.resetCalls();
+    // 先关编辑器面板再 abort：`panel.dispose()` 会同步触发 `onDidDispose` →
+    // `onEditorDisposed`，那里在 `views.size === 0` 时会再跑一次 `abortAll`（幂等）。
+    // 反过来的顺序会让 `abortAll` 的 `pushState` 打到一块即将被销毁的 webview 上。
+    const editorPanel = this.editorPanelHandle;
+    this.editorPanelHandle = null;
+    if (editorPanel !== null) editorPanel.dispose();
     this.abortAll();
     this.stopElapsedTimer();
     for (const attachment of this.views.values()) {
@@ -673,14 +1025,18 @@ export class PanelController {
   }
 
   /* ---------------------------------------------------------------- */
-  /* 三、消息处理（webview 是不可信输入，任务硬要求 6）                  */
+  /* 四、消息处理（webview 是不可信输入，任务硬要求 6）                  */
   /* ---------------------------------------------------------------- */
 
   /**
    * 任何消息处理异常都只记日志，**不弹通知**：webview 侧脚本可能被用户修改、
    * 可能是旧版本缓存，异常不该打断编辑器。
    */
-  private onMessage(raw: unknown, viewType: PanelViewType, attachment: AttachedPanelView): void {
+  private onMessage(
+    raw: unknown,
+    viewType: PanelViewType,
+    attachment: AttachedPanelView | AttachedWebview,
+  ): void {
     try {
       const message = parseInboundMessage(raw);
       if (message === null) {
@@ -713,6 +1069,7 @@ export class PanelController {
       if (message.type === 'clear-chat') this.clearChat();
       if (message.type === 'refresh-calls') void this.loadCalls();
       if (message.type === 'jump-to-call') void this.jumpToCall(message.id);
+      if (message.type === 'jump-to-graph-node') void this.jumpToGraphNode(message.path, message.line);
       const actions = this.codeAnalysisActions;
       const review = this.state.codeAnalysis;
       let task: Promise<void> | undefined;
@@ -740,6 +1097,11 @@ export class PanelController {
       case 'jump-to-call':
         void this.jumpToCall(message.id);
         return;
+      case 'jump-to-graph-node':
+        // 小图也在「代码解读」模式下可见，而那条分支在上面已经 return；两条通道
+        // 都要处理，否则在解读区点节点没反应。侧栏普通模式走这里。
+        void this.jumpToGraphNode(message.path, message.line);
+        return;
       case 'copy':
         void this.copyAll();
         return;
@@ -755,6 +1117,12 @@ export class PanelController {
         return;
       case 'expand-archived':
         this.expandArchived(message.symbolId);
+        return;
+      case 'set-level':
+        // 编辑器面板顶部分级切换。侧栏也会收到（`parseInboundMessage` 不按 mode 区分），
+        // 但侧栏没有分级条、发不出这条消息；即便收到，`setLevel` 只改一个侧栏不读的
+        // 字段，侧栏渲染器不会据此改变任何东西——安全。
+        void this.setLevel(message.level);
         return;
     }
   }
@@ -775,12 +1143,13 @@ export class PanelController {
    * 局限（受现有 `PanelState` 形状所限，`panel-model.ts` 不在本次授权内）：
    * 1. 没有「只读地看归档、同时保留当前符号」的表达，所以这是一次真正的**切回**：
    *    面板当前符号变成被展开的那个符号，头部标题随之变化。
-   * 2. `switchSymbol` 会把 `layers` 重置为骨架（旧符号的 L2/L3 不能挂到新符号上）。
-   *    这里补请求 L0/L1 把面板从四个骨架里救出来。**这两层没有任何缓存，就是两次真实的
+   * 2. `switchSymbol` 会把 `layers` 重置为骨架（旧符号的深层解释与相关调用不能挂到
+   *    新符号上）。这里补请求 L0/L1（一句话概括 + 详细解释）把面板从四个骨架里救出来。
+   *    **这两层没有任何缓存，就是两次真实的
    *    网关请求**（`03 §4.2` 第 1466 行的「渲染标题 + L0/L1 + L2 骨架」描述的是**渲染顺序**，
    *    不是「L0/L1 已就绪」；原注释把它读成「0ms 出内容」是误读，见
    *    `docs/notes/commander-open-issues.md` §44.1）。
-   *    L2/L3 保持骨架，等用户自己深入或重试，与首次打开符号的行为一致。
+   *    其余两层保持骨架，等用户自己深入或重试，与首次打开符号的行为一致。
    *
    * 找不到 `symbolId` 时不抛错、不改状态，只记日志（webview 可能持有过期列表）。
    */
@@ -807,18 +1176,19 @@ export class PanelController {
     void this.requestLayer('L1');
   }
 
-  private onReady(viewType: PanelViewType, attachment: AttachedPanelView): void {
+  private onReady(viewType: PanelViewType, attachment: AttachedPanelView | AttachedWebview): void {
     attachment.ready = true;
-    this.postToView(attachment.view, { type: 'state', payload: this.state });
+    const webview = 'view' in attachment ? attachment.view.webview : attachment.webview;
+    this.postToWebview(webview, { type: 'state', payload: this.state });
     if (viewType === PANEL_VIEW_TYPE && this.pendingFocusInput) {
       this.pendingFocusInput = false;
-      this.postToView(attachment.view, { type: 'focus-input', presets: [...this.state.presets] });
+      this.postToWebview(webview, { type: 'focus-input', presets: [...this.state.presets] });
     }
     this.deps.log('panel.ready', { viewType });
   }
 
   /* ---------------------------------------------------------------- */
-  /* 四、动作实现                                                       */
+  /* 五、动作实现                                                       */
   /* ---------------------------------------------------------------- */
 
   /** 追问。带最近 2 轮上下文（03 §4.4 第 1556–1558 行）。 */
@@ -885,6 +1255,28 @@ export class PanelController {
     const key = channelKey(symbol.symbolId, layer);
     if (this.inFlight.has(key)) {
       this.deps.log('panel.layer.busy', { layer });
+      return;
+    }
+
+    // 「支持面」判定在**发请求之前**：L3 在 ArkTS/TS 上永远不可能有结果，发出去只会
+    // 白扣一次额度、再显示一个本可避免的失败。判定是纯函数（`layerStateForUnsupported`），
+    // 与命令层 `showRelations` 的拦截同源；这里补上是因为悬停卡片的「相关调用」、
+    // `openPanel` 的四层并发、编辑器面板的分级切换都直接走 `requestLayer`，不经过命令层。
+    // 置 `unsupported` 后立即返回，状态与「置灰且提示原因」一致（webview 的
+    // `panel-unsupported` 分支此时才真正可达）。
+    const unsupported = layerStateForUnsupported(layer, symbol.languageId);
+    if (unsupported !== null) {
+      // 已经有内容的层不被「不支持」覆盖：`symbol.languageId` 可能是后来才补上的
+      // （先经 `layerStateForUnsupported` 的「拿不到语言就按支持处理」拿到过一次内容），
+      // 把已显示的讲解换成一句置灰提示，等于用状态变化抹掉用户正在读的东西。没有内容时
+      // 才置 `unsupported`，让 webview 的 `panel-unsupported` 分支显示置灰与原因。
+      if (this.state.layers[layer].kind === 'content') {
+        this.deps.log('panel.layer.unsupported.kept', { layer, languageId: symbol.languageId ?? '' });
+        return;
+      }
+      this.state = setLayer(this.state, layer, unsupported);
+      this.deps.log('panel.layer.unsupported', { layer, languageId: symbol.languageId ?? '' });
+      this.pushState();
       return;
     }
 
@@ -1072,7 +1464,7 @@ export class PanelController {
   }
 
   /* ---------------------------------------------------------------- */
-  /* 五、请求编排（任务硬要求 7：panelTimeoutMs + Promise.race）          */
+  /* 六、请求编排（任务硬要求 7：panelTimeoutMs + Promise.race）          */
   /* ---------------------------------------------------------------- */
 
   /**
@@ -1264,15 +1656,28 @@ export class PanelController {
     this.post({ type: 'state', payload: this.state });
   }
 
+  /**
+   * 投递一份出站消息给**所有已握手**的承载（侧栏视图 + 编辑器面板）。
+   *
+   * `focus-input` 只发给侧栏主视图：编辑器面板不在 `views` 里（它是独立的
+   * `WebviewPanel`，见 `editor-panel.ts`），而侧栏将来若再加并列视图，抢焦点的也应当
+   * 只有用户当前盯着的那一个。
+   */
   private post(message: PanelOutboundMessage): void {
     for (const [viewType, attachment] of this.views) {
       if (!attachment.ready || (message.type === 'focus-input' && viewType !== PANEL_VIEW_TYPE)) continue;
       this.postToView(attachment.view, message);
     }
+    if (this.editor !== null && this.editor.ready) this.postToWebview(this.editor.webview, message);
   }
 
   private postToView(view: vscode.WebviewView, message: PanelOutboundMessage): void {
-    void view.webview.postMessage(message).then(
+    this.postToWebview(view.webview, message);
+  }
+
+  /** `WebviewView` 与 `WebviewPanel` 的共同部分：`webview.postMessage` + 失败只记日志。 */
+  private postToWebview(webview: vscode.Webview, message: PanelOutboundMessage): void {
+    void webview.postMessage(message).then(
       (delivered) => {
         if (!delivered) this.deps.log('panel.post.undelivered', { type: message.type });
       },
@@ -1321,7 +1726,7 @@ export class PanelController {
    * 用户/模型文本一律不进 HTML：页面只有固定的 shell，内容由 `panel.js` 用
    * `textContent` 渲染（防 XSS）。这里唯一动态的字符串是 nonce 与 URI。
    */
-  private renderHtml(webview: vscode.Webview, mediaUri: vscode.Uri): string {
+  private renderHtml(webview: vscode.Webview, mediaUri: vscode.Uri, mode: PanelMode = 'sidebar'): string {
     const nonce = makeNonce();
     const csp = [
       "default-src 'none'",
@@ -1333,6 +1738,12 @@ export class PanelController {
 
     // 窄面板断点由 panel-model 的常量给出（03 §4.3 要点 5），通过 meta 传给 panel.js，
     // 避免两边各写一个 320 后漂移。
+    //
+    // `data-mode` 标出这块 shell 属于哪种承载：它不驱动渲染（首屏之后一律由
+    // `PanelState.mode` 驱动 `panel.js`），但它是「编辑器面板没有先按侧栏渲染」
+    // 的锚点——单测与端到端用例都按这个属性核对开的是编辑器区，将来若需要
+    // 仅对编辑器面板生效的 CSS 也可以挂在这里。侧栏默认 `'sidebar'`，于是侧栏的
+    // HTML 与引入编辑器面板之前逐字相同。
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1344,7 +1755,7 @@ export class PanelController {
 <title>Hover AI 讲解</title>
 </head>
 <body>
-<div id="root" class="panel-root" data-state="empty"></div>
+<div id="root" class="panel-root" data-mode="${mode}" data-state="empty"></div>
 <script nonce="${nonce}" src="${scriptUri.toString()}"></script>
 </body>
 </html>`;
@@ -1368,7 +1779,7 @@ function layerPlainText(state: LayerState): string | null {
   }
 }
 
-/** 给接线者：层的中文标题（`retryThis` 之类命令若要提示「正在重试 L2」可直接用）。 */
+/** 给接线者：层的用户可见标题（`retryThis` 之类命令若要提示「正在重试详细解释」可直接用）。 */
 export function layerTitle(layer: PanelLayer): string {
   return LAYER_TITLE[layer];
 }

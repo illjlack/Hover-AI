@@ -37,9 +37,12 @@ function singleNotice(notices: readonly ClampNotice[], key: string): ClampNotice
 
 // ---------------------------------------------------------------- 默认值
 
-test('DEFAULT_HOVER_SETTINGS: 18 项逐条对齐 03 §7.3', () => {
-  // 这 18 个值必须与 03 §7.3 的清单表逐字一致；改任何一项都要先改文档。
+test('DEFAULT_HOVER_SETTINGS: 20 项逐条对齐 03 §7.3（外加 followupTools 与 hoverCompact）', () => {
+  // 前 18 项必须与 03 §7.3 的清单表逐字一致；改任何一项都要先改文档。
+  // 第 19、20 项是 03 §7.3 旧表外新增的开关（`followupTools` / `hoverCompact`），
+  // 规格的唯一来源是 `core/config.ts` 的接口注释与 `package.json` 的清单。
   assert.equal(DEFAULT_HOVER_SETTINGS.enabled, true);
+  assert.equal(DEFAULT_HOVER_SETTINGS.followupTools, true);
   assert.deepEqual(DEFAULT_HOVER_SETTINGS.enabledLanguages, ['cpp', 'c']);
   assert.equal(DEFAULT_HOVER_SETTINGS.baseUrl, 'http://gateway.example.invalid');
   assert.equal(DEFAULT_HOVER_SETTINGS.model, 'deepseek-v4.1-flash');
@@ -49,6 +52,7 @@ test('DEFAULT_HOVER_SETTINGS: 18 项逐条对齐 03 §7.3', () => {
   assert.equal(DEFAULT_HOVER_SETTINGS.hoverDelayMs, 0);
   assert.equal(DEFAULT_HOVER_SETTINGS.hardTimeoutMs, 2500);
   assert.equal(DEFAULT_HOVER_SETTINGS.hoverMaxLines, 0);
+  assert.equal(DEFAULT_HOVER_SETTINGS.hoverCompact, true);
   assert.equal(DEFAULT_HOVER_SETTINGS.prefetchDelayMs, 500);
   assert.equal(DEFAULT_HOVER_SETTINGS.dailyCallLimit, 1500);
   assert.equal(DEFAULT_HOVER_SETTINGS.monthlyCallLimit, 20_000);
@@ -73,8 +77,9 @@ test('HOVER_NUMBER_KEYS: 恰好 12 个数值项，与 HoverSettings 的 number �
   for (const key of HOVER_NUMBER_KEYS) {
     assert.equal(typeof DEFAULT_HOVER_SETTINGS[key], 'number', `${key} 的默认值应是 number`);
   }
-  // 18 项 = 12 数值 + 1 boolean + 1 string[] + 2 string + 2 enum。
-  assert.equal(Object.keys(DEFAULT_HOVER_SETTINGS).length, 18);
+  // 20 项 = 12 数值 + 3 boolean（enabled / followupTools / hoverCompact）+ 1 string[]
+  // + 2 string + 2 enum。
+  assert.equal(Object.keys(DEFAULT_HOVER_SETTINGS).length, 20);
 });
 
 // ---------------------------------------------------------------- 空输入
@@ -110,6 +115,7 @@ test('normalizeHoverSettings: 返回的是独立对象，改它不污染默认�
 test('normalizeHoverSettings: 合法值原样保留，不产生 notice', () => {
   const raw: Partial<Record<keyof HoverSettings, unknown>> = {
     enabled: false,
+    followupTools: false,
     enabledLanguages: ['cpp'],
     baseUrl: 'http://example.internal',
     model: 'other-model',
@@ -119,6 +125,7 @@ test('normalizeHoverSettings: 合法值原样保留，不产生 notice', () => {
     hoverDelayMs: 300,
     hardTimeoutMs: 5000,
     hoverMaxLines: 12,
+    hoverCompact: false,
     prefetchDelayMs: 0,
     dailyCallLimit: 100,
     monthlyCallLimit: 1000,
@@ -214,6 +221,7 @@ test('数值项：NaN / Infinity 回退默认值并记 notice', () => {
 test('归一化绝不抛错：全部字段同时喂垃圾值', () => {
   const garbage: Partial<Record<keyof HoverSettings, unknown>> = {
     enabled: 'yes',
+    followupTools: 'yes',
     enabledLanguages: 'cpp',
     baseUrl: 42,
     model: '',
@@ -223,6 +231,7 @@ test('归一化绝不抛错：全部字段同时喂垃圾值', () => {
     hoverDelayMs: [],
     hardTimeoutMs: Number.NaN,
     hoverMaxLines: -1,
+    hoverCompact: 'yes',
     prefetchDelayMs: Infinity,
     dailyCallLimit: -Infinity,
     monthlyCallLimit: true,
@@ -233,8 +242,8 @@ test('归一化绝不抛错：全部字段同时喂垃圾值', () => {
     cacheMaxMb: 0,
   };
   const { settings, notices } = normalizeHoverSettings(garbage);
-  // 每个字段都被修正：18 项全部有 notice。
-  assert.equal(notices.length, 18, `18 项都应记录 notice，实际：${JSON.stringify(notices.map((n) => n.key))}`);
+  // 每个字段都被修正：20 项全部有 notice。
+  assert.equal(notices.length, 20, `20 项都应记录 notice，实际：${JSON.stringify(notices.map((n) => n.key))}`);
   // 全部修正值必须落在合法域内。
   assert.equal(settings.enabled, true);
   assert.deepEqual(settings.enabledLanguages, ['cpp', 'c']);
@@ -242,6 +251,7 @@ test('归一化绝不抛错：全部字段同时喂垃圾值', () => {
   assert.equal(settings.model, 'deepseek-v4.1-flash');
   assert.equal(settings.authMode, 'secretStorage');
   assert.equal(settings.logLevel, 'info');
+  assert.equal(settings.hoverCompact, true);
 });
 
 // ---------------------------------------------------------------- 非数值项

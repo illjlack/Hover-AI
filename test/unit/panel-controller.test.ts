@@ -189,7 +189,7 @@ function makeView(): FakeView {
 }
 
 /** 一个符号；`bodyHash` 固定 `null`，与本文件断言无关。 */
-function sym(symbolId: string, name = symbolId): PanelSymbol {
+function sym(symbolId: string, name = symbolId, languageId?: string): PanelSymbol {
   return {
     symbolId,
     name,
@@ -197,6 +197,7 @@ function sym(symbolId: string, name = symbolId): PanelSymbol {
     relPath: `src/${name}.cpp`,
     line: 1,
     bodyHash: null,
+    ...(languageId === undefined ? {} : { languageId }),
   };
 }
 
@@ -218,7 +219,7 @@ interface HarnessDeps {
 
 interface Harness {
   controller: Pick<Awaited<typeof panelPromise>['PanelController']['prototype'], 'showCodeAnalysis' | 'selectionChanged'> & {
-    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel-left'): void;
+    resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel'): void;
     showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>;
     retry(layer: PanelLayer): Promise<void>;
     dispose(): void;
@@ -433,6 +434,76 @@ test('缺陷1：切符号后旧符号的追问答案不追加到新符号的对�
 });
 
 /* ------------------------------------------------------------------ */
+/* 支持面：L3 在 ArkTS/TS 上置灰，不白付一次网关                        */
+/* ------------------------------------------------------------------ */
+
+test('支持面：ArkTS 符号请求 L3 → 直接置 unsupported，依赖层一次都没被调用', async () => {
+  const h = await setup();
+  // autoLayer: 'L3' 走的是与「相关调用」链接同一条 `showSymbol` → `requestLayer` 路径。
+  await h.controller.showSymbol(sym('A', 'A', 'arkts'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.deepEqual(layerOf(h.view.latestState(), 'L3'), {
+    kind: 'unsupported',
+    message: '当前语言暂不支持调用关系',
+  });
+  assert.ok(
+    h.layerCalls.every((call) => call.layer !== 'L3'),
+    `L3 不应到达依赖层（实际调用：${h.layerCalls.map((c) => c.layer).join(',')}）`,
+  );
+  assert.ok(h.logs.some((entry) => entry.event === 'panel.layer.unsupported'));
+});
+
+test('支持面：C++ 符号的 L3 照常请求（绝不误伤支持的语言）', async () => {
+  // 默认 `requestLayer` 会挂起直到 abort；这里只要证明请求真的到了依赖层。
+  const h = await setup();
+  void h.controller.showSymbol(sym('A', 'A', 'cpp'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.ok(h.layerCalls.some((call) => call.layer === 'L3'), 'cpp 的 L3 必须正常发出');
+  assert.equal(layerOf(h.view.latestState(), 'L3').kind, 'skeleton', '请求在途时应是骨架');
+  assert.ok(!h.logs.some((entry) => entry.event === 'panel.layer.unsupported'));
+});
+
+test('支持面：拿不到 languageId 时照常请求（不猜）', async () => {
+  const h = await setup();
+  void h.controller.showSymbol(sym('A'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+  assert.ok(h.layerCalls.some((call) => call.layer === 'L3'), '无 languageId 时保守地走正常请求');
+});
+
+test('支持面：L3 已有内容时不被 unsupported 覆盖（不抹掉读者正在读的讲解）', async () => {
+  // 真实时序：符号一开始拿不到 languageId（`layerStateForUnsupported` 对空串按支持处理），
+  // 请求已经成功、L3 是 content；之后同一次会话里 languageId 才补上（例如文档语言被
+  // 重新识别），用户点「相关调用」触发 `requestLayer`。此时若直接置 unsupported，
+  // 读者眼前的讲解会被换成一句置灰提示——状态变化抹掉了已经拿到的东西。
+  const h = await setup({
+    requestLayer: async (_symbol, layer) => (
+      layer === 'L3'
+        ? { kind: 'content', text: 'Foo 被 Bar 调用', truncated: false }
+        : { kind: 'content', text: '一句话', truncated: false }
+    ),
+  });
+  await h.controller.showSymbol(sym('A', 'A', 'cpp'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+  assert.equal(layerOf(h.view.latestState(), 'L3').kind, 'content', '前置条件：L3 已有内容');
+
+  // 同一符号、语言变成 arkts 后再请求一次 L3（模拟 languageId 后来才判定出来）。
+  await h.controller.showSymbol(sym('A', 'A', 'arkts'), { preserveFocus: true, autoLayer: 'L3' });
+  await flush();
+
+  assert.deepEqual(
+    layerOf(h.view.latestState(), 'L3'),
+    { kind: 'content', text: 'Foo 被 Bar 调用', truncated: false },
+    '已有内容的 L3 不得被 unsupported 覆盖',
+  );
+  assert.ok(
+    h.logs.some((entry) => entry.event === 'panel.layer.unsupported.kept'),
+    '保留旧内容时应记一条 kept 日志，便于排查「为什么点进去还是旧内容」',
+  );
+});
+
+/* ------------------------------------------------------------------ */
 /* 缺陷 2：视图销毁后重建，状态必须重新推送                            */
 /* ------------------------------------------------------------------ */
 
@@ -463,35 +534,22 @@ test('缺陷2：视图重建后 ready 会补发内存中的符号与对话历史
   assert.equal((state['turns'] as unknown[] | undefined)?.length, 1, '对话历史必须还在');
 });
 
-test('左右视图共享讲解和请求，关闭主视图后仍更新左侧', async () => {
-  const pending = deferred<LayerState>();
-  const h = await setup({ requestLayer: async () => pending.promise });
-  const mirror = makeView();
-  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
+test('同一视图重复 resolve 不会重复挂载，也没有第二个可解析的 id', async () => {
+  const h = await setup();
+  // 早期版本另有一个镜像视图（`hoverAi-panel-left`）与主视图并行显示。现在只剩一个
+  // 视图，重复 resolve 必须被忽略——否则同一个 id 会挂着两份 attachment，每条消息
+  // 都推两遍、每份请求都被发两次。
+  const extra = makeView();
+  h.controller.resolveWebviewView(extra.view, {}, {}, 'hoverAi-panel');
   await h.controller.showSymbol(sym('shared'), { preserveFocus: true });
-  assert.equal(mirror.latestState(), undefined, '左侧独立等待 ready');
-  mirror.send({ type: 'ready' });
-  assert.deepEqual(mirror.latestState(), h.view.latestState());
-
-  const request = h.controller.retry('L0');
-  await flush();
-  assert.equal(h.layerCalls.length, 1, '两个视图只生成一次');
-  assert.deepEqual(mirror.latestState(), h.view.latestState());
-  h.view.dispose();
-  assert.equal(h.layerCalls[0]?.signal.aborted, false, '另一侧仍在显示请求');
-  pending.resolve({ kind: 'content', text: '同一份讲解', truncated: false });
-  await request;
-  assert.equal(layerOf(mirror.latestState(), 'L0')['text'], '同一份讲解');
-  await h.recreateView();
-  assert.deepEqual(h.view.latestState(), mirror.latestState());
+  assert.equal(extra.latestState(), undefined, '重复 resolve 的视图不应被挂载');
+  assert.ok(h.view.latestState() !== undefined, '已挂载的那个视图照常收到 state');
   h.controller.dispose();
 });
 
-test('选区追问跨视图去重，切换、停止和关闭时丢弃迟到的答案', async () => {
+test('选区追问：同一条消息重复投递只算一次，切换、停止和关闭时丢弃迟到的答案', async () => {
   const h = await setup();
-  const mirror = makeView();
-  h.controller.resolveWebviewView(mirror.view, {}, {}, 'hoverAi-panel-left');
-  mirror.send({ type: 'ready' });
+  const mirror = h.view;
   const calls: { signal: AbortSignal; result: Deferred<string> }[] = [];
   async function show(selection: string) {
     await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: selection }, [], async () => ({
@@ -524,7 +582,10 @@ test('选区追问跨视图去重，切换、停止和关闭时丢弃迟到的�
   mirror.send({ type: 'stop', analysisId: second });
   assert.equal(calls[1]?.signal.aborted, true);
   h.send(ask(second));
-  h.view.dispose();
+  // 第二个视图在早期版本里是并列的镜像；现在同一个 webview 可能把同一条消息送两次
+  // （例如重放），去重必须让它只产生一次请求。
+  mirror.send(ask(second));
+  assert.equal(calls.length, 3, '重复投递不得再发一次请求');
   assert.equal(calls[2]?.signal.aborted, false);
   calls[0]?.result.resolve('A 的迟到答案');
   calls[1]?.result.resolve('B 的已停止答案');

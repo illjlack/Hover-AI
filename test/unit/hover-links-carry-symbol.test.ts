@@ -236,12 +236,12 @@ async function makeHarness(): Promise<Harness> {
 /* 2. core：链接带身份、URI 编码可逆                                    */
 /* ------------------------------------------------------------------ */
 
-test('contentLinks：四条命令链接都带生成卡片时的符号身份', async () => {
+test('contentLinks：每条命令链接都带生成卡片时的符号身份', async () => {
   const { contentLinks } = await corePromise;
   const links = contentLinks(CARD_REF);
   assert.deepEqual(
     links.map((link) => link.command),
-    ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
+    ['hoverAi.openPanel', 'hoverAi.openEditorPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout'],
   );
   for (const link of links) {
     assert.deepEqual(link.args, [CARD_IDENTITY], `${link.command} 的参数必须是卡片符号身份`);
@@ -277,7 +277,7 @@ test('解析回来能还原同一个符号（relPath + line + name）', async ()
   const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '函数');
   const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
 
-  for (const command of ['hoverAi.openPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout']) {
+  for (const command of ['hoverAi.openPanel', 'hoverAi.openEditorPanel', 'hoverAi.explainDeeper', 'hoverAi.showRelations', 'hoverAi.askAbout']) {
     const parsed = parseHoverLinkSymbol(argsOf(targetOf(blocks, command)));
     assert.deepEqual(parsed, CARD_IDENTITY, `${command} 的参数解析后应还原卡片符号`);
   }
@@ -367,6 +367,42 @@ test('kind 透传：symbolId 公式不含 kind/signature（卡片点开与光标
   });
   const fromCursor = panelSymbolOfRef({ relPath: CARD_REF.relPath, line: CARD_REF.line, word: CARD_REF.word });
   assert.equal(fromLink.symbolId, fromCursor.symbolId, '身份只由路径与名字构成');
+});
+
+/* ------------------------------------------------------------------ */
+/* 2c. 签名与真定义透传到渲染模型（「一张卡」的数据接线）                  */
+/* ------------------------------------------------------------------ */
+
+test('一张卡：contentViewModel 把镜像里的 signature / definition 映射进渲染模型', async () => {
+  const { contentViewModel } = await corePromise;
+  const { renderHoverModel } = await renderPromise;
+  const definition = { path: 'src/rs_main_thread.cpp', line: 268, uri: 'file:///w/src/rs_main_thread.cpp' };
+
+  const vm = contentViewModel(
+    CARD_REF,
+    { l0: '一句话解释', l1: null, signature: 'void Reset()', definition },
+    '方法',
+  );
+  assert.equal(vm.signature, 'void Reset()');
+  assert.deepEqual(vm.definition, definition);
+
+  // clangd 的两项事实与 AI 的一句话同框，且定义是可点击的 file: 链接。
+  const blocks = renderHoverModel(vm, { maxLines: 0, maxWidthPx: 500 });
+  const signatureIndex = blocks.indexOf('`void Reset()`');
+  const definitionIndex = blocks.findIndex((b) => b.includes('[定义：src/rs_main_thread.cpp:268]'));
+  assert.ok(signatureIndex > 0, '签名行必须在');
+  assert.ok(definitionIndex > signatureIndex, '真定义紧随签名');
+  assert.ok(
+    blocks[definitionIndex]?.includes('file:///w/src/rs_main_thread.cpp#L268'),
+    '定义链接触发到宿主校验过的位置（带行锚点）',
+  );
+});
+
+test('一张卡：镜像里没有 signature / definition 时不凭空多出键', async () => {
+  const { contentViewModel } = await corePromise;
+  const vm = contentViewModel(CARD_REF, { l0: '一句话解释', l1: null }, '方法');
+  assert.equal('signature' in vm, false, '缺省即无键，深比较不会凭空多字段');
+  assert.equal('definition' in vm, false);
 });
 
 test('命令层：链接参数里的 kind 透传到 PanelSymbol（副标题变成「方法 · …」）', async () => {

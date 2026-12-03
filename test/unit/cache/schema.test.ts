@@ -23,6 +23,7 @@ import {
   SCHEMA_DDL,
   SCHEMA_VERSION,
 } from '../../../src/core/cache/schema.ts';
+import { PROMPT_VERSIONS } from '../../../src/core/prompt/version.ts';
 
 /** 建一个临时库，跑完回调后删目录。 */
 function withTempDb<T>(fn: (db: import('node:sqlite').DatabaseSync) => T): T {
@@ -218,13 +219,24 @@ test('meta：key_version 是 2（不是初稿的 1，R2），schema_version 是 
   });
 });
 
-test('meta：prompt_version 按层分开，.L0 与 .L1 是 2、.L2 与 .L3 是 1（四条都在）', () => {
+test('meta：prompt_version 按层分开，L0=2 / L1=3 / L2=L3=1（四条都在）', () => {
   withTempDb((db) => {
     buildSchema(db);
     assert.equal(metaValue(db, 'prompt_version.L0'), '2');
-    assert.equal(metaValue(db, 'prompt_version.L1'), '2');
+    // L1 = 3：可选的「定义位置」两行使同一符号的 user 段可能变化（prompt/version.ts）。
+    assert.equal(metaValue(db, 'prompt_version.L1'), '3');
     assert.equal(metaValue(db, 'prompt_version.L2'), '1');
     assert.equal(metaValue(db, 'prompt_version.L3'), '1');
+  });
+});
+
+test('meta：prompt_version 种子与 PROMPT_VERSIONS 常量逐层一致（防两处手填漂移）', () => {
+  withTempDb((db) => {
+    buildSchema(db);
+    assert.equal(metaValue(db, 'prompt_version.L0'), String(PROMPT_VERSIONS.L0));
+    assert.equal(metaValue(db, 'prompt_version.L1'), String(PROMPT_VERSIONS.L1));
+    assert.equal(metaValue(db, 'prompt_version.L2'), String(PROMPT_VERSIONS.L2));
+    assert.equal(metaValue(db, 'prompt_version.L3'), String(PROMPT_VERSIONS.L3));
   });
 });
 

@@ -24,6 +24,7 @@ import {
   buildFollowupPrompt,
   looksOffTopic,
   FOLLOWUP_ANSWER_CHAR_LIMIT,
+  TRAIL_PROMPT_STEPS,
   type FollowupSymbolBlock,
   type FollowupTurn,
 } from '../../../src/core/prompt/followup.ts';
@@ -382,4 +383,90 @@ test('looksOffTopic: 中等长度的中文问题不误报', () => {
 
 test('looksOffTopic: 空问题判为跑题（面板上等价于没问）', () => {
   assert.equal(looksOffTopic('   ', symbolBlock()), true);
+});
+
+/* ------------------------------------------------------------------ */
+/* 阅读路径                                                            */
+/* ------------------------------------------------------------------ */
+
+test('trail: 不传 trail 时 prompt 与传空数组逐字节相同，且不出现路径段标题', () => {
+  const base = {
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [turn(1)],
+    question: '为什么用快照值？',
+    promptVersion: 1,
+  };
+  const withoutKey = buildFollowupPrompt(base);
+  const withEmpty = buildFollowupPrompt({ ...base, trail: [] });
+  assert.equal(withEmpty.user, withoutKey.user, '空路径不得改变任何一个字节');
+  assert.ok(!withoutKey.user.includes('阅读路径'));
+  assert.equal(withoutKey.meta.trailSteps, 0);
+});
+
+test('trail: 有路径时写出每一步的名字、位置与来源', () => {
+  const parts = buildFollowupPrompt({
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [],
+    question: '这里为什么要把这个对象传下去？',
+    promptVersion: 1,
+    trail: [
+      { name: 'RSMainThread::Run', relPath: 'rosen/modules/a.cpp', line: 120, from: '从悬停卡片打开' },
+      { name: 'RSSurface::Consume', relPath: 'rosen/modules/b.cpp', line: 44 },
+    ],
+  });
+  assert.equal(parts.meta.trailSteps, 2);
+  // 段标题从「阅读路径」改成「阅读历史（都不是当前符号…）」：旧标题旁边那句
+  // “末项是当前符号”把上一步说成了当前符号（问题 4 的原始形态）。
+  assert.ok(parts.user.includes('【阅读历史（都不是当前符号，从早到晚）】'));
+  assert.ok(parts.user.includes('RSMainThread::Run — rosen/modules/a.cpp:120（从悬停卡片打开）'));
+  assert.ok(parts.user.includes('RSSurface::Consume — rosen/modules/b.cpp:44'));
+  // 没有来源时不能出现空括号。
+  assert.ok(!parts.user.includes('（)') && !parts.user.includes('（）'));
+});
+
+test('trail: 旧标题那句「末项是当前符号」不得再出现', () => {
+  const parts = buildFollowupPrompt({
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [],
+    question: '这里为什么要传下去？',
+    promptVersion: 1,
+    trail: [{ name: '上一站', relPath: 'a/b.cpp', line: 7 }],
+  });
+  assert.ok(!parts.user.includes('最后一项'), '不得再断言末项是谁');
+  assert.ok(parts.user.includes('以上只是背景'), '应当明确「这里」指的是符号上下文块');
+});
+
+test('trail: 多于 TRAIL_PROMPT_STEPS 步只带最近的几步', () => {
+  const many = Array.from({ length: TRAIL_PROMPT_STEPS + 3 }, (_, at) => ({
+    name: `step${at}`,
+    relPath: `a/${at}.cpp`,
+    line: at + 1,
+  }));
+  const parts = buildFollowupPrompt({
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [],
+    question: '继续',
+    promptVersion: 1,
+    trail: many,
+  });
+  assert.equal(parts.meta.trailSteps, TRAIL_PROMPT_STEPS);
+  assert.ok(!parts.user.includes('step0'), '最旧的应当被丢掉');
+  assert.ok(parts.user.includes(`step${TRAIL_PROMPT_STEPS + 2}`), '最新的必须在');
+});
+
+test('trail: 路径段只进 user，不进 system', () => {
+  const parts = buildFollowupPrompt({
+    systemPrefix: SYSTEM_PREFIX,
+    symbol: symbolBlock(),
+    history: [],
+    question: '继续',
+    promptVersion: 1,
+    trail: [{ name: 'SecretStep', relPath: 'x/y.cpp', line: 9 }],
+  });
+  assert.ok(!parts.system.includes('SecretStep'));
+  assert.ok(parts.user.includes('SecretStep'));
 });

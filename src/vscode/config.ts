@@ -7,7 +7,8 @@
  * 所以 `activate` 里读一次成纯数据对象，之后靠 `onDidChangeConfiguration`
  * 重建，渲染路径只面对这个对象。
  *
- * **分工（不要重复实现 clamp）**：18 个 `hoverAi.*` 标量项的类型校验、越界 clamp、
+ * **分工（不要重复实现 clamp）**：20 个 `hoverAi.*` 标量项（03 §7.3 的 18 项 + 追问工具
+ * 开关 `followupTools` + 极简悬停 `hoverCompact`）的类型校验、越界 clamp、
  * 枚举回退都在 `src/core/config.ts` 的 `normalizeHoverSettings`（纯函数，可离线单测），
  * 本文件只通过 `./settings.ts` 把它们接进来；剩下 4 项（`layerMaxTokens` 的 object 型
  * 与 06 §3.4 的三个笔记项）不在那个纯函数里，才在本地做同样的校验。

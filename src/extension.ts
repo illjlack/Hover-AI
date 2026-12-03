@@ -49,8 +49,15 @@ import { captureSelectionAnalysis, codeSelectionKey, historySource, isCpp, isDif
 import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
 import { readSelectionHistory } from './vscode/selection-history.ts';
 import { crossFileSelectionDefinitions, findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition } from './vscode/call-hierarchy.ts';
+import { createAgentTools } from './vscode/agent-tools.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
+import { gotoFuzzy, workspaceFolderForUri } from './vscode/fuzzy.ts';
+import { askProject, projectMapServiceFor, resetProjectMapServices, workspaceRootForMap } from './vscode/project-map.ts';
+import type { ProjectMapService } from './core/project/service.ts';
+import { moduleRoleForPath } from './core/project/module-role.ts';
+import type { Trail } from './core/project/trail.ts';
+import { EMPTY_TRAIL, pushTrail, trailForPrompt } from './core/project/trail.ts';
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './vscode/config.ts';
 import {
@@ -63,7 +70,9 @@ import {
 import type { PersistLookup } from './vscode/persist-cache.ts';
 import { createHoverProvider, hoverSelector } from './vscode/hover.ts';
 import type { HoverProviderHandle } from './vscode/hover.ts';
-import { PanelController, PANEL_MIRROR_VIEW_TYPE, PANEL_VIEW_TYPE } from './vscode/panel.ts';
+import { PanelController, PANEL_VIEW_TYPE } from './vscode/panel.ts';
+import type { PanelDeps } from './vscode/panel.ts';
+import { EditorPanelController } from './vscode/editor-panel.ts';
 import { createStatusBar } from './vscode/statusbar.ts';
 import type { HoverAiStatus, StatusBar } from './vscode/statusbar.ts';
 import type { GatewayState, HoverCached } from './core/hover-state.ts';
@@ -133,6 +142,26 @@ interface ExtensionState {
    * 而控制器还需要 `dispose()` 清在途请求，两者分开置 null 才不会漏释放。
    */
   panelRegistration: vscode.Disposable | null;
+  /**
+   * 编辑器区面板控制器（`src/vscode/editor-panel.ts` 的 `EditorPanelController`）。
+   *
+   * **懒建**：用户第一次点「在编辑器区打开讲解」才构造。理由有三——
+   * 1. 假宿主（`extension-host.test.ts` 的 `activate` 用例）没有
+   *    `window.createWebviewPanel` / `ViewColumn`，激活路径不碰它们就不会炸；
+   * 2. 编辑器面板是可选入口，绝大多数会话从不打开它，提前构造只是多一份状态与
+   *    一份 explainer 依赖（explainer 本身是共享的，但控制器对象与它的在途表不是）；
+   * 3. 与 `panel` 同生命周期：`enabled` 关闭 / `deactivate` 时一起 `dispose()` 并置 null。
+   */
+  editorPanel: EditorPanelController | null;
+  /**
+   * 侧栏面板控制器用的同一份依赖。编辑器的懒建需要它（`EditorPanelController` 的构造
+   * 入参与侧栏逐项相同，只是 `mode: 'editor'` 由子类自己补）。
+   *
+   * 为什么不把 `PanelDeps` 塞给命令层：那会把「请求编排在哪个控制器上」泄漏给
+   * `vscode/commands.ts` 的窄钩子接口，命令层只该看到 `(symbol) => Promise<void>`。
+   * 存在扩展级状态里，`unregisterPanel` 与 `editorPanel` 一起置 null。
+   */
+  panelDeps: PanelDeps | null;
   /** 网关探测的取消句柄；`deactivate` 时 abort。M3 只有这一个在途请求。 */
   probeAbort: AbortController | null;
   /** 最近一次配置快照的 clamp 提示；状态栏重绘时要把它带上，不能只在变更那一次显示。 */
@@ -168,6 +197,33 @@ interface ExtensionState {
    * `profileGlossaryOf`：同一激活内复用，`deactivate` 后随 `ExtensionState` 丢弃。
    */
   profileInputs: ProfileInputs;
+  /**
+   * 「问项目」的项目地图服务（`core/project/service.ts`）。
+   *
+   * 一个工作区一份，按根 `fsPath` 缓存在模块级 `services` 里（见 `vscode/project-map.ts`）；
+   * 这里是**本激活实例**持有的那一份，`deactivate` 时连同在途扫描一起作废。
+   *
+   * 为什么需要扩展级字段：后台建图（`build()`）是长任务，要在 `activate` 里发起、
+   * 在命令里复用、在停用时 abort。三个时机都不在同一个闭包里，只能挂在状态上。
+   *
+   * `null` 表示当前没有可建图的工作区（未打开文件夹，或本激活还没轮到它）。
+   */
+  projectMap: {
+    root: string;
+    service: ProjectMapService;
+    /** 后台扫描的取消句柄；`deactivate` 时 abort。建图完成后仍保留（幂等 abort）。 */
+    abort: AbortController;
+  } | null;
+  /**
+   * 阅读路径：用户这次阅读里看过哪些符号、按什么顺序（从早到晚）。
+   *
+   * 追问时把最近几步写进 prompt，模型才知道「我们正在研究哪条路径」，而不是把每个
+   * 新符号当孤立对象解释。**跨符号**，所以不属于 `PanelState`（那个换符号就重建），
+   * 也不落盘：阅读路径的生命周期是「这次阅读」，重启后从头开始是合理的。
+   *
+   * 纯函数在 `core/project/trail.ts`；这里只持有当前值。
+   */
+  trail: Trail;
 }
 
 /** 当前激活实例的状态。`deactivate` 置空。 */
@@ -228,6 +284,8 @@ interface HoverDeps {
   createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
   gateway(): GatewayState;
   hasToken(): boolean | null;
+  /** 本文件所属模块的一句话角色（项目地图就绪后才有值）。悬停与面板共用同一份。 */
+  moduleRoleFor(ref: SymbolRef): string | null;
 }
 
 /**
@@ -338,6 +396,13 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
     // 不传的话 `decide()` 与 L0/L1 请求器都不判额度，护栏对最常用的入口失效。
     budget: stateRef.budget.guard,
     tagIndexFor,
+    // 悬停的 L0/L1 都补「定义位置」：一次带 150ms 硬上限的定义查询，失败静默、不发额外
+    // 网关请求。L0 也要探测，因为极简卡首屏只有 L0，而「定义」链接正是首屏最想要的
+    // 跳转目标（见 `adapters.ts` 的 `createL0L1Explainer`）。
+    definitionLookup: true,
+    // 所属模块：从已经建好的项目地图里取「最近的有摘要目录」的一句话。地图未就绪时
+    // 返回 null，prompt 写「所属模块未知」，与引入这一项之前逐字节相同。
+    moduleRoleFor: deps.moduleRoleFor,
   });
   // ── 持久缓存层：内存 LRU（core 内）→ 持久缓存（本层）→ 网关（baseExplainer） ──
   // 内存命中在 `resolveContentHover` 的 `decide()` 里就返回了，根本走不到这里；本层
@@ -354,6 +419,7 @@ function registerHover(stateRef: ExtensionState, deps: HoverDeps): vscode.Dispos
       ? profileGlossaryOf(stateRef, deps.extensionPath, deps.logger)
       : EMPTY_GLOSSARY,
     tagIndexFor,
+    moduleRoleFor: deps.moduleRoleFor,
     logger: deps.logger,
   });
   // SQLite 的 files.rel_path 在库内唯一，多根工作区不能共用该库。
@@ -412,6 +478,8 @@ interface PanelDepsCtx {
   extensionPath: string;
   getToken: ReadConnectionToken;
   createClient(snapshot: HoverAiConfigSnapshot, token: string): LlmClient;
+  /** 所属模块的一句话角色（与 `HoverDeps.moduleRoleFor` 同一个回调）。 */
+  moduleRoleFor: (ref: SymbolRef) => string | null;
 }
 
 /** 由 `relPath` 定位符号所在文档的 URI：先找已打开文档，再按工作区文件夹拼绝对路径。 */
@@ -454,10 +522,24 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // 与悬停共用同一本预算账：面板的 L0–L3 与追问都是真实网关请求，必须计入同一配额。
     budget: stateRef.budget.guard,
     tagIndexFor: (ref) => projectTags(stateRef, ref, deps.logger),
+    // 面板的 L1 也补「定义位置」（与悬停同一份探测）：面板里看到的 L1 与悬停里的
+    // 应由同一套材料生成，否则同一符号两处内容会不一致。
+    definitionLookup: true,
+    // 所属模块：与悬停同一个回调，同一符号在两处拿到同一角色（见 `moduleRoleForRef`）。
+    moduleRoleFor: deps.moduleRoleFor,
+    // 阅读路径：追问时把「这次阅读此前看过、且不是当前符号」的最近几步拼进 prompt，
+    // 模型才知道「我们正在研究哪条路径」（`core/project/trail.ts`）。
+    // 每次追问现取快照：请求发出后再切符号会改掉那个数组，而这次问题的上下文应当
+    // 定格在发问那一刻。
+    trailFor: (symbol) => trailForPrompt(stateRef.trail, symbol.symbolId),
   });
 
   const syntax = () => profileSyntaxOf(stateRef, deps.extensionPath, deps.logger);
-  const panel = new PanelController({
+  // 抽成具名常量而不是内联给构造函数：编辑器面板控制器（`EditorPanelController`）
+  // 是**另一份**状态与另一份在途请求表，但请求/定位/复制/提示这些副作用完全相同。
+  // 同一组依赖交给两个控制器，才不会出现「侧栏的 L2 走 explainDeep、编辑器区的 L2
+  // 走了别的路径」这种漂移。
+  const panelDeps: PanelDeps = {
     findCalls: (symbol, signal) => findCallRelationships(symbol, syntax, signal),
     revealCall: (location, signal) => revealCallLocation(location, syntax, signal),
     requestLayer: async (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal): Promise<LayerState> => {
@@ -535,23 +617,19 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // **不传 panelTimeoutMs**：用 `PanelController` 的默认 8000ms（05 §M5 的 U14），
     // 不是 hover 的 hardTimeoutMs=2500。
     extensionUri: deps.extensionUri,
-  });
+  };
 
+  const panel = new PanelController(panelDeps);
   stateRef.panel = panel;
-  const primaryRegistration = vscode.window.registerWebviewViewProvider(
+  stateRef.panelDeps = panelDeps;
+  // 只注册一个视图。早期版本另有一个镜像容器（活动栏第二个 Hover AI 图标）用来
+  // 「并排看两份」，但它和主视图共享同一个 `PanelController`，多出来的是一个
+  // 重复入口而不是第二个会话；VS Code 原生支持把视图拖到辅助侧栏，够用。
+  const registration = vscode.window.registerWebviewViewProvider(
     PANEL_VIEW_TYPE,
     panel,
     panel.registrationOptions,
   );
-  const mirrorRegistration = vscode.window.registerWebviewViewProvider(
-    PANEL_MIRROR_VIEW_TYPE,
-    { resolveWebviewView: (view, context, token) => panel.resolveWebviewView(view, context, token, PANEL_MIRROR_VIEW_TYPE) },
-    panel.registrationOptions,
-  );
-  const registration = { dispose: () => {
-    primaryRegistration.dispose();
-    mirrorRegistration.dispose();
-  } };
   stateRef.panelRegistration = registration;
   deps.logger.info('panel.registered', { viewType: PANEL_VIEW_TYPE });
   return registration;
@@ -559,9 +637,16 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
 
 /** 撤销面板：先 `dispose()` 控制器（abort 在途请求），再释放注册，最后置 null。 */
 function unregisterPanel(stateRef: ExtensionState, logger: Logger): void {
-  if (stateRef.panelRegistration === null && stateRef.panel === null) return;
+  if (stateRef.panelRegistration === null && stateRef.panel === null && stateRef.editorPanel === null) return;
   stateRef.panel?.dispose();
   stateRef.panel = null;
+  stateRef.panelDeps = null;
+  // 编辑器面板控制器与侧栏同生命周期：`hoverAi.enabled` 关掉时它也必须停（否则
+  // 关掉开关后编辑器区仍能发网关请求，与「撤销后行为等同未安装」相悖）。
+  // `dispose()` 会关掉它持有的 `WebviewPanel`（父类 `editorPanelHandle`），
+  // 面板的 `onDidDispose` 随后同步清理消息订阅，无残留监听。
+  stateRef.editorPanel?.dispose();
+  stateRef.editorPanel = null;
   stateRef.panelRegistration?.dispose();
   stateRef.panelRegistration = null;
   logger.info('panel.unregistered', { reason: 'disabled' });
@@ -737,6 +822,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     sharedMemory: createMemoryLru<HoverCached>({ capacity: 500 }),
     panel: null,
     panelRegistration: null,
+    editorPanel: null,
+    panelDeps: null,
     probeAbort: null,
     notices: snapshot.notices,
     lastStatus: 'starting',
@@ -777,6 +864,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return pages;
     },
     profileInputs: { syntax: null, glossary: null },
+    projectMap: null,
+    trail: EMPTY_TRAIL,
   };
   state = stateRef;
 
@@ -815,6 +904,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       refreshStatus(stateRef, statusBar, 'ready', snapshot.runtime.provider === 'openai' ? 'OpenAI 已连接' : undefined);
     });
   };
+  // ── 所属模块的一句话角色（`{{module_role}}`）────────────────────────────────
+  // 材料来自项目地图：自底向上找最近的、带摘要的目录条目，取摘要首句。
+  // 地图尚未建立（用户还没跑过「问项目」、或扫描未完成）时返回 null，讲解照常生成，
+  // 只是这一行写「所属模块未知」。**不为了填这一行去触发一次全仓扫描**：悬停是热路径，
+  // 它在后台扫 20 万目录的代价远大于一句模块定位；扫描由「问项目」按需发起。
+  //
+  // 悬停与面板共用这一个回调（`HoverDeps.moduleRoleFor` / `ExplainerOptions.moduleRoleFor`）：
+  // 两处若取到不同角色，同一个符号在悬停与面板里会算出不同的 `content_key`。
+  const moduleRoleForRef = (ref: SymbolRef): string | null => {
+    const service = stateRef.projectMap?.service;
+    if (service === undefined || !service.ready) return null;
+    return moduleRoleForPath(service, ref.relPath);
+  };
+
   const hoverDeps: HoverDeps = {
     logger,
     statusBar,
@@ -823,6 +926,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     createClient,
     gateway: () => live.gatewayState,
     hasToken: () => live.hasTokenFlag,
+    moduleRoleFor: moduleRoleForRef,
   };
   // 面板和悬停共享凭据与实际请求的连接结论。
   const panelDeps: PanelDepsCtx = {
@@ -831,6 +935,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     extensionPath: context.extensionUri.fsPath,
     getToken: hoverDeps.getToken,
     createClient,
+    moduleRoleFor: hoverDeps.moduleRoleFor,
+  };
+
+  // ── 「问项目」的地图服务：先读盘，再后台增量重扫 ────────────────────────────
+  // 两段分开的理由：读盘是**同步、几十毫秒**（18 万条目 0.9s 建索引的那份 JSON 约
+  // 9.5MB，实测读回 + 解析 ~40ms），可以让「问项目」在激活后立刻可用；重扫是
+  // **秒级**（实测 2.7s / 20000 目录），必须分步让出事件循环，否则扩展宿主会卡住——
+  // 卡住的症状不是报错，而是编辑器整体变慢，用户根本联想不到是这个扩展。
+  //
+  // 地图是纯缓存：读不到就等重扫，重扫失败也不会让任何既有功能失效。
+  const ensureProjectMap = (): ProjectMapService | null => {
+    const root = workspaceRootForMap();
+    if (root === null) return null;
+    const digest = createHash('sha256').update(root).digest('hex').slice(0, 32);
+    const cacheFile = globalStorageFilePath(context, `project-map-${digest}.json`);
+    if (cacheFile === null) return null;
+    if (stateRef.projectMap !== null && stateRef.projectMap.root === root) {
+      return stateRef.projectMap.service;
+    }
+    let loggedReady = false;
+    const service = projectMapServiceFor(root, cacheFile, {
+      onProgress: (status) => {
+        // 只在「刚结束」记一行：每 400 个目录一行日志会把 JSONL 冲爆。
+        if (status.state === 'ready' && !loggedReady) {
+          loggedReady = true;
+          logger.info('projectMap.ready', {
+            entries: status.entries,
+            dirs: status.dirs,
+            reused: status.reused,
+            truncated: status.truncated,
+            durationMs: status.durationMs,
+          });
+        }
+      },
+    });
+    // 先读盘：命中就立即可用，后台重扫只用于增量刷新。
+    const loaded = service.load();
+    logger.info('projectMap.attached', { root, loaded, entries: service.status().entries });
+    const abort = new AbortController();
+    stateRef.projectMap = { root, service, abort };
+    // 后台重扫：不 await、不弹进度条（`withProgress` 的 notification 位在后台任务上
+    // 反复出现只会烦人；「问项目」在扫描未完成时会如实告诉用户「还在建」）。
+    void service.build({ signal: abort.signal }).catch((err: unknown) => {
+      logger.warn('projectMap.build-failed', { error: errorMessage(err) });
+    });
+    return service;
   };
 
   // ── 命令与状态栏：两条路径都要注册（03 §1.3 第 2 步「只注册命令与状态栏」） ──
@@ -855,7 +1005,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const editor = vscode.window.activeTextEditor;
     const folder = editor === undefined
       ? vscode.workspace.workspaceFolders?.[0]
-      : vscode.workspace.getWorkspaceFolder(editor.document.uri);
+      : workspaceFolderForUri(editor.document.uri);
     const root = folder?.uri.fsPath;
 
     // 存在性探测：`vscode.workspace.fs.stat` 走宿主侧，Remote 环境下也判的是远端的
@@ -882,9 +1032,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 而插件被禁用时悬停从未触发过加载，只 `describe()` 会得到「尚未探测」——
     // 那不是用户问的问题。探测成本是多次 `existsSync` + 读文件头（实测 0.2ms）。
     const projectProfile = projectProfileOf(editor?.document.uri ?? folder?.uri);
-    const tagsSource = root !== undefined && projectProfile === 'openharmony'
-      ? tagIndexSourceFor(stateRef, root, logger)
-      : createTagIndexSource({ workspaceRoot: null, logger });
+    // 不论剖面都用**与「跳到相关定义…」同一个**持有者：`gotoFuzzy` 的装配不看
+    // `hoverAi.projectProfile`，索引在通用剖面下照样参与跳转。诊断若在 general
+    // 剖面换成 `workspaceRoot: null` 的空来源，就会报「未找到 tags 索引」——
+    // 一个与实际行为相反的结论（真机上复现过：报告说没索引，跳转却用着它）。
+    // 悬停与面板是否读索引由 `projectTags` 单独按剖面判断，与这里无关。
+    const tagsSource = root === undefined
+      ? createTagIndexSource({ workspaceRoot: null, logger })
+      : tagIndexSourceFor(stateRef, root, logger);
     const tagsIndex = tagsSource.get();
     const tagsObserved = tagsSource.describe();
 
@@ -967,6 +1122,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 tagsPath: tagsObserved.loaded.tagsPath,
                 upLevels: tagsObserved.loaded.upLevels,
               }),
+          indexCount: tagsObserved.indexCount,
           openFailures: tagsObserved.openFailures,
           failureRetryMs: tagsObserved.failureRetryMs,
         },
@@ -996,6 +1152,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return;
     }
     await fn(panel);
+  };
+
+  /**
+   * 懒建编辑器面板控制器并执行动作。
+   *
+   * 为什么不在 `registerPanel` 里一并构造：见 `ExtensionState.editorPanel` 的三条理由，
+   * 最硬的一条是假宿主没有 `createWebviewPanel`——激活路径一旦碰它就整体炸掉，
+   * 而编辑器面板本身要到用户第一次点命令/链接时才需要。
+   *
+   * 依赖来自 `stateRef.panel` 的同一份接线：`registerPanel` 把 `PanelDeps` 存进
+   * `stateRef.panel` 之后没有别的出口能拿到它，所以这里用 `PanelController` 不暴露
+   * 的替代方案——在 `registerPanel` 里把 deps 挂到一个扩展级字段上。
+   */
+  const withEditorPanel = async (fn: (panel: EditorPanelController) => Promise<void>): Promise<void> => {
+    const deps = stateRef.panelDeps;
+    if (deps === null) {
+      logger.warn('command.editorPanel.unavailable', { reason: 'disabled' });
+      statusBar.set('offline', '面板未启用：请确认 hoverAi.enabled');
+      return;
+    }
+    stateRef.editorPanel ??= new EditorPanelController(deps);
+    await fn(stateRef.editorPanel);
   };
   const runCodeAnalysis = async <T>(
     signal: AbortSignal,
@@ -1079,11 +1257,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           const document = await vscode.workspace.openTextDocument(captured.uri);
           if (functionPosition === undefined || document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
           signal.throwIfAborted();
-          return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal);
+          // 来源显式标为 `code-analysis`：这条路径查的是**编辑器选区里的符号**，
+          // 与侧栏面板的 `state.symbol` 无关。结果自带主体（`CallRelationships.subject`），
+          // 调用图据此造中心，不再从面板状态反推。
+          return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal, 'code-analysis');
         },
         ask: (explanation, question, turns, signal) => {
           if (definitions.some(({ document, version }) => document.version !== version)) throw new Error('关联源码已变更，请重新选择要解释的代码。');
-          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(input, explanation, question, turns, complete, signal));
+          // 追问工具（读文件 / 查定义 / 查调用者 / 列符号）：开关来自当前配置快照。
+          // **不传 `beforeCall`**：`runCodeAnalysis` 包装的 `complete` 已经对每次真实
+          // 请求判一次额度、记一笔（循环每轮都调它），再传一次会重复记账——这条路径
+          // 的护栏本来就是逐请求生效的。
+          const agent = stateRef.config.followupTools
+            ? createAgentTools({ syntax })
+            : undefined;
+          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(
+            input, explanation, question, turns, complete, signal, agent,
+          ));
         },
         navigate: async (line) => {
           const document = await vscode.workspace.openTextDocument(captured.uri);
@@ -1177,6 +1367,53 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       },
       settleStatus: () => refreshStatus(stateRef, statusBar, stateRef.lastStatus),
       diagnose: runDiagnose,
+      // 模糊跳转：候选收集 / QuickPick 全在 `vscode/fuzzy.ts`，这里只装配三样扩展级
+      // 依赖——令牌读取器、配额护栏、LLM 客户端工厂。短查询根本不调用
+      // `createComplete`，所以没配 AI 连接时命令仍能本地跳转；长句查询才需要模型，
+      // 拿不到令牌时 `createComplete` 返回 null，主流程自行降级并给中文提示。
+      gotoFuzzy: async () => {
+        await gotoFuzzy({
+          logger,
+          statusBar,
+          budget: stateRef.budget.guard,
+          // tags 索引：按当前文件所在工作区根加载（`tagIndexSourceFor` 会向上找最多
+          // `MAX_UP_LEVELS` 层，`.codeindex` 与 `.reading-index` 都在查找范围内）。
+          // 取不到返回 undefined，`collectCandidates` 只是少一个来源，不报错。
+          // 返回**全部**索引（同一层里 `.reading-index/graphic` 只覆盖 graphic 子树，
+          // `all` 覆盖全仓），只取第一个会漏掉 graphic 之外的模块。
+          tagIndex: (documentUri) => {
+            const root = workspaceFolderForUri(documentUri)?.uri.fsPath;
+            return root === undefined ? undefined : tagIndexSourceFor(stateRef, root, logger).getAll();
+          },
+          createComplete: async () => {
+            const snapshot = stateRef.config;
+            const token = await getToken(snapshot);
+            if (token === null) return null;
+            return (options) => createClient(snapshot, token).complete(options);
+          },
+        });
+      },
+      // 问项目：自然语言 → 模块 → 两三个入口。候选全部来自本地地图（检索命中 ∪
+      // 结构树下钻），模型只在白名单里挑，编造的路径会被 `parseProjectPicks` 丢弃。
+      // 没配 AI 连接时仍可用——退化成「只显示本地检索结果」，不是错误路径。
+      askProject: async () => {
+        const service = ensureProjectMap();
+        await askProject({
+          logger,
+          statusBar,
+          service,
+          glossary: projectProfileOf() === 'openharmony'
+            ? profileGlossaryOf(stateRef, context.extensionUri.fsPath, logger)
+            : EMPTY_GLOSSARY,
+          budget: stateRef.budget.guard,
+          createComplete: async () => {
+            const snapshot = stateRef.config;
+            const token = await getToken(snapshot);
+            if (token === null) return null;
+            return (options) => createClient(snapshot, token).complete(options);
+          },
+        });
+      },
       // 打开面板只看不抢焦点，并自动拉全四层。**面板的 L0/L1 会先命中共享内存 LRU**：
       // 该镜像就是 `stateRef.sharedMemory`（`:680` 创建，容量 500，与悬停同一实例），
       // 由 `createPanelExplainer({ memory: stateRef.sharedMemory })`（`:427`）交给
@@ -1233,6 +1470,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             logger.warn('command.openPanel.layerFailed', { layer: 'L3', error: errorMessage(err) });
           });
         }),
+      // 编辑器区面板：同一符号只开一个面板、切符号复用并刷新；打开时只请求 L0/L1，
+      // L2/L3 由顶部 L1/L2/L3 分级条按需触发（见 `EditorPanelController.showSymbol`）。
+      openEditorPanel: (symbol) =>
+        withEditorPanel((panel) => panel.showSymbol(symbol, { preserveFocus: true })),
       explainDeeper: (symbol) =>
         withPanel((panel) =>
           panel.showSymbol(symbol, { preserveFocus: false, autoLayer: 'L2' }),
@@ -1250,6 +1491,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }),
         ),
       clearPanelChat: () => withPanel(async (panel) => panel.clearChat()),
+      // 记一步阅读路径。命令层在**打开讲解**时调用它（`explainDeeper` / `showRelations`
+      // 等「从当前符号继续」的命令不记，见 `commands.ts` 的 `trailFrom`）。
+      // 只改扩展级状态，不做任何 IO、不推 webview：路径是追问的输入，不是界面元素。
+      recordTrail: (symbol, from) => {
+        stateRef.trail = pushTrail(stateRef.trail, symbol, from);
+        logger.info('trail.push', { symbolId: symbol.symbolId, from, steps: stateRef.trail.length });
+      },
     }),
   );
 
@@ -1264,7 +1512,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     logger.info('config.changed', { enabled: next.enabled, notices: next.notices.length });
     const connectionChanged = previous.runtime.provider !== next.runtime.provider || previous.baseUrl !== next.baseUrl
       || previous.model !== next.model || previous.authMode !== next.authMode;
-    if (connectionChanged) stateRef.panel?.invalidateExplanation();
+    // 连接换了，旧连接的结论（含成本/模型的解释）不再可信：侧栏与编辑器区两块
+    // 承载都要作废。编辑器面板没打开时 `editorPanel` 是 null，这里是空操作。
+    if (connectionChanged) {
+      stateRef.panel?.invalidateExplanation();
+      stateRef.editorPanel?.invalidateExplanation();
+    }
 
     // 只有「开关」或「语言列表」变了才需要动 provider 注册。`editor.fontSize` 也会
     // 触发这里（它影响 hoverMaxLines，但那条在悬停时按配置现算），不动注册。
@@ -1308,7 +1561,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
   const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('hoverAi') || event.affectsConfiguration('editor.fontSize')) {
-      if (event.affectsConfiguration('hoverAi.projectProfile')) stateRef.panel?.invalidateExplanation();
+      if (event.affectsConfiguration('hoverAi.projectProfile')) {
+        stateRef.panel?.invalidateExplanation();
+        stateRef.editorPanel?.invalidateExplanation();
+      }
       if (event.affectsConfiguration('hoverAi.openAiModel')) {
         const selection = selectedModel();
         if (selection !== undefined && readOpenAiModel(vscode.workspace.getConfiguration('hoverAi')) !== selection.userSetting) {
@@ -1328,6 +1584,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         stateRef.panel?.invalidateCodeAnalysis(uri);
         stateRef.panel?.invalidateExplanation(uri);
         stateRef.panel?.invalidateCallLocations(uri);
+        // 编辑器区面板是另一份状态：不通知它，源码改了之后它仍显示旧解释，还把
+        // 「重新解释」的提示留给用户自己去猜。`editorPanel` 为 null 时是空操作。
+        stateRef.editorPanel?.invalidateCodeAnalysis(uri);
+        stateRef.editorPanel?.invalidateExplanation(uri);
+        stateRef.editorPanel?.invalidateCallLocations(uri);
       }
     }));
   }
@@ -1403,6 +1664,18 @@ export function deactivate(): void {
   // 面板：同步 `dispose()`（abort 全部在途请求、关忙闲计时器）。注册本身的释放由
   // `context.subscriptions` 负责，这里只清控制器持有的在途请求，不做任何异步写入。
   state?.panel?.dispose();
+  // 编辑器区面板是另一份控制器、且**不在** `context.subscriptions` 里（它是命令路径
+  // 懒建的），不在这里显式收掉，扩展停用后编辑器区会留一块仍能发消息、且在途请求
+  // 没人 abort 的 `WebviewPanel`。`dispose()` 会关面板句柄，`onDidDispose` 同步清理
+  // 消息订阅；对已经关掉的面板重复调用是空操作。
+  state?.editorPanel?.dispose();
+  // 项目地图：abort 后台扫描。`build()` 每一步都检查 signal，abort 后它会在当前
+  // chunk 结束时退出并把已扫部分落盘（`service.ts` 的 try/finally），所以下次激活
+  // 能续建。这里不 await——停用路径只做同步清理。
+  state?.projectMap?.abort.abort();
+  // 地图服务与「会话范围」是模块级的：不清理的话，同一进程里重新激活会拿到上一个
+  // 会话的范围（`confirmedAt` 没过期就继续沿用），而它指向的是旧地图。
+  resetProjectMapServices();
   // hover 注册：主机制是它已进了 `context.subscriptions`（宿主停用时会逐项 dispose），
   // 这里再同步释放一次是**兜底**，理由有三：
   //   1. C-7 要求「撤销后悬停行为与未安装一致」。只有 subscriptions 一条路时，这条性质
@@ -1431,15 +1704,32 @@ export function deactivate(): void {
 }
 
 /**
- * `<globalStorage>/<name>` 的绝对路径；宿主没给 file scheme 时返回 null（不猜路径）。
+ * 能在本机文件系统上落盘的 scheme。
  *
- * 为什么判 scheme 而不直接用 `fsPath`：非 file scheme（例如 web 版宿主）的 `fsPath`
- * 是一段无意义的字符串，拿它去 `openDatabase` 只会得到一个看不懂的 SQLITE_CANTOPEN。
- * 返回 null 让 `openPersistCache` 直接走「永久降级」，日志里的原因也更准确。
+ * `vscode-userdata` 是**本地桌面窗口**的 `globalStorageUri` scheme（实测 VS Code
+ * 1.148.0 + Electron 内 Node v24：`scheme === 'vscode-userdata'`，`fsPath` 指向
+ * 真实的 `<user-data-dir>/User/globalStorage/...`）。只认 `file` 会把整个本地桌面
+ * 场景误判成「宿主没给本地目录」——症状是问项目永远回「当前没有打开的项目文件夹」，
+ * 持久缓存也永久降级。Remote-SSH / WSL 下 scheme 是 `file`，所以该缺陷只在本地窗口出现。
+ *
+ * `vscode-web`（浏览器版，没有本地文件系统）仍然排除。
+ */
+const LOCAL_STORAGE_SCHEMES: ReadonlySet<string> = new Set(['file', 'vscode-userdata']);
+
+/**
+ * `<globalStorage>/<name>` 的绝对路径；宿主没给本地文件系统时返回 null（不猜路径）。
+ *
+ * 为什么判 scheme 而不直接用 `fsPath`：浏览器版宿主的 `fsPath` 是一段无意义的字符串，
+ * 拿它去 `openDatabase` 只会得到一个看不懂的 SQLITE_CANTOPEN。返回 null 让
+ * `openPersistCache` 直接走「永久降级」，日志里的原因也更准确。
  */
 function globalStorageFilePath(context: vscode.ExtensionContext, name: string): string | null {
-  if (context.globalStorageUri.scheme !== 'file') return null;
-  return path.join(context.globalStorageUri.fsPath, name);
+  if (!LOCAL_STORAGE_SCHEMES.has(context.globalStorageUri.scheme)) return null;
+  // 用 `Uri.joinPath` 而不是 `path.join`：本地 Windows 窗口的 `fsPath` 形如
+  // `/c:/Users/...`，`path.join`（在本机是 POSIX 版）会拼出同样的 `/c:/...`，
+  // 交给 Windows 的 fs 就是一个非法盘符路径；`Uri.joinPath` 走宿主自己的 URI
+  // 实现，拼出来的 `fsPath` 与它给 `logDirOf` 的形态一致。
+  return vscode.Uri.joinPath(context.globalStorageUri, name).fsPath;
 }
 
 /** `05 §6.1`：JSONL 日志落在 `globalStorage/logs/`。 */

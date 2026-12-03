@@ -295,7 +295,8 @@ export const META_SEEDS: readonly { key: string; value: string }[] = [
   { key: 'schema_version', value: '1' },
   { key: 'key_version', value: '2' }, // R2：body_hash 改成"签名‖体"，key 公式变更 → +1
   { key: 'prompt_version.L0', value: '2' }, // 2026-11-27：模板删除编辑批注泄漏（改文本即 +1）
-  { key: 'prompt_version.L1', value: '2' },
+  // 2026-12-01：L1 的【材料】可多出「定义位置」两行（prompt/version.ts 的同一理由）。
+  { key: 'prompt_version.L1', value: '3' },
   { key: 'prompt_version.L2', value: '1' },
   { key: 'prompt_version.L3', value: '1' },
   { key: 'glossary_version', value: '1' },

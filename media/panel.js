@@ -7,7 +7,7 @@
  * `payload` 是 `src/core/panel-model.ts` 的 **`PanelState`**（不是渲染树）。
  * webview 不能 import TS，所以这里直接按 `PanelState` 渲染；分区标题、`collapsed`
  * 默认值、stale 判定、8s 提示这些口径必须与 `panel-model.ts` 保持同步：
- * - 分区顺序与标题：`SECTION_TITLE`（一句话 / 在这里的角色 / 为什么这么写 / 关联与数据流）；
+ * - 分区顺序与标题：`SECTION_TITLE`（一句话概括 / 详细解释 / 深入解释 / 相关调用）；
  * - L3 默认折叠（`DEFAULT_COLLAPSED`）；
  * - stale：`turn.bodyHash !== symbol.bodyHash`；
  * - 8s 提示：`busyElapsedMs > 8000`（05 §M5 的 U14，不是 hover 的 2500ms）。
@@ -31,15 +31,26 @@
   /** 窄面板断点，从 `<meta name="hover-ai-narrow">` 读，默认 320（03 §4.3 要点 5）。 */
   var narrowPx = readNarrowBreakpoint();
 
-  /** 与 `panel-model.ts` 的 `SECTION_TITLE` 逐字一致。 */
+  /** 与 `panel-model.ts` 的 `SECTION_TITLE` 逐字一致（用户可见文案；层号只是内部 key）。 */
   var SECTION_TITLE = {
-    L0: '一句话',
-    L1: '在这里的角色',
-    L2: '为什么这么写',
-    L3: '关联与数据流',
+    L0: '一句话概括',
+    L1: '详细解释',
+    L2: '深入解释',
+    L3: '相关调用',
   };
   /** 与 `panel-model.ts` 的 `PANEL_LAYERS` 顺序一致。 */
   var LAYER_ORDER = ['L0', 'L1', 'L2', 'L3'];
+  /**
+   * 编辑器面板顶部分级条的顺序与文案（`panel-model.ts` 的 `PanelLevel` 只含
+   * L1/L2/L3；L0 是公共头部，不参与切换，所以这里也没有 L0）。
+   *
+   * 文案与 `SECTION_TITLE` 的分区标题**逐字相同**（详细解释 / 深入解释 / 相关调用）：
+   * 分级条就是这四个分区的开关，按钮和它要展开的分区叫同一个名字，读者不用做第二次
+   * 映射。早先这里用「角色 / 原因 / 关系」三个短词，省下的宽度不足一行，却让同一个
+   * 分区在按钮上和标题上各叫一个名字。
+   */
+  var LEVEL_ORDER = ['L1', 'L2', 'L3'];
+  var LEVEL_LABELS = { L1: '详细解释', L2: '深入解释', L3: '相关调用' };
   /** 与 `panel-model.ts` 的 `DEFAULT_COLLAPSED` 一致：只有 L3 默认折叠。 */
   var DEFAULT_COLLAPSED = { L0: false, L1: false, L2: false, L3: true };
   /** 与 `panel-model.ts` 的 `PANEL_TOOLS` 一致。 */
@@ -91,8 +102,15 @@
       '  <div class="panel-subtitle" id="subtitle"></div>' +
       '  <div class="panel-tools" id="tools"></div>' +
       '</header>' +
+      // 编辑器面板顶部的分级条（详细解释 / 深入解释 / 相关调用）。侧栏模式下一直
+      // hidden（`render()` 控制），
+      // 因此侧栏布局与引入分级条之前完全一致——多出的空 `<nav>` 不占高度。
+      '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
       '  <section id="code-analysis" hidden aria-live="polite"></section>' +
+      // 小图排在调用清单之前：图里的每个节点与证据都按钮化，清单仍是「全量列表」，
+      // 图只是同一条关系的更短说法（见 `core/project/graph.ts` 文件头）。
+      '  <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
       '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
       '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
@@ -130,6 +148,7 @@
       title: root.querySelector('#title'),
       subtitle: root.querySelector('#subtitle'),
       tools: root.querySelector('#tools'),
+      levels: root.querySelector('#levels'),
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
       chat: root.querySelector('.panel-chat'),
@@ -139,6 +158,7 @@
       composerContext: root.querySelector('#composer-context'),
       callers: root.querySelector('#callers'),
       callees: root.querySelector('#callees'),
+      graph: root.querySelector('#graph'),
       send: root.querySelector('#send'),
       stop: root.querySelector('#stop'),
       elapsed: root.querySelector('#elapsed'),
@@ -220,11 +240,13 @@
   }
 
   /**
-   * 折叠开关在「折叠态」下的文案。L3 用设计里已有的「调用关系」（03 §4.3 示意图），
-   * 其余层用通用的「展开」——硬套「调用关系」会让 L0「一句话」下的按钮名不副实。
+   * 折叠开关在「折叠态」下的文案，一律「展开」。
+   *
+   * 曾经 L3 单独写「调用关系」：那时分区标题叫「关联与数据流」，两者不同词才有区分。
+   * 标题改成「相关调用」后按钮再写一遍就成了「相关调用「相关调用」」，所以统一回「展开」。
    */
-  function toggleLabelOf(layer) {
-    return layer === 'L3' ? '调用关系' : '展开';
+  function toggleLabelOf() {
+    return '展开';
   }
 
   /**
@@ -246,12 +268,19 @@
       codeAnalysis: next.codeAnalysis,
       incomingCalls: next.incomingCalls,
       outgoingCalls: next.outgoingCalls,
+      // 图由调用关系派生，但 `callGraph` 是独立字段：将来加「跨两跳」时它会在调用
+      // 分组没变的情况下变化，不进签名就会永远显示旧图。
+      callGraph: next.callGraph,
       layers: next.layers,
       turns: next.turns,
       // 归档区也是可见数据：切符号/展开归档时即使 turns 恰好没变也要重画。
       archived: next.archived,
       presets: next.presets,
       busy: next.busy,
+      // 编辑器模式与当前分级会改变顶栏与可见分区：必须进签名，否则只切分级时
+      // 计时轮询会把它当成「只差忙碌时长」的推送而跳过整页重画。
+      mode: next.mode,
+      activeLevel: next.activeLevel,
     });
   }
 
@@ -281,8 +310,10 @@
     var analyzing = Boolean(next.codeAnalysis);
     var changedAnalysis = previous && next.codeAnalysis?.id !== previous.codeAnalysis?.id;
     if (changedAnalysis) dom.input.value = '';
+    renderLevels(next, analyzing);
     renderCallSection(dom.callers, next.incomingCalls, '谁调用了它', true);
     renderCallSection(dom.callees, next.outgoingCalls, '它调用谁', false);
+    renderCallGraph(next.callGraph);
     dom.sections.hidden = analyzing;
     dom.chat.hidden = analyzing && !next.codeAnalysis.chat;
     dom.composer.hidden = dom.chat.hidden;
@@ -358,6 +389,126 @@
     };
   }
 
+  /**
+   * 小图渲染（`core/project/graph.ts` 的 `ReadingGraph`）。
+   *
+   * 不画 SVG：窄到 320px 的侧栏里坐标布局只剩几像素的呼吸空间，而「谁调用谁」本来
+   * 就是有方向的几层列表——用缩进 + 箭头字符表达方向，比在 canvas 里算布局更稳，
+   * 也没有 `createElementNS` 的兼容问题（测试用的 mini-dom 就没有）。
+   *
+   * 结构：
+   * - 上游（调用者）一层，每条边一行「调用者 ——调用→ 当前符号」，行首按钮跳调用点；
+   * - 当前符号一行，加粗；
+   * - 下游（被调用者）一层，每条边一行「当前符号 ——调用→ 被调用者」。
+   *
+   * 证据等级不是 `static` 时在标题旁写一句，避免读者把推断的边当成 clangd 的事实。
+   */
+  function renderCallGraph(graph) {
+    if (!dom || !dom.graph) return;
+    var section = dom.graph;
+    section.textContent = '';
+    section.hidden = !graph || graph.kind !== 'ready';
+    if (section.hidden) return;
+    var data = graph.graph;
+    if (!data || !Array.isArray(data.edges) || data.edges.length === 0) {
+      section.hidden = true;
+      return;
+    }
+
+    var header = el('div', 'panel-callers-head');
+    header.appendChild(el('h2', 'panel-section-title', '调用关系图'));
+    if (data.evidence !== 'static') {
+      header.appendChild(el('span', 'panel-graph-badge',
+        data.evidence === 'partial' ? '部分边为推断' : '关系为推断'));
+    }
+    section.appendChild(header);
+
+    var byId = {};
+    for (var node of data.nodes || []) byId[node.id] = node;
+
+    var upstream = el('ul', 'panel-graph-list');
+    var downstream = el('ul', 'panel-graph-list');
+    for (var edge of data.edges) {
+      if (edge.to === data.root) upstream.appendChild(graphEdgeRow(edge, byId, true));
+      else if (edge.from === data.root) downstream.appendChild(graphEdgeRow(edge, byId, false));
+    }
+
+    var root = byId[data.root];
+    if (upstream.childNodes.length > 0) {
+      section.appendChild(el('div', 'panel-graph-label', '调用者'));
+      section.appendChild(upstream);
+    }
+    if (root) {
+      var rootRow = el('div', 'panel-graph-root');
+      rootRow.appendChild(el('span', 'panel-graph-name', root.name));
+      section.appendChild(rootRow);
+    }
+    if (downstream.childNodes.length > 0) {
+      section.appendChild(el('div', 'panel-graph-label', '被调用'));
+      section.appendChild(downstream);
+    }
+  }
+
+  /** 一行边：端点名字 + 方向 + 证据位置按钮（没有证据就只写推断）。 */
+  function graphEdgeRow(edge, byId, incoming) {
+    var row = el('li', 'panel-graph-edge');
+    var other = byId[incoming ? edge.from : edge.to];
+    var name = el('span', 'panel-graph-name', other ? other.name : (incoming ? edge.from : edge.to));
+    name.title = other ? other.path + ':' + other.line : '';
+    row.appendChild(name);
+    row.appendChild(el('span', 'panel-graph-verb', edge.label || '调用'));
+    if (edge.evidence) {
+      var link = button(edge.evidence.path + ':' + edge.evidence.line, 'panel-call-site panel-graph-evidence');
+      link.title = '跳到支撑这条关系的代码';
+      link.addEventListener('click', jumpToGraphNode(edge.evidence.path, edge.evidence.line));
+      row.appendChild(link);
+    }
+    return row;
+  }
+
+  function jumpToGraphNode(path, line) {
+    return function () {
+      postAction({ type: 'jump-to-graph-node', path: path, line: line });
+    };
+  }
+
+  /**
+   * 编辑器面板顶部的分级条（详细解释 / 深入解释 / 相关调用）。侧栏模式
+   * （`next.mode !== 'editor'`）一直 hidden，
+   * 侧栏 DOM 与引入分级条之前逐字相同。
+   *
+   * 只做两件事：把当前级别标成 `aria-current`（给样式与读屏器），以及点击时发
+   * `{type:'set-level', level}`。**不在本地改状态**：状态归扩展侧，点击后等 `state`
+   * 推送回来再重画（与其它按钮同一口径，避免本地状态与扩展侧状态分叉）。
+   *
+   * 选区/历史讲解（`codeAnalysis`）没有分层概念，分级条在这时也隐藏。
+   */
+  function renderLevels(next, analyzing) {
+    var editor = next.mode === 'editor';
+    dom.levels.textContent = '';
+    dom.levels.hidden = !editor || analyzing;
+    if (dom.levels.hidden) return;
+    var active = next.activeLevel || 'L1';
+    for (var i = 0; i < LEVEL_ORDER.length; i++) {
+      (function (level) {
+        var b = button(LEVEL_LABELS[level], 'panel-button panel-level');
+        b.setAttribute('data-level', level);
+        if (level === active) {
+          b.className += ' is-active';
+          b.setAttribute('aria-current', 'true');
+        } else {
+          b.setAttribute('aria-current', 'false');
+        }
+        b.addEventListener('click', function () {
+          if (level === active) return;
+          // 只发消息，不预请求：扩展侧只请求被点的那一层，已有内容则复用。
+          vscode.postMessage({ type: 'set-level', level: level });
+        });
+        dom.levels.appendChild(b);
+      })(LEVEL_ORDER[i]);
+    }
+  }
+
   function renderHeader(next) {
     var symbol = next.symbol;
     dom.header.className = next.codeAnalysis ? 'panel-header panel-reading-header' : 'panel-header';
@@ -379,7 +530,11 @@
         postAction({ type: 'close-code-analysis' });
       });
       dom.tools.appendChild(close);
-      if (review.canShowCalls && !next.incomingCalls) {
+      // 按钮只在「有结果可看」时隐藏；**失败/失效后的 message 状态下仍然显示**，
+      // 否则用户点了刷新、查询失败（或源码变了被清空），就再也没有入口重新加载了。
+      // 旧条件是 `!next.incomingCalls`，把 message 当成「已加载」一并隐藏。
+      var callsReady = next.incomingCalls && next.incomingCalls.kind === 'ready';
+      if (review.canShowCalls && !callsReady) {
         var calls = button('调用关系');
         calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
         dom.tools.appendChild(calls);
@@ -556,10 +711,20 @@
       return;
     }
     var narrow = window.matchMedia('(max-width: ' + (narrowPx - 1) + 'px)').matches;
+    // 编辑器面板：只画顶部选中的那一级，外加公共的 L0（一句话概括是讲解的入口，任何
+    // 分级下都显示）。侧栏（`mode !== 'editor'`）仍画全部四层——侧栏没有分级条，
+    // 藏掉任何一层都会让内容凭空消失。没有这一条时，编辑器面板点 L2 只是把顶部
+    // 按钮换了个高亮，正文四层照旧全铺，与「点哪个看哪个」的交互承诺不符。
+    var editor = next.mode === 'editor';
+    var activeLevel = next.activeLevel || 'L1';
 
     for (var i = 0; i < LAYER_ORDER.length; i++) {
       (function (layer) {
-        var open = isSectionOpen(next, layer);
+        if (editor && layer !== 'L0' && layer !== activeLevel) return;
+        // 编辑器面板里这两层必须展开：L3 的默认折叠（`DEFAULT_COLLAPSED`）是为侧栏
+        // 四层并排设计的，搬到「只画一级」的编辑器面板上会让用户点完 L3 只看到一行
+        // 折叠标题，还要再点一次才见内容。侧栏保持原有展开态语义。
+        var open = editor ? true : isSectionOpen(next, layer);
         var host = narrow ? document.createElement('details') : el('section', 'panel-section');
         host.className = 'panel-section';
         host.setAttribute('data-layer', layer);
@@ -578,13 +743,13 @@
         var title = el(narrow ? 'summary' : 'h2', 'panel-section-title', SECTION_TITLE[layer]);
         host.appendChild(title);
 
-        // 折叠开关只给默认折叠的层（即 L3）：03 §4.3 的示意图里 `[调用关系]` 只属于
-        // 「关联与数据流」一行，L0/L1 本来就在首屏、给它挂个按钮只会挤占一行且文案
-        // 无话可说（「调用关系」铺在「一句话」上就是文不对题）。用户手动折叠过的层
-        // 也保留开关，否则折起来就再也打不开了。
+        // 折叠开关只给默认折叠的层（即 L3 相关调用）：03 §4.3 的示意图里
+        // `[调用关系]` 只属于「相关调用」一行，L0/L1 本来就在首屏、给它挂个按钮只会
+        // 挤占一行且文案无话可说（「相关调用」铺在「一句话概括」上就是文不对题）。
+        // 用户手动折叠过的层也保留开关，否则折起来就再也打不开了。
         if (!narrow && (DEFAULT_COLLAPSED[layer] === true || !open)) {
-          // 按钮文案按层给：L3 用设计里的「调用关系」，其它层用「展开」，展开后
-          // 一律是「收起」。旧实现文案恒为「调用关系」，铺在 L0/L1 上名不副实。
+          // 按钮文案统一「展开」/「收起」。曾经 L3 单独写「调用关系」，标题改成
+          // 「相关调用」后两者撞词，于是统一回「展开」（见 `toggleLabelOf`）。
           var toggle = button(open ? '收起' : toggleLabelOf(layer), 'panel-button panel-toggle');
           // 无障碍：按钮名「收起」单看不知道收的是哪一层。
           var toggleLabel = function (isOpen) {
@@ -736,7 +901,10 @@
       current.appendChild(response);
       dom.turns.appendChild(current);
     }
-    if (chat) dom.archived.hidden = true;
+    // 归档区是侧栏专属：编辑器面板在侧栏里本来也看不到它，显示只会让人以为
+    // 「这个 panel 也能切到别的符号的会话」。`renderArchived` 内部同样会检查
+    // `mode`，两处都挡是为了 `chat` 分支不走后者时也不会残留上一次的可见状态。
+    if (chat || next.mode === 'editor') dom.archived.hidden = true;
     else renderArchived(next);
   }
 
@@ -803,7 +971,9 @@
   function renderArchived(next) {
     var entries = Array.isArray(next.archived) ? next.archived : [];
     dom.archived.textContent = '';
-    if (entries.length === 0) {
+    // 编辑器面板不显示归档区（侧栏专属）。先清空再判：否则从侧栏切到编辑器模式时，
+    // 上一次渲染留下的按钮会继续挂在隐藏区里，切回时可能显示过期条目。
+    if (next.mode === 'editor' || entries.length === 0) {
       dom.archived.hidden = true;
       return;
     }

@@ -149,7 +149,11 @@ test('panel terms：L0 为 null 且带术语 → 仍是 failed，不因术语变
   const { hoverCachedToLayerState } = await adaptersPromise;
   const state = hoverCachedToLayerState('L0', cached({ l0: null, terms: [CLOSURE] }) as never);
   assert.equal(state.kind, 'failed', '没有正文时必须失败');
-  if (state.kind === 'failed') assert.match(state.message, /L0/);
+  // 文案用用户可见的分区名：层号（L0）是内部协议，不该出现在面板上。
+  if (state.kind === 'failed') {
+    assert.match(state.message, /一句话概括/);
+    assert.doesNotMatch(state.message, /\bL[0-3]\b/);
+  }
 });
 
 test('panel terms：超长术语（拼接后 >26 字）→ 整条不出现', async () => {
@@ -212,7 +216,10 @@ test('panel terms：L1 为 null 且带术语 → 仍是 failed', async () => {
   const { hoverCachedToLayerState } = await adaptersPromise;
   const state = hoverCachedToLayerState('L1', cached({ l1: null, terms: [CLOSURE] }) as never);
   assert.equal(state.kind, 'failed');
-  if (state.kind === 'failed') assert.match(state.message, /L1/);
+  if (state.kind === 'failed') {
+    assert.match(state.message, /详细解释/);
+    assert.doesNotMatch(state.message, /\bL[0-3]\b/);
+  }
 });
 
 /* ------------------------------------------------------------------ */

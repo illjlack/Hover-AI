@@ -282,10 +282,11 @@ test('symbol 块：即使 vm 里塞了时效性文字，输出也不含「正在
   assert.doesNotMatch(joined, /加载中/);
 });
 
-test('symbolFactsMarkdown：第三行是「定位到本行」+ F12 提示，仍只有三行（§74.40）', () => {
-  // 这条断言直接钉住**真实符号块**的第三行：`definitionUriOf` 只拼当前文档 + 当前行，
-  // 点链接不会离开这一行，所以标签不能叫「定义在此」（那会让读者以为到了实现处）。
-  // 真定义要看 F12（需 clangd），提示挂在同一行，避免悬停框多出第四行。
+test('symbolFactsMarkdown：没有真定义时第三行只给「定位到本行」（不写 F12 提示）', () => {
+  // `definitionUriOf` 只拼当前文档 + 当前行，点链接不会离开这一行，所以标签不能叫
+  // 「定义在此」。旧版在这后面挂一句「转到定义请按 F12（需 clangd）」——那是在让用户
+  // 自己去猜定义在哪，正是「跳转定义非常不理想」的根因；现在有真定义就渲染真链接
+  // （见下一条），没有就只留定位，不再给口头提示。
   const lines = symbolFactsMarkdown(
     'ConsumeFrozenSurfaceBuffers',
     'rs_main_thread.cpp',
@@ -297,11 +298,79 @@ test('symbolFactsMarkdown：第三行是「定位到本行」+ F12 提示，仍�
   assert.equal(lines.length, 3, '符号块必须仍是三行');
   assert.equal(lines[0], '**AI 解释** · `ConsumeFrozenSurfaceBuffers`');
   assert.equal(lines[1], '函数 · rs_main_thread.cpp:268');
+  assert.equal(lines[2], '[定位到本行](file:///src/rs_main_thread.cpp#L268)');
+  assert.ok(!lines[2].includes('定义在此'), '链接标签不得再叫「定义在此」（名不副实）');
+  assert.ok(!lines[2].includes('F12'), '不再让用户按 F12 猜定义');
+});
+
+test('symbolFactsMarkdown：有 clangd 校验过的真定义时，第三行是可点击的定义链接', () => {
+  const definition = { path: 'src/rs_main_thread.cpp', line: 268, uri: 'file:///w/src/rs_main_thread.cpp' };
+  const lines = symbolFactsMarkdown(
+    'ConsumeFrozenSurfaceBuffers',
+    'rs_main_thread.cpp',
+    268,
+    'file:///src/rs_main_thread.cpp#L268',
+    '函数',
+    null,
+    definition,
+  );
+
+  assert.equal(lines.length, 3);
   assert.equal(
     lines[2],
-    '[定位到本行](file:///src/rs_main_thread.cpp#L268) · 转到定义请按 F12（需 clangd）',
+    '[定义：src/rs_main_thread.cpp:268](file:///w/src/rs_main_thread.cpp#L268)',
+    '真定义要取代「定位到本行」成为第三行',
   );
-  assert.ok(!lines[2].includes('定义在此'), '链接标签不得再叫「定义在此」（名不副实）');
+  assert.ok(!lines[2].includes('定位到本行'), '有真定义时不再同时给两个位置');
+});
+
+test('symbolFactsMarkdown：定义路径里的方括号同样被转义（与内容块共用一条构造）', () => {
+  // 符号块早先自己手拼定义链接，于是「路径含 `]` 时链接文字提前结束」这条修复只落在
+  // 内容块上。现在两者都走 `render.ts` 的 `definitionMarkdown`，用同一条断言把它钉住。
+  const lines = symbolFactsMarkdown(
+    'Reset',
+    'src/a.cpp',
+    3,
+    'file:///w/src/a.cpp#L3',
+    '函数',
+    null,
+    { path: 'src/a].cpp', line: 5, uri: 'file:///w/src/a%5D.cpp' },
+  );
+
+  assert.equal(lines[2], '[定义：src/a\\].cpp:5](file:///w/src/a%5D.cpp#L5)');
+});
+
+test('symbolFactsMarkdown：链接目标里的括号被百分号编码（否则 markdown 在第一个 `)` 截断）', () => {
+  // `Uri.toString()` 不会把路径里的 `(` / `)` 百分号编码，而 Linux 上 `foo(copy).cpp`
+  // 是合法文件名。不编码时 `](file:///w/src/foo(copy).cpp#L5)` 会在 `(copy` 后的 `)`
+  // 处截断，点击目标是 `file:///w/src/foo(copy`——跳转失败，读者还看不出为什么。
+  const lines = symbolFactsMarkdown(
+    'Copy',
+    'src/foo(copy).cpp',
+    5,
+    'file:///w/src/foo(copy).cpp#L5',
+    '函数',
+    null,
+    { path: 'src/foo(copy).cpp', line: 5, uri: 'file:///w/src/foo(copy).cpp' },
+  );
+
+  // 标签里的括号是普通字符（`[...]` 不靠括号定界），只有**目标**必须编码。
+  assert.equal(lines[2], '[定义：src/foo(copy).cpp:5](file:///w/src/foo%28copy%29.cpp#L5)');
+});
+
+test('symbolFactsMarkdown：定义路径里的 `*` 与反引号按格式字符转义（`_` 保持原样）', () => {
+  // `*` 与 `` ` `` 在链接文字里会被 markdown 当格式标记；`_` 在词内不构成强调，不转义，
+  // 否则 `rs_main_thread.cpp` 会变成满屏的 `rs\_main\_thread.cpp`。
+  const lines = symbolFactsMarkdown(
+    'T',
+    'src/a.cpp',
+    1,
+    'file:///w/src/a.cpp#L1',
+    '函数',
+    null,
+    { path: 'src/a*b`c_d.cpp', line: 1, uri: 'file:///w/src/a.cpp' },
+  );
+  assert.ok(lines[2]?.includes('src/a\\*b\\`c_d.cpp'), lines[2]);
 });
 
 /* ------------------------------------------------------------------ */
@@ -315,7 +384,7 @@ test('symbolFactsMarkdown：第三行是「定位到本行」+ F12 提示，仍�
  * `low` 必须出现提示行且文案正确；`high` / 缺省**一个字符都不能多**（行数也不变）。
  */
 
-test('symbolFactsMarkdown：confidence="low" 时第四行是提示，前三行逐字不变', () => {
+test('symbolFactsMarkdown：confidence="low" 时追加提示行，前三行逐字不变', () => {
   const lines = symbolFactsMarkdown(
     'ReleaseNodeMem',
     'rs_render_node.cpp',
@@ -331,7 +400,7 @@ test('symbolFactsMarkdown：confidence="low" 时第四行是提示，前三行�
   assert.equal(lines[1], '函数 · rs_render_node.cpp:719');
   assert.equal(
     lines[2],
-    '[定位到本行](file:///src/rs_render_node.cpp#L719) · 转到定义请按 F12（需 clangd）',
+    '[定位到本行](file:///src/rs_render_node.cpp#L719)',
   );
   assert.equal(lines[3], LOW_CONFIDENCE_NOTE, '第四行必须是共用的提示常量');
   // 文案要求：对零基础读者可读，说清「定位/调用关系」不可信，不能是机器话。
@@ -517,6 +586,73 @@ test('offline 块：超时短块自包含（带符号名与位置），且不受
   ]);
 });
 
+test('offline 块：展示低置信度缓存内容时仍带警告行', () => {
+  // 离线/额度块命中缓存时展示的就是那份缓存内容，抽取层标了 `low` 这件事不能因为
+  // 网关不可达而消失；本块不参与裁剪，多一行是安全的（与内容块同一句提示）。
+  const vm: HoverViewModel = {
+    title: 'ConsumeFrozenSurfaceBuffers',
+    subtitle: '函数 · rs_main_thread.cpp:268',
+    l0: 'AI 解释暂不可用，当前为离线模式',
+    l1: null,
+    footnotes: [],
+    links: [{ label: '重试', command: 'hoverAi.retryThis', args: [] }],
+    truncated: false,
+    kind: 'offline',
+    confidence: 'low',
+  };
+
+  const blocks = renderHoverModel(vm, { maxLines: 1, maxWidthPx: 360 });
+  assert.equal(blocks[2], LOW_CONFIDENCE_NOTE, '警告紧跟在标题与副标题之后、缓存内容之前');
+  assert.ok(blocks.includes('AI 解释暂不可用，当前为离线模式'), '状态说明仍在');
+});
+
+test('offline 块：confidence 缺省或 high 时不出现警告（不凭空多一行）', () => {
+  const base: HoverViewModel = {
+    title: 'ConsumeFrozenSurfaceBuffers',
+    subtitle: '函数 · rs_main_thread.cpp:268',
+    l0: 'AI 解释暂不可用，当前为离线模式',
+    l1: null,
+    footnotes: [],
+    links: [{ label: '重试', command: 'hoverAi.retryThis', args: [] }],
+    truncated: false,
+    kind: 'offline',
+  };
+  const plain = renderHoverModel(base, WIDE);
+  const high = renderHoverModel({ ...base, confidence: 'high' }, WIDE);
+  assert.deepEqual(high, plain);
+  assert.ok(!plain.includes(LOW_CONFIDENCE_NOTE));
+});
+
+test('offline 块：缓存里带着真定义时渲染「定义」链接（离线最需要能跳到实现）', () => {
+  // 真定义来自 clangd，与网关是否可用无关。离线块此前只渲染标题/副标题/正文/术语/链接，
+  // 于是「有缓存定义、但网关断了」时用户手上明明有可点的地址却看不到。
+  const base: HoverViewModel = {
+    title: 'ConsumeFrozenSurfaceBuffers',
+    subtitle: '函数 · rs_main_thread.cpp:268',
+    l0: 'AI 解释暂不可用，当前为离线模式',
+    l1: null,
+    footnotes: [],
+    links: [{ label: '重试', command: 'hoverAi.retryThis', args: [] }],
+    truncated: false,
+    kind: 'offline',
+    definition: { path: 'src/rs_main_thread.cpp', line: 268, uri: 'file:///w/src/rs_main_thread.cpp' },
+  };
+  const blocks = renderHoverModel(base, WIDE);
+  assert.ok(
+    blocks.includes('[定义：src/rs_main_thread.cpp:268](file:///w/src/rs_main_thread.cpp#L268)'),
+    `离线块应渲染真定义链接：\n${blocks.join('\n')}`,
+  );
+
+  // 没有定义时逐字节不变（不得因此多一行）。
+  const without = { ...base } as Partial<HoverViewModel>;
+  delete without.definition;
+  assert.deepEqual(
+    renderHoverModel(without as HoverViewModel, WIDE),
+    renderHoverModel({ ...base, definition: null }, WIDE),
+  );
+  assert.ok(!renderHoverModel({ ...base, definition: null }, WIDE).some((b) => b.includes('定义：')));
+});
+
 test('纯函数：同样输入给同样输出（两次渲染深相等）', () => {
   const vm = twentyLineVm();
   const first = renderHoverModel(vm, { maxLines: 12, maxWidthPx: 360 });
@@ -533,6 +669,7 @@ test('ALLOWED_COMMANDS：只放行指定的 Hover AI 命令', () => {
     'hoverAi.askAbout',
     'hoverAi.configureConnection',
     'hoverAi.explainDeeper',
+    'hoverAi.openEditorPanel',
     'hoverAi.openPanel',
     'hoverAi.retryThis',
     'hoverAi.setToken',

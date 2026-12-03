@@ -288,3 +288,34 @@ test('抽取不到符号 → 抛中文错误，不调用 run', async () => {
   );
   assert.equal(ran, false);
 });
+
+/* ------------------------------------------------------------------ */
+/* 问题 4：阅读路径的符号身份必须一路上传（跨层）                        */
+/* ------------------------------------------------------------------ */
+
+test('问题4：trailFor 给出的历史步骤，其来源与身份真的进了发给模型的内容', async () => {
+  const { createFollowupRequester } = await adaptersPromise;
+  const gateway = makeGateway();
+  const symbol = makeSymbol({ symbolId: 'B', name: 'Current', relPath: 'src/current.cpp', line: 20 });
+  const { deps } = makeDeps({
+    run: runWithGateway(gateway),
+    // 生产里这里是 `trailForPrompt(state.trail, symbol.symbolId)`，返回除当前符号以外的
+    // 最近几步，每步都带 `symbolId` 与 `from`。
+    trailFor: () => [
+      { symbolId: 'A', name: 'Earlier', relPath: 'src/earlier.cpp', line: 10, from: 'hover' },
+    ],
+  });
+  const request = createFollowupRequester(deps as never);
+
+  await request(symbol, '这里为什么要把这个对象传下去？', [], new AbortController().signal);
+
+  const user = (gateway.calls[0] as { messages: { role: string; content: string }[] })
+    .messages.find((message) => message.role === 'user')?.content ?? '';
+  // 锚点段：当前符号是可核对的「名字 + 位置」。名字来自抽取结果（`extract` 的
+  // `Consume`），位置来自面板符号——这一行把两者绑在一起，模型才能核对。
+  assert.ok(/当前符号 —— 符号名：Consume；位置：src\/current\.cpp:20/u.test(user), user);
+  // 历史段：上一步在，带中文来源，且明确「不是当前符号」。
+  assert.ok(user.includes('【阅读历史（都不是当前符号，从早到晚）】'), user);
+  assert.ok(user.includes('Earlier — src/earlier.cpp:10（从悬停卡片打开）'), user);
+  assert.ok(!user.includes('最后一项'), '不得再声称历史末项是当前符号');
+});

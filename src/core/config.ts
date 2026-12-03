@@ -102,11 +102,21 @@ export function openAiRuntime(config: RuntimeConfig, model: string): RuntimeConf
  * 规格未写范围的项在 `SETTINGS_RANGES` 里逐项注明「规格未写，按 X 取」。
  *
  * 为什么单独定义而不复用 `RuntimeConfig`：`RuntimeConfig` 只含「影响请求行为」的
- * 参数（`core/llm/client.ts` 消费），而这里的 18 项包含 UI 行为、预算、日志等
+ * 参数（`core/llm/client.ts` 消费），而这里的 20 项（03 §7.3 的 18 项 + 追问工具开关
+ * `followupTools` + 极简悬停 `hoverCompact`）包含 UI 行为、预算、日志等
  * 扩展侧设置，二者不是同一层。映射在 `src/vscode/settings.ts` 的 `toRuntimeConfig`。
  */
 export interface HoverSettings {
   enabled: boolean;
+  /**
+   * 追问是否允许模型**主动查资料**（agent 循环）。
+   *
+   * `false` 时两条追问路径回到改造前的「一次请求 → 一次解析」：模型只能看调用方
+   * 预先塞进去的材料。默认 `true`。之所以做成开关而不是常开：工具轮次每轮都是一次
+   * 真实网关请求，配额紧张或模型不稳定时可一键退回单轮行为，且退回路径与旧版本
+   * **逐字节相同**（`runFollowup` / `askCodeAnalysis` 缺省 `agent` 即旧逻辑）。
+   */
+  followupTools: boolean;
   enabledLanguages: string[];
   baseUrl: string;
   model: string;
@@ -116,6 +126,20 @@ export interface HoverSettings {
   hoverDelayMs: number;
   hardTimeoutMs: number;
   hoverMaxLines: number;
+  /**
+   * 悬停卡片是否走极简形态（`render.ts` 的 `renderHoverCompact`）。默认 `true`。
+   *
+   * 为什么需要这个开关：极简形态把默认 hover 压到最多 5 行（符号名与种类、一句话
+   * 概括、clangd 声明原文、可点的「定义」、底部「详细解释 / 相关调用」两个入口），
+   * 对「扫一眼」是改进，但对已经习惯完整版（L0 + L1 + 术语脚注 + 四条命令链接）的
+   * 用户是**净损失**——他们要多点一次才能看到原来一眼就有的内容。这类「形态取舍」
+   * 没有普适最优，只能让用户自己选。默认极简，是因为 `01` §5.2 的 hover 高度预算
+   * 本来就只有 5–10 行，铺满它才是非常态。
+   *
+   * 关掉（`false`）时行为回到改造前的完整版：`hover.ts` 走 `renderHoverModel`，
+   * `hoverMaxLines` 等既有配置全部照旧生效。
+   */
+  hoverCompact: boolean;
   prefetchDelayMs: number;
   dailyCallLimit: number;
   monthlyCallLimit: number;
@@ -134,10 +158,13 @@ export const LOG_LEVELS = Object.freeze(['off', 'error', 'warn', 'info', 'debug'
 
 /**
  * 默认值：逐项抄自 03 §7.3（表中 18 项，`layerMaxTokens` 不在此结构内）。
+ * 后续新增的两项规格不在旧表里，唯一来源是本文件接口上的注释与 `package.json`
+ * 的清单：追问工具开关 `followupTools`（第 19 项）、极简悬停 `hoverCompact`（第 20 项）。
  * 数组在运行时冻结，避免下游就地 push 污染默认值。
  */
 export const DEFAULT_HOVER_SETTINGS: Readonly<HoverSettings> = Object.freeze({
   enabled: true,
+  followupTools: true,
   // 运行时已冻结；接口类型按规格保持 `string[]`，故此处需要一次断言。
   enabledLanguages: Object.freeze(['cpp', 'c']) as unknown as string[],
   baseUrl: 'http://gateway.example.invalid',
@@ -148,6 +175,8 @@ export const DEFAULT_HOVER_SETTINGS: Readonly<HoverSettings> = Object.freeze({
   hoverDelayMs: 0,
   hardTimeoutMs: 2500,
   hoverMaxLines: 0,
+  // 默认极简：见 `HoverSettings.hoverCompact` 的注释（裸 hover 只出三行）。
+  hoverCompact: true,
   prefetchDelayMs: 500,
   dailyCallLimit: 1500,
   monthlyCallLimit: 20_000,
@@ -305,6 +334,24 @@ function normalizeEnum<T extends string>(key: string, given: unknown, allowed: r
   };
 }
 
+/** 布尔项解析：只接受 true / false，否则回退默认值 + notice（与数值项同一套语义）。 */
+function normalizeBoolean(
+  key: 'enabled' | 'hoverCompact',
+  given: unknown,
+): { value: boolean; notice?: ClampNotice } {
+  const fallback = DEFAULT_HOVER_SETTINGS[key];
+  if (typeof given === 'boolean') return { value: given };
+  return {
+    value: fallback,
+    notice: {
+      key,
+      given,
+      used: fallback,
+      reason: '类型不是 boolean，已用默认值',
+    },
+  };
+}
+
 /**
  * 把读到的原始值整理成 `HoverSettings`。
  *
@@ -326,16 +373,30 @@ export function normalizeHoverSettings(
   };
 
   // ---- 布尔 ----
-  const rawEnabled = raw.enabled;
-  let enabled = DEFAULT_HOVER_SETTINGS.enabled;
-  if (rawEnabled !== undefined) {
-    if (typeof rawEnabled === 'boolean') {
-      enabled = rawEnabled;
+  // `enabled` 与 `hoverCompact` 共用同一个解析器与同一套 notice 语义；新增布尔项时
+  // 只需在这里多一行，不要另抄一份 `typeof === 'boolean'` 判断。
+  const enabled = take(
+    raw.enabled === undefined ? { value: DEFAULT_HOVER_SETTINGS.enabled } : normalizeBoolean('enabled', raw.enabled),
+  );
+  const hoverCompact = take(
+    raw.hoverCompact === undefined
+      ? { value: DEFAULT_HOVER_SETTINGS.hoverCompact }
+      : normalizeBoolean('hoverCompact', raw.hoverCompact),
+  );
+
+  // `followupTools` 与 `enabled` 同一条规则：非布尔即回退默认值并记 notice。
+  // 不把非布尔值（例如字符串 "false"）当假值用：`Boolean('false')` 是 true，
+  // 那种「看起来关了其实没关」的静默行为正是这一层要防的。
+  const rawFollowupTools = raw.followupTools;
+  let followupTools = DEFAULT_HOVER_SETTINGS.followupTools;
+  if (rawFollowupTools !== undefined) {
+    if (typeof rawFollowupTools === 'boolean') {
+      followupTools = rawFollowupTools;
     } else {
       notices.push({
-        key: 'enabled',
-        given: rawEnabled,
-        used: DEFAULT_HOVER_SETTINGS.enabled,
+        key: 'followupTools',
+        given: rawFollowupTools,
+        used: DEFAULT_HOVER_SETTINGS.followupTools,
         reason: '类型不是 boolean，已用默认值',
       });
     }
@@ -404,6 +465,7 @@ export function normalizeHoverSettings(
   return {
     settings: {
       enabled,
+      followupTools,
       enabledLanguages,
       baseUrl,
       model,
@@ -413,6 +475,7 @@ export function normalizeHoverSettings(
       hoverDelayMs: numbers.hoverDelayMs,
       hardTimeoutMs: numbers.hardTimeoutMs,
       hoverMaxLines: numbers.hoverMaxLines,
+      hoverCompact,
       prefetchDelayMs: numbers.prefetchDelayMs,
       dailyCallLimit: numbers.dailyCallLimit,
       monthlyCallLimit: numbers.monthlyCallLimit,
