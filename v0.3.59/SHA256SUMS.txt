@@ -1,0 +1,1 @@
+031bc14dd44bcd127c5bfafe307a5528d8748d2a37d1375fcccee1a612b2e516  hover-ai-0.3.59.vsix
