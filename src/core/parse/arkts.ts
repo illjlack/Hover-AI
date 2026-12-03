@@ -376,7 +376,7 @@ function nameOf(node: Node): string | null {
 function ownStart(node: Node): { index: number; row: number } {
   for (const child of node.children) {
     if (child === null) continue;
-    if (child.type === 'decorator') continue;
+    if (child.type === 'decorator' || child.type === 'comment') continue;
     return { index: child.startIndex, row: child.startPosition.row };
   }
   return { index: node.startIndex, row: node.startPosition.row };
@@ -437,6 +437,20 @@ function decoratorName(node: Node): string | null {
   return m === null ? null : (m[1] ?? null);
 }
 
+/** 相邻的注释与装饰器可以跨过；恢复节点必须完整地由装饰器组成。 */
+function decoratorTrivia(node: Node): Node[] | null {
+  if (node.type === 'comment') return [];
+  if (node.type === 'decorator' && !node.hasError) return [node];
+  if (node.type !== 'ERROR') return null;
+  const decorators: Node[] = [];
+  for (const child of node.children) {
+    if (child?.type === 'comment') continue;
+    if (child?.type !== 'decorator' || child.hasError) return null;
+    decorators.push(child);
+  }
+  return decorators.length > 0 ? decorators : null;
+}
+
 /**
  * 收集一个符号的装饰器（按出现顺序、去重）。
  *
@@ -457,34 +471,17 @@ function decoratorsOf(node: Node): string[] {
     }
   };
 
-  pushFrom(node);
-  // 前导兄弟装饰器：只收**紧邻**的连续 decorator（遇到别的节点即停），
-  // 否则会把上一个成员的装饰器算进来。
-  //
-  // `ERROR` 兄弟里的装饰器也要收：实测 `@Extend(Text)\nfunction fancy() {}` 的
-  // `@Extend(Text)` 被 grammar 收进一个独立的 `ERROR` 节点（装饰器本身仍是个
-  // `decorator` 子节点），而 `function_declaration` 是它的**后一个**兄弟。只认裸
-  // `decorator` 兄弟会漏掉 `@Extend()` / `@Styles()` 这种带参数、又不被 ArkUI
-  // 常规修饰位置接受的写法。只取 ERROR 里的**前导** decorator 子节点，避免把
-  // ERROR 中段的无关装饰器算进来。
-  let sibling = node.previousNamedSibling;
-  while (sibling !== null) {
-    if (sibling.type === 'decorator') {
-      nodes.push(sibling);
-    } else if (sibling.type === 'ERROR') {
-      for (const child of sibling.namedChildren) {
-        if (child === null) break;
-        if (child.type === 'decorator') nodes.push(child);
-        else break;
-      }
-    } else {
-      break;
-    }
-    sibling = sibling.previousNamedSibling;
+  let owner = node;
+  pushFrom(owner);
+  while (owner.parent !== null && DECLARATION_WRAPPER_TYPES.has(owner.parent.type)) {
+    owner = owner.parent;
+    pushFrom(owner);
   }
-  // 外层 export / ambient 包裹上的装饰器。
-  const parent = node.parent;
-  if (parent !== null && DECLARATION_WRAPPER_TYPES.has(parent.type)) pushFrom(parent);
+  for (let sibling = owner.previousSibling; sibling !== null; sibling = sibling.previousSibling) {
+    const group = decoratorTrivia(sibling);
+    if (group === null) break;
+    nodes.push(...group);
+  }
 
   nodes.sort((a, b) => a.startIndex - b.startIndex);
   const names: string[] = [];
@@ -611,7 +608,7 @@ function isLocalDeclaration(node: Node): boolean {
 // 文本兜底层：`struct` 与它的成员
 // ---------------------------------------------------------------------------
 
-/** 把字符串字面量、模板字面量、行注释、块注释替换成空格（长度与换行保持不变）。
+/** 遮盖字符串内容、模板内容、行注释和块注释（长度与换行保持不变）。
  *
  * 只给「数花括号 / 找关键字」用：`{` 出现在字符串（`Text('{')`）或注释里时不能被
  * 当成块。长度不变是硬约束——所有偏移都要对得上原始 `source`。
@@ -650,7 +647,8 @@ function maskStringsAndComments(source: string): string {
     }
     if (ch === '"' || ch === "'" || ch === '`') {
       const quote = ch;
-      out.push(' ');
+      // 字符串是代码；保留开引号，避免跨过独立字符串语句把装饰器挂到下一声明。
+      out.push(ch);
       i++;
       while (i < n) {
         const c = source[i] ?? '';
@@ -717,14 +715,8 @@ interface TextStruct {
   name: string;
   /** 1-based 的头部行（`struct` 关键字所在行）。 */
   headerLine: number;
-  /**
-   * 区域起始行：头部装饰器的第一行（没有装饰器时等于 `headerLine`）。
-   *
-   * 只用于「这一行属于哪个符号」的归属判断，**不写进 `startLine`**：`@Entry` /
-   * `@Component` 写在 struct 上面，悬停在装饰器行应返回这个 struct，但符号本身的
-   * 起始行仍是 `struct` 那一行（与类符号跳过装饰器同口径）。
-   */
-  regionStartLine: number;
+  /** 单独占行的装饰器位置；声明起始行仍指向 struct 本身。 */
+  decoratorLines: number[];
   /** 1-based 结束行（配对 `}` 所在行）。 */
   endLine: number;
   /** 头部签名（`struct Foo extends Bar` 这一行的折叠文本）。 */
@@ -735,8 +727,8 @@ interface TextStruct {
   decorators: string[];
 }
 
-/** 头部正则（在 mask 后文本上按行匹配，`struct` 必须是行首第一个词）。 */
-const STRUCT_HEAD_RE = /^[ \t]*struct[ \t]+([A-Za-z_$][\w$]*)/;
+/** 按行识别普通、具名导出和默认导出的 struct 声明。 */
+const STRUCT_HEAD_RE = /^[ \t]*(?:export[ \t]+(?:default[ \t]+)?)?struct[ \t]+([A-Za-z_$][\w$]*)/;
 /** 行首装饰器（`@Entry` / `@Component` / `@Some(x)`）。 */
 const DECORATOR_LINE_RE = /^[ \t]*@([A-Za-z_$][\w$]*)/;
 
@@ -770,19 +762,20 @@ function scanStructs(source: string, masked: string, lineStarts: readonly number
 
     // 头部装饰器：向上收集连续的行首装饰器行。
     const decorators: string[] = [];
+    const decoratorLines: number[] = [];
     for (let r = row - 1; r >= 0; r--) {
       const prev = lines[r] ?? '';
       if (prev.trim() === '') continue;
-      const dm = DECORATOR_LINE_RE.exec(prev);
-      if (dm === null) break;
-      if (dm[1] !== undefined) decorators.unshift(dm[1]);
+      if (!isDecoratorLine(prev)) break;
+      decorators.unshift(...decoratorsOnLine(prev));
+      decoratorLines.push(r + 1);
     }
 
     const headerEnd = lineStarts[row + 1] === undefined ? source.length : (lineStarts[row + 1] ?? 0) - 1;
     structs.push({
       name,
       headerLine: row + 1,
-      regionStartLine: row + 1 - decorators.length,
+      decoratorLines,
       endLine: lineOfOffset(lineStarts, closeOffset),
       headerSignature: collapseWhitespace(source.slice(lineOffset, headerEnd)),
       openOffset,
@@ -798,6 +791,7 @@ function scanStructs(source: string, masked: string, lineStarts: readonly number
 interface TextMember {
   name: string;
   kind: 'method' | 'property';
+  decoratorLines: number[];
   startLine: number;
   endLine: number;
   signature: string;
@@ -822,7 +816,26 @@ function decoratorsOnLine(line: string): string[] {
 
 /** 去掉行首的 `@xxx(...)` 装饰器，返回剩下的部分（用作成员头匹配）。 */
 function stripLeadingDecorators(line: string): string {
-  return line.replace(/^[ \t]*(?:@[A-Za-z_$][\w$]*(?:\([^)]*\))?[ \t]*)+/, '');
+  let rest = line;
+  for (;;) {
+    const prefix = /^[ \t]*@[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*[ \t]*/.exec(rest);
+    if (prefix === null) return rest;
+    let end = prefix[0].length;
+    if (rest[end] === '(') {
+      let depth = 0;
+      do {
+        if (rest[end] === '(') depth++;
+        if (rest[end] === ')') depth--;
+        end++;
+      } while (end < rest.length && depth > 0);
+      if (depth > 0) return rest;
+    }
+    rest = rest.slice(end).trimStart();
+  }
+}
+
+function isDecoratorLine(line: string): boolean {
+  return DECORATOR_LINE_RE.test(line) && stripLeadingDecorators(line).trim() === '';
 }
 
 /**
@@ -902,6 +915,7 @@ function scanMembers(
   // 的成员（实测：两个 struct 时 `x` 会同时挂到 A 与 B 上，按名查找就会挑错）。
   const regionStartRow = lineOfOffset(lineStarts, region.openOffset) - 1;
   let pendingDecorators: string[] = [];
+  let pendingLines: number[] = [];
 
   let row = regionStartRow;
   while (row <= regionEndRow) {
@@ -920,7 +934,8 @@ function scanMembers(
       continue;
     }
     // 单独的装饰器行：挂起，等它修饰的成员。
-    if (/^[ \t]*@[A-Za-z_$]/.test(lineText) && stripLeadingDecorators(lineText).trim() === '') {
+    if (isDecoratorLine(lineText)) {
+      pendingLines.push(row + 1);
       pendingDecorators.push(...decoratorsOnLine(lineText));
       row++;
       continue;
@@ -929,7 +944,9 @@ function scanMembers(
     const head = stripLeadingDecorators(lineText);
     const ownDecorators = decoratorsOnLine(lineText.slice(0, lineText.length - head.length));
     const decorators = [...pendingDecorators, ...ownDecorators];
+    const decoratorLines = pendingLines;
     pendingDecorators = [];
+    pendingLines = [];
 
     const indent = head.length - head.trimStart().length;
     const headColumn = info.start + (lineText.length - head.length) + indent;
@@ -956,6 +973,7 @@ function scanMembers(
         members.push({
           name,
           kind: 'method',
+          decoratorLines,
           startLine: info.row + 1,
           endLine: endRow + 1,
           signature,
@@ -983,6 +1001,7 @@ function scanMembers(
       members.push({
         name,
         kind: 'property',
+        decoratorLines,
         startLine: info.row + 1,
         endLine: info.row + 1,
         signature,
@@ -1239,10 +1258,11 @@ function withinLines(line: number, startLine: number, endLine: number): boolean 
  */
 function findTextSymbolAt(scan: TextScan, line: number): ArktsRawSymbol | null {
   for (const struct of scan.structs) {
-    if (!withinLines(line, struct.regionStartLine, struct.endLine)) continue;
+    if (struct.decoratorLines.includes(line)) return structToRawSymbol(struct);
+    if (!withinLines(line, struct.headerLine, struct.endLine)) continue;
     const members = scan.members.get(struct.name) ?? [];
     for (const member of members) {
-      if (!withinLines(line, member.startLine, member.endLine)) continue;
+      if (!member.decoratorLines.includes(line) && !withinLines(line, member.startLine, member.endLine)) continue;
       const raw = memberToRawSymbol(member);
       raw.enclosing = struct.name;
       return raw;
@@ -1334,10 +1354,9 @@ function findSymbolAtOnTree(root: Node, source: string, row: number): ArktsRawSy
       const raw = toArktsRawSymbol(inner, source);
       if (raw !== null) return raw;
     }
-    // `ERROR` 节点之后的符号：实测 `@Extend(Text)` 换行接 `function fancy() {}` 时，装饰器被
-    // 收进一个独立 `ERROR`，`function_declaration` 是它的**后一个**兄弟。不补这一步，
-    // 悬停在带参数装饰器（`@Extend` / `@Styles`）那一行会返回 null。
-    if (cur.type === 'ERROR') {
+    // TS grammar 可将 ArkUI 装饰器作为声明的兄弟，或包在一个 ERROR 中。
+    const detached = cur.type === 'decorator' && (cur.parent?.type === 'class_body' || cur.parent?.type === 'program');
+    if (detached || (cur.type === 'ERROR' && decoratorTrivia(cur) !== null)) {
       const after = firstNameableAfter(cur);
       if (after !== null && !isLocalDeclaration(after)) {
         const raw = toArktsRawSymbol(after, source);
@@ -1349,18 +1368,11 @@ function findSymbolAtOnTree(root: Node, source: string, row: number): ArktsRawSy
   return null;
 }
 
-/**
- * 紧跟在某节点之后的第一个可具名兄弟（跳过装饰器兄弟）。
- *
- * 限一步（`nextNamedSibling` 链上遇到非 decorator 就停）：`ERROR` 后面的
- * `expression_statement(object(...))` 这类不是可具名节点，返回 null 让调用方继续
- * 向上找或落到文本兜底。
- */
+/** 只跨过注释与其他装饰器，遇到代码、标点或无关的恢复节点就停止。 */
 function firstNameableAfter(node: Node): Node | null {
-  let sibling = node.nextNamedSibling;
-  while (sibling !== null && sibling.type === 'decorator') {
-    sibling = sibling.nextNamedSibling;
-  }
+  let sibling = node.nextSibling;
+  while (sibling !== null && decoratorTrivia(sibling) !== null) sibling = sibling.nextSibling;
+  if (sibling?.type === 'export_statement') return firstNameableChild(sibling);
   return sibling !== null && isArktsSymbolNode(sibling) ? sibling : null;
 }
 

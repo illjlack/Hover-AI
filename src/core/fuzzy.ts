@@ -102,6 +102,10 @@ export interface FuzzyCandidate {
   signature: string;
   /** 是否与当前编辑的文件同一个文件（打分时给一点加成）。 */
   sameFile?: boolean;
+  /** 同一工作区根内共享的父目录段数，活动根以外为 -1，无活动根时不区分。 */
+  sharedDirectoryDepth?: number;
+  /** 多根工作区中的展示路径，用于区分相同的相对路径。 */
+  workspacePath?: string;
   /** 绝对文件路径（仅 vscode 层跳转用，core 不依赖它）。 */
   fsPath?: string;
   /** tags 的行号可能滞后于源码，且没有符号列号。 */
@@ -335,7 +339,7 @@ interface ScoredCandidate {
  * 排序 + 去重 + 截断。
  *
  * - **排序**：`pinned`（语言服务确认的光标处定义）永远在最前，其余按分数降序；
- *   分数并列时按名字、路径、行号、输入顺序，全部确定性；
+ *   分数并列时按名字、共享目录深度、路径、行号、输入顺序，全部确定性；
  * - **去重**：同一 `path:line` 只保留分数最高的那一条（同一行上的多个声明对跳转
  *   没有区别）；
  * - **截断**：最多 `limit` 条；`limit <= 0` 返回空数组。
@@ -368,6 +372,8 @@ export function rankCandidates(
     if (a.score !== b.score) return b.score - a.score;
     const byName = compareText(a.candidate.name, b.candidate.name);
     if (byName !== 0) return byName;
+    const byDirectory = (b.candidate.sharedDirectoryDepth ?? 0) - (a.candidate.sharedDirectoryDepth ?? 0);
+    if (byDirectory !== 0) return byDirectory;
     const byPath = compareText(a.candidate.path, b.candidate.path);
     if (byPath !== 0) return byPath;
     if (a.candidate.line !== b.candidate.line) return a.candidate.line - b.candidate.line;
@@ -377,7 +383,7 @@ export function rankCandidates(
   const seen = new Set<string>();
   const out: FuzzyCandidate[] = [];
   for (const { candidate } of scored) {
-    const key = `${candidate.path}:${candidate.line}`;
+    const key = `${candidate.workspacePath ?? candidate.path}:${candidate.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(candidate);

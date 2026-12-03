@@ -697,3 +697,47 @@ test('两个 struct：同名成员各归各的 enclosing，不串味', () => {
   assert.equal(firstBuild?.enclosing, 'A');
   assert.equal(firstBuild?.startLine, 4);
 });
+
+test('分行装饰器指向其成员，声明行和签名不含装饰器或间隔注释', () => {
+  for (const container of ['struct', 'class']) {
+    const source = [
+      container + ' Card {', '  @State', '  // property', '  count: number = 0;',
+      '  @Builder', '', '  /* method */', '  render(): void {}', '}',
+    ].join('\n');
+    const tree = parse(source, 'Card.ets');
+    const roots = container === 'struct' ? [tree.rootNode, null] : [tree.rootNode];
+    try {
+      for (const root of roots) {
+        for (const [line, start, name, decorator] of [[2, 4, 'count', 'State'], [5, 8, 'render', 'Builder']] as const) {
+          const symbol = findArktsSymbolAt(root, source, line);
+          assert.equal(symbol?.name, name);
+          assert.equal(symbol?.startLine, start);
+          assert.equal(symbol?.enclosing, 'Card');
+          assert.deepEqual(symbol?.decorators, [decorator]);
+          assert.ok(symbol?.signature.startsWith(name));
+        }
+      }
+    } finally {
+      tree.delete();
+    }
+  }
+});
+
+test('ERROR 中的合法参数装饰器可跨注释定位到函数，普通语法错误不能', () => {
+  const source = ['@Extend(Text)', '// extension', '', 'function fancy() {}'].join('\n');
+  const raw = at(source, 'Card.ets', 1);
+  assert.equal(raw?.name, 'fancy');
+  assert.equal(raw?.startLine, 4);
+  assert.deepEqual(raw?.decorators, ['Extend']);
+  assert.equal(at('???\nfunction fancy() {}', 'Card.ets', 1), null);
+});
+
+test('struct 参数装饰器允许嵌套调用和带括号的字符串', () => {
+  const source = ['@Options(make(")"))', 'struct Box {', '  @Watch(make(")")) value: number = 1', '}'].join('\n');
+  const box = findArktsSymbolAt(null, source, 1);
+  const field = findArktsSymbolAt(null, source, 3);
+  assert.equal(box?.startLine, 2);
+  assert.deepEqual(box?.decorators, ['Options']);
+  assert.equal(field?.name, 'value');
+  assert.deepEqual(field?.decorators, ['Watch']);
+});
