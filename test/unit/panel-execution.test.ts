@@ -697,7 +697,7 @@ test('窄视图（<320px）：分区变成 <details>，L3 默认折叠、L0–L2
 /* 十、协议一致性：webview 发出的每一种消息都能被扩展侧解析              */
 /* ------------------------------------------------------------------ */
 
-test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-node', async () => {
+test('小图：渲染调用者与端点，点函数名和证据分别发送宿主 ID', async () => {
   const h = await startPanel();
   await h.pushState({
     symbol: sym(),
@@ -710,8 +710,8 @@ test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-no
         { id: 'src/loop.cpp:12:Loop::Run', name: 'Loop::Run', path: 'src/loop.cpp', line: 12, kind: 'function' },
       ],
       edges: [
-        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', evidence: { path: 'src/main.cpp', line: 44 } },
-        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', evidence: { path: 'src/rs_main_thread.cpp', line: 300 } },
+        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', navigationId: 'call-1', evidence: { id: 'call-1', path: 'src/main.cpp', line: 44 } },
+        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', navigationId: 'definition-2', evidence: { id: 'call-2', path: 'src/rs_main_thread.cpp', line: 300 } },
       ],
       evidence: 'static',
     } },
@@ -724,7 +724,9 @@ test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-no
 
   // 证据按钮：点击把「支撑这条关系的代码位置」传回扩展侧。
   graph.querySelector('.panel-graph-evidence')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-graph-node', path: 'src/main.cpp', line: 44 });
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'call-1' });
+  graph.querySelectorAll('.panel-graph-edge')[1]?.querySelector('.panel-graph-name')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition-2' });
 });
 
 test('小图：没有可画的关系时整块 hidden，不占空间', async () => {
@@ -746,6 +748,7 @@ function waitDebounce(ms = 260): Promise<void> {
 function proposal(overrides: Partial<Record<string, unknown>> = {}) {
   return {
     name: 'ConsumeFrozenSurfaceBuffers',
+    targetId: 'proposal-1',
     path: 'core/pipeline/main_thread/rs_main_thread.cpp',
     line: 270,
     signature: 'bool ConsumeFrozenSurfaceBuffers(RSSurfaceHandler& surfaceHandler)',
@@ -789,7 +792,7 @@ test('按名字实时搜：敲字后防抖发一条 find-proposals，Enter 立�
   assert.equal(h.byId('propose-list').hidden, true);
 });
 
-test('按名字实时搜：候选带 `路径:行号`，点一条回传相对路径与行号', async () => {
+test('按名字实时搜：候选带 `路径:行号`，点一条只回传宿主 ID', async () => {
   const h = await startPanel();
   await h.pushState({ symbol: sym() });
   const input = h.byId('propose-input');
@@ -814,14 +817,13 @@ test('按名字实时搜：候选带 `路径:行号`，点一条回传相对路�
   assert.match(list.textContent, /core\/pipeline\/main_thread\/rs_main_thread\.cpp:1630/);
   const rows = list.querySelectorAll('.panel-proposal');
   assert.equal(rows.length, 2);
-  assert.equal(rows[1]?.querySelector('.panel-proposal-tag')?.textContent, '调用', '使用点要标「调用」');
+  assert.equal(rows[1]?.querySelector('.panel-proposal-tag')?.textContent, '引用', '使用点要标「引用」');
   assert.equal(rows[0]?.querySelector('.panel-proposal-tag'), null, '定义不标');
 
   rows[0]?.querySelector('.panel-proposal-open')?.click();
   assert.deepEqual(h.env.posted.at(-1), {
     type: 'open-proposal',
-    path: 'core/pipeline/main_thread/rs_main_thread.cpp',
-    line: 270,
+    targetId: 'proposal-1',
   });
 });
 
@@ -839,8 +841,27 @@ test('按名字实时搜：迟到的旧结果被丢弃，不会盖掉新输入',
   assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 0,
     '旧查询的结果不该渲染到当前输入下');
 
+  await waitDebounce(); // The host cannot answer until the newer debounced request is sent.
   await h.panel.post({ type: 'find-proposals', query: 'ReadConfig', status: 'ready', items: [proposal({ name: 'ReadConfig' })] });
   assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 1);
+});
+
+test('实时搜索：中文组字不搜半成品；超长查询与宿主回包一致', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = '渲';
+  input.dispatchEvent({ type: 'input', isComposing: true });
+  await waitDebounce();
+  assert.equal(h.env.posted.some((message) => message.type === 'find-proposals'), false);
+  input.value = '渲染'.repeat(205);
+  input.dispatchEvent({ type: 'compositionend' });
+  await waitDebounce();
+  const query = '渲染'.repeat(200);
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-proposals', query });
+  await h.panel.post({ type: 'find-proposals', query, status: 'ready',
+    items: [proposal({ kind: 'text', usage: true })] });
+  assert.equal(h.byId('propose-list').querySelector('.panel-proposal-tag')?.textContent, '文本');
 });
 
 test('按名字实时搜：候选出现后整页重画不会把列表连同区块一起藏起来', async () => {
@@ -942,4 +963,25 @@ test('协议：面板发出的全部消息都能被 parseInboundMessage 接受',
       `第 ${index} 条出站消息 ${JSON.stringify(message)} 不被扩展侧协议接受`,
     );
   }
+});
+
+test('AI 推荐注释随相关链接渲染并仅使用宿主 ID；未点击筛选不发送请求', async () => {
+  const h = await startPanel();
+  const patch: Partial<PanelState> = { symbol: sym(), outgoingCalls: { kind: 'ready', groups: [
+    { name: 'Draw', definitionId: 'definition-01', sites: [{ id: 'site-02', label: 'main.cpp:13', column: 7 }] },
+  ] } };
+  await h.pushState(patch);
+  assert.equal(h.env.posted.some(m => m.type === 'filter-related' || m.type === 'rank-related-definition'), false);
+  const actions = h.byId('related-actions');
+  actions.querySelectorAll('button').find(x => x.textContent === 'AI 筛选相关跳转')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type: 'filter-related'});
+  await h.pushState({ ...patch, relatedRanking: { status: 'ready', links: [
+    { id:'site-02', label:'Draw · main.cpp:13:7', reason:'AI 推荐：查看入口调用' },
+    { id:'definition-01', label:'Draw · 定义', reason:'本地候选 · 未获 AI 推荐' },
+  ] } });
+  assert.match(actions.querySelector('.panel-related-recommendations')!.textContent, /main.cpp:13:7.*查看入口调用.*定义.*未获 AI 推荐/);
+  actions.querySelector('.panel-related-recommendations')!.querySelector('button')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type:'jump-to-call', id:'site-02'});
+  actions.querySelectorAll('button').find(x => x.textContent === '恢复本地相关跳转')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type: 'restore-related'});
 });

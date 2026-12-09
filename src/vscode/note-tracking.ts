@@ -142,11 +142,16 @@ export function startNoteTracking(deps: NoteTrackingDeps, host: typeof vscode = 
       for (const subscription of subscriptions) subscription.dispose();
     },
   };
+  function scheduleDocument(document: vscode.TextDocument): void {
+    if (!disposed && document.uri.scheme === 'file' && tracked.has(document.uri.toString())) {
+      schedule(document.uri, document.getText());
+    }
+  }
   if (typeof host.workspace.onDidChangeTextDocument === 'function') subscriptions.push(host.workspace.onDidChangeTextDocument((event) => {
-    if (event.contentChanges.length) schedule(event.document.uri, event.document.getText());
+    if (event.contentChanges.length) scheduleDocument(event.document);
   }));
-  if (typeof host.workspace.onDidOpenTextDocument === 'function') subscriptions.push(host.workspace.onDidOpenTextDocument((document) => schedule(document.uri, document.getText())));
-  if (typeof host.workspace.onDidSaveTextDocument === 'function') subscriptions.push(host.workspace.onDidSaveTextDocument((document) => schedule(document.uri, document.getText())));
+  if (typeof host.workspace.onDidOpenTextDocument === 'function') subscriptions.push(host.workspace.onDidOpenTextDocument(scheduleDocument));
+  if (typeof host.workspace.onDidSaveTextDocument === 'function') subscriptions.push(host.workspace.onDidSaveTextDocument(scheduleDocument));
   void tracker.refresh().catch(fail);
   void (async () => {
     const extension = host.extensions?.getExtension<GitExports>('vscode.git');

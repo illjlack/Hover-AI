@@ -271,9 +271,18 @@ function createFakeHost(): FakeHost {
   class Range {
     readonly start: Position;
     readonly end: Position;
-    constructor(start: Position, end: Position) {
-      this.start = start;
-      this.end = end;
+    constructor(start: Position | number, end: Position | number, endLine?: number, endCharacter?: number) {
+      this.start = typeof start === 'number' ? new Position(start, end as number) : start;
+      this.end = typeof end === 'number' ? new Position(endLine ?? 0, endCharacter ?? 0) : end;
+    }
+    isEqual(other: Range): boolean {
+      return this.start.line === other.start.line && this.start.character === other.start.character
+        && this.end.line === other.end.line && this.end.character === other.end.character;
+    }
+    contains(value: Position | Range): boolean {
+      if ('start' in value) return this.contains(value.start) && this.contains(value.end);
+      return (value.line > this.start.line || (value.line === this.start.line && value.character >= this.start.character))
+        && (value.line < this.end.line || (value.line === this.end.line && value.character <= this.end.character));
     }
   }
 
@@ -1295,7 +1304,7 @@ test('普通选区自动讲解，提交比较的红绿选区只引用当前提�
   assert.equal(prompts[0]?.material, selected);
   assert.equal(result?.reading?.summary, '解释重试循环');
   assert.match(statusItem.text, /就绪/, '实际生成成功后更新共享连接状态');
-  assert.equal(prompts[0]?.context?.before[0], 'bool run() {');
+  assert.equal(prompts[0]?.context, undefined, '默认不读或发送选区外的源码');
   assert.deepEqual(focusPolicies, [true]);
 
   await select();
@@ -1338,6 +1347,67 @@ test('普通选区自动讲解，提交比较的红绿选区只引用当前提�
   assert.match(prompts[4]?.commits?.[0]?.patch ?? '', /-  int retry = 1;/);
   assert.equal(result?.status, 'ready');
   assert.ok(result?.commits?.some((commit) => commit.hash === changedHash), 'AI 连接失败时仍显示 Git 提交');
+});
+
+test('相关定义从讲解选区定位；切到别的编辑器也不改变真实文件与列', async (t) => {
+  freshHost();
+  t.after(installFetchTrap());
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  const source = 'int Caller() { return Draw(); }';
+  const selected = createDemoDocument(HOST.api, '/jump/src/caller.cpp', source);
+  const definition = createDemoDocument(HOST.api, '/jump/src/renderer.cpp', '// header\nint Draw() { return 42; }');
+  const other = createDemoDocument(HOST.api, '/jump/src/elsewhere.cpp', 'int Other() { return 0; }');
+  const Uri = HOST.api['Uri'] as { file(path: string): UriLike };
+  type Point = { line: number; character: number };
+  type SourceRange = { start: Point; end: Point; isEqual(other: SourceRange): boolean };
+  const Position = HOST.api['Position'] as new (line: number, column: number) => Point;
+  const Range = HOST.api['Range'] as new (start: Point, end: Point) => SourceRange;
+  const sourceIndex = source.indexOf('Draw');
+  const pickedRange = new Range(new Position(1, 4), new Position(1, 8));
+  const workspace = HOST.api['workspace'] as {
+    textDocuments: FakeDocument[]; isTrusted?: boolean;
+    getWorkspaceFolder(uri: UriLike): { uri: UriLike } | undefined;
+    openTextDocument(uri: UriLike): Promise<unknown>;
+  };
+  workspace.isTrusted = true;
+  workspace.textDocuments.push(selected);
+  t.after(() => { delete workspace.isTrusted; workspace.textDocuments.length = 0; });
+  t.mock.method(workspace, 'getWorkspaceFolder', () => ({ uri: Uri.file('/jump') }));
+  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => {
+    const doc = [selected, definition].find((d) => d.uri.toString() === uri.toString());
+    assert.ok(doc, '不得使用当前无关编辑器作为目标');
+    return { ...doc, validateRange: (range: unknown) => range };
+  });
+  const window = HOST.api['window'] as { activeTextEditor: unknown; showTextDocument(...args: unknown[]): Promise<unknown> };
+  const selectedRange = new Range(new Position(0, sourceIndex), new Position(0, sourceIndex + 4));
+  window.activeTextEditor = { document: selected, selection: { ...selectedRange, active: selectedRange.start, isEmpty: false } };
+  t.after(() => { window.activeTextEditor = undefined; });
+  const commands = HOST.api['commands'] as { executeCommand(id: string, ...args: unknown[]): Promise<unknown> };
+  t.mock.method(commands, 'executeCommand', async (id: string, ...args: unknown[]) => {
+    if (id !== 'vscode.executeDefinitionProvider') return undefined;
+    assert.equal(args[0], selected.uri);
+    assert.equal((args[1] as Point).character, sourceIndex);
+    return [{ targetUri: definition.uri, targetRange: pickedRange, targetSelectionRange: pickedRange }];
+  });
+  const jumps: { file: UriLike; range: SourceRange }[] = [];
+  t.mock.method(window, 'showTextDocument', async (doc: FakeDocument, options: { selection: SourceRange }) => {
+    jumps.push({ file: doc.uri, range: options.selection });
+    return { revealRange() {} };
+  });
+  await ext.activate(HOST.createContext());
+  const panel = mountSidebar();
+  await HOST.commands.get('hoverAi.explainSelection')?.();
+  const analysisId = panel.state()?.codeAnalysis?.id;
+  assert.ok(analysisId !== undefined);
+  window.activeTextEditor = { document: other };
+  panel.send({ type: 'find-related-definition', analysisId });
+  for (let attempt = 0; !jumps.length && attempt < 50; ++attempt) await tick(20);
+  assert.deepEqual(jumps, [{ file: definition.uri, range: pickedRange }]);
+  panel.send({ type: 'jump-to-selection-line', analysisId, line: 1 });
+  for (let attempt = 0; jumps.length < 2 && attempt < 50; ++attempt) await tick(20);
+  assert.deepEqual(jumps[1], { file: selected.uri, range: selectedRange }, '返回原始选区时必须恢复实际列');
+  assert.deepEqual(fetchCalls, []);
 });
 
 test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的同名函数', async (t) => {

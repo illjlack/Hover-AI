@@ -60,7 +60,7 @@ export interface CommandDeps {
   getConfig(): HoverAiConfigSnapshot;
   selectConnection(provider: ConnectionProvider): Promise<void>;
   selectOpenAiModel(selection: OpenAiModelSelection, validatedKey: string): Promise<void>;
-  analyzeCode(kind: CodeAnalysisKind): Promise<void>;
+  analyzeCode(kind: CodeAnalysisKind, explicitRelations?: boolean): Promise<void>;
   logger: Logger;
   /**
    * 状态栏。03 §3.4 要求「命令面板入口必须给反馈」（例如 `retryThis` 在没有可重试
@@ -847,7 +847,7 @@ const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHa
   'hoverAi.openPanel': (deps) => async () => { await deps.analyzeCode('selection'); },
   'hoverAi.openEditorPanel': (deps) => async () => { await deps.analyzeCode('selection'); },
   'hoverAi.explainDeeper': (deps) => async () => { await deps.analyzeCode('selection'); },
-  'hoverAi.showRelations': (deps) => async () => { await deps.analyzeCode('selection'); },
+  'hoverAi.showRelations': (deps) => async () => { await deps.analyzeCode('selection', true); },
   'hoverAi.askAbout': (deps) => async () => { await deps.analyzeCode('selection'); },
 
   /**

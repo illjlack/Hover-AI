@@ -101,6 +101,12 @@ const EXCLUDED_SEGMENTS: readonly string[] = Object.freeze([
  * `fsPath` 是给 vscode 层跳转用的绝对路径；core 只当它是不透明字符串，不解析。
  */
 export interface FuzzyCandidate {
+  /** Live search snapshot of the complete trimmed line, never sent to the webview. */
+  sourceDigest?: string;
+  /** Extra lines needed to prove the complete declaration, including split return types. */
+  declaratorSnapshot?: { before: number; after: number; digest: string };
+  /** Host-only root URI identity. Never accept a root supplied by the webview. */
+  searchRoot?: string;
   id: string;
   name: string;
   /** 符号种类（function / method / class / struct / enum / macro / …）。 */
@@ -122,6 +128,10 @@ export interface FuzzyCandidate {
   workspacePath?: string;
   /** 绝对文件路径（仅 vscode 层跳转用，core 不依赖它）。 */
   fsPath?: string;
+  /** Original VS Code URI (including a remote workspace authority). */
+  targetUri?: string;
+  /** Exact identifier reported by a language provider, which may resolve an alias. */
+  selectedText?: string;
   /** tags 的行号可能滞后于源码，且没有符号列号。 */
   fromTagIndex?: boolean;
   /**
@@ -457,7 +467,7 @@ export function rankCandidates(
   const seen = new Set<string>();
   const out: FuzzyCandidate[] = [];
   for (const { candidate } of scored) {
-    const key = `${candidate.workspacePath ?? candidate.path}:${candidate.line}`;
+    const key = `${candidate.targetUri ?? candidate.workspacePath ?? candidate.path}:${candidate.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(candidate);

@@ -20,6 +20,7 @@
 import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
+import type { SearchFilterResult } from '../core/search-filter.ts';
 import type { CallUsageInput } from '../core/call-usage.ts';
 import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
 import type { SelectionNoteAnchor, SelectionNoteSnapshot, SelectionNotesStore } from '../core/selection-notes.ts';
@@ -101,7 +102,7 @@ const DEFAULT_PANEL_TIMEOUT_MS = 8000;
 const CODE_ANALYSIS_TIMEOUT_MS = 20_000;
 
 interface CodeAnalysisActions {
-  findDefinition?(): Promise<void>;
+  findDefinition?(signal: AbortSignal, rank?: PanelDeps['filterProposals']): Promise<void>;
   navigate?(line: number): Promise<void>;
   retry?(): Promise<void>;
   canShowCalls?(): boolean;
@@ -168,7 +169,7 @@ export interface PanelDeps {
   onUnpin?: () => void | Promise<void>;
   configureConnection?: () => Promise<void>;
   notes?: Pick<SelectionNotesStore, 'list' | 'save' | 'remove'> & Partial<Pick<SelectionNotesStore, 'syncDocument' | 'trackedDocuments'>>;
-  findDefinition?: () => Promise<void>;
+  findDefinition?: (symbol: PanelSymbol, signal: AbortSignal, rank?: PanelDeps['filterProposals']) => Promise<void>;
   /**
    * 面板常驻输入框的「查找定义」：按**用户手输的查询**跳转，不依赖编辑器选区。
    *
@@ -179,7 +180,7 @@ export interface PanelDeps {
    * 可选：不传时 webview 仍显示常驻输入框（骨架是固定的），但点击只会有
    * 「当前面板未接入按名字查找定义」的提示——不给旧调用方新增崩溃面。
    */
-  findDefinitionInPanel?: (query: string) => Promise<void>;
+  findDefinitionInPanel?: (query: string, signal: AbortSignal) => Promise<void>;
   /**
    * 相关跳转输入框的「边输入边搜」：把查询交给扩展层搜一次，候选经
    * `find-proposals` 出站消息推回面板。
@@ -189,7 +190,8 @@ export interface PanelDeps {
    */
   findProposals?: (query: string) => { abort(): void };
   /** 点了候选列表里的一条：打开该文件并定位。可选，不传时提示未接入。 */
-  openProposal?: (path: string, line: number) => Promise<void>;
+  openProposal?: (targetId: string) => Promise<void>;
+  filterProposals?: (query: string, items: readonly ProposalItem[], signal: AbortSignal) => Promise<SearchFilterResult>;
   /** 深层解释 / 相关调用 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
   requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup: (
@@ -270,8 +272,21 @@ function makeNonce(): string {
  *
  * 两个视图共用一份状态和请求。每个 webview 独立握手，准备好后收到当前状态。
  */
+function displayRanking(rows: readonly ProposalItem[], result: SearchFilterResult) {
+  const known = new Map(rows.map(row => [row.targetId, row]));
+  const chosen = new Set<ProposalItem>();
+  for (const { targetId } of result.items) {
+    const row = known.get(targetId);
+    if (row) chosen.add(row);
+  }
+  const annotations: Record<string, string> = Object.create(null);
+  for (const row of rows) annotations[row.targetId] = chosen.has(row)
+    ? (result.reasons?.[row.targetId] ?? 'AI 推荐（未附理由）') : '本地候选 · 未获 AI 推荐';
+  return { items: [...chosen, ...rows.filter(row => !chosen.has(row))], annotations };
+}
+
 export class PanelController {
-  private noteSnapshot: SelectionNoteSnapshot | undefined;
+  private noteSnapshot: SelectionNoteSnapshot | (() => SelectionNoteSnapshot | undefined) | undefined;
   private notesGeneration = 0;
   /** 供 `contributes.views` 的 `hoverAi-panel` 用；`registerWebviewViewProvider` 需要它。 */
   readonly viewType: typeof PANEL_VIEW_TYPE = PANEL_VIEW_TYPE;
@@ -301,6 +316,8 @@ export class PanelController {
   /** 当前状态。面板关闭不清空（03 §4.4 第 1597 行）。 */
   private state: PanelState;
   private nextCodeAnalysisId = 0;
+  private relatedNavigation?: AbortController;
+  private relatedFilter?: AbortController;
   private codeAnalysisRequest?: AbortController;
   private codeAnalysisFollowup?: AbortController;
   private codeAnalysisSelection?: string;
@@ -311,6 +328,9 @@ export class PanelController {
   private callNavigation?: AbortController;
   /** 在跑的「边输入边搜」。新搜索开始前必须 abort，否则会同时挂多个 ripgrep。 */
   private proposalSearch?: { abort(): void };
+  private proposalFilter?: AbortController;
+  private definitionSearch?: AbortController;
+  private proposalSnapshot?: { query: string; items: readonly ProposalItem[] };
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
   private readonly views = new Map<PanelViewType, AttachedPanelView>();
@@ -523,6 +543,9 @@ export class PanelController {
     this.stopCodeAnalysisFollowup();
     this.cancelCallUsages(true);
     // 候选搜索是子进程：面板全部收起后没人会看结果，留着它只会跑到预算上限。
+    this.proposalFilter?.abort();
+    this.definitionSearch?.abort();
+    this.proposalSnapshot = undefined;
     this.proposalSearch?.abort();
     this.proposalSearch = undefined;
   }
@@ -649,7 +672,7 @@ export class PanelController {
     input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'> & { sourceLine?: number },
     sourceUris: readonly string[],
     explain: (signal: AbortSignal, progress: (update: { canShowCalls?: boolean }) => void) => Promise<CodeAnalysisResult>,
-    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions; selection?: string; noteAnchor?: SelectionNoteAnchor; noteSnapshot?: SelectionNoteSnapshot } = {},
+    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions; selection?: string; noteAnchor?: SelectionNoteAnchor; noteSnapshot?: SelectionNoteSnapshot | (() => SelectionNoteSnapshot | undefined) } = {},
   ): Promise<void> {
     if (this.disposed || this.isPinned()) return;
     this.resetCodeAnalysis();
@@ -665,7 +688,7 @@ export class PanelController {
     this.state = { ...this.state, codeAnalysis: { ...header, status: 'loading' } };
     this.noteSnapshot = options.noteSnapshot;
     if (options.noteAnchor !== undefined && this.deps.notes !== undefined) {
-      void this.loadSelectionNotes(options.noteAnchor, options.noteSnapshot);
+      void this.loadSelectionNotes(options.noteAnchor, typeof options.noteSnapshot === 'function' ? undefined : options.noteSnapshot);
     }
     const preserveFocus = options.preserveFocus ?? false;
     if (!this.views.has(PANEL_VIEW_TYPE)) await this.focusView(preserveFocus);
@@ -742,7 +765,8 @@ export class PanelController {
     this.state = { ...this.state, notes: { ...notes, status: 'saving', error: undefined } };
     this.pushState();
     try {
-      if (message.type === 'save-note') await store.save(existing?.anchor ?? notes.anchor, message.text, message.id, this.noteSnapshot);
+      if (message.type === 'save-note') await store.save(existing?.anchor ?? notes.anchor, message.text, message.id,
+        typeof this.noteSnapshot === 'function' ? this.noteSnapshot() : this.noteSnapshot);
       else await store.remove(message.id);
       void Promise.resolve().then(() => this.deps.notesChanged?.())
         .catch((error: unknown) => this.deps.log('notes.refreshTracking.failed', { error: errorText(error) }));
@@ -765,6 +789,8 @@ export class PanelController {
   }
 
   protected resetCodeAnalysis(preserveNotes = false): void {
+    this.relatedNavigation?.abort();
+    this.relatedNavigation = undefined;
     if (!preserveNotes) {
       this.noteSnapshot = undefined;
       this.notesGeneration += 1;
@@ -787,6 +813,7 @@ export class PanelController {
 
   selectionChanged(selection: string): void {
     if (this.isPinned()) return;
+    if (this.codeAnalysisSelection !== undefined && this.codeAnalysisSelection !== selection) this.relatedNavigation?.abort();
     if (this.codeAnalysisSelection !== undefined && this.codeAnalysisSelection !== selection
       && (this.codeAnalysisRequest !== undefined || this.codeAnalysisFollowup !== undefined || this.callUsageRequest !== undefined)) {
       this.endCodeAnalysis('选区已更改，请重新解释。');
@@ -844,7 +871,14 @@ export class PanelController {
     this.pushState();
   }
 
+  private resetRelatedRanking(): void {
+    this.relatedFilter?.abort();
+    this.relatedFilter = undefined;
+    if (this.state.relatedRanking) this.state = { ...this.state, relatedRanking: undefined };
+  }
+
   private resetCalls(): void {
+    this.resetRelatedRanking();
     this.cancelCallUsages();
     this.callRequest?.controller.abort();
     this.callRequest = undefined;
@@ -897,6 +931,7 @@ export class PanelController {
     this.callRequest?.controller.abort();
     this.cancelCallUsages();
     const controller = new AbortController();
+    this.resetRelatedRanking();
     this.callRequest = { controller, key };
     this.callLocations = new Map();
     this.state = { ...this.state, incomingCalls: { kind: 'loading' }, outgoingCalls: { kind: 'loading' }, callGraph: undefined };
@@ -1029,7 +1064,10 @@ export class PanelController {
     const site = (id: string): GraphCallSite | null => {
       const location = result.locations.get(id);
       if (location === undefined) return null;
-      return { relPath: relativePathOf(location.uri), line: location.range.start.line + 1 };
+      const target = location.definition?.target;
+      return target === undefined
+        ? { relPath: relativePathOf(location.uri), line: location.range.start.line + 1 }
+        : { relPath: relativePathOf(target.uri), line: target.selectionRange.start.line + 1 };
     };
     const graph = toReadingGraph({
       subject: {
@@ -1048,43 +1086,17 @@ export class PanelController {
 
   private async jumpToCall(id: string): Promise<void> {
     const location = this.callLocations.get(id);
-    if (location === undefined || this.deps.revealCall === undefined) return;
+    if (location === undefined) {
+      this.notifyUser('调用位置已失效，请刷新调用关系。', 'warning');
+      return;
+    }
+    if (this.deps.revealCall === undefined) return;
     this.callNavigation?.abort();
     const controller = new AbortController();
     this.callNavigation = controller;
     try {
       await this.withTimeout(this.deps.revealCall(location, controller.signal), controller);
       if (this.callNavigation === controller) this.deps.log('panel.calls.jump', { kind: location.definition ? 'definition' : 'site' });
-    } catch (err) {
-      if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
-    } finally {
-      if (this.callNavigation === controller) this.callNavigation = undefined;
-    }
-  }
-
-  /**
-   * 小图节点 → 源码。节点只有「相对路径 + 1-based 行号」，没有 `CallLocation`，
-   * 所以不能走 `jumpToCall`。路径在这里再校验一次（`parseInboundMessage` 已经挡过
-   * 绝对路径与 `..`）：这一层是真正拼 `Uri` 的地方，多一道检查的成本只有一次正则。
-   */
-  private async jumpToGraphNode(path: string, line: number): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (folders.length !== 1 || folders[0] === undefined) {
-      this.notifyUser('工作区不是单一目录，无法从图里定位。', 'warning');
-      return;
-    }
-    this.callNavigation?.abort();
-    const controller = new AbortController();
-    this.callNavigation = controller;
-    try {
-      const uri = vscode.Uri.joinPath(folders[0].uri, ...path.split('/'));
-      const document = await vscode.workspace.openTextDocument(uri);
-      controller.signal.throwIfAborted();
-      const lineIndex = Math.max(0, Math.min(line - 1, document.lineCount - 1));
-      const range = document.lineAt(lineIndex).range;
-      const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
-      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-      if (this.callNavigation === controller) this.deps.log('panel.graph.jump', { path, line });
     } catch (err) {
       if (this.callNavigation === controller) this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
     } finally {
@@ -1260,9 +1272,26 @@ export class PanelController {
       }
       return;
     }
-    if (message.type === 'find-related-definition') {
-      const action = this.state.codeAnalysis === undefined ? this.deps.findDefinition : this.codeAnalysisActions.findDefinition;
-      void action?.().catch((error: unknown) => this.deps.notify?.('查找定义失败：' + errorText(error), 'warning'));
+    if (message.type === 'filter-related') { void this.filterRelatedLinks(); return; }
+    if (message.type === 'restore-related') { this.resetRelatedRanking(); this.pushState(); return; }
+    if (message.type === 'find-related-definition' || message.type === 'rank-related-definition') {
+      const { symbol, codeAnalysis, needsRefresh } = this.state;
+      const findSymbol = this.deps.findDefinition;
+      const action = codeAnalysis !== undefined ? this.codeAnalysisActions.findDefinition
+        : !needsRefresh && symbol !== null && findSymbol !== undefined
+          ? (signal: AbortSignal, rank?: PanelDeps['filterProposals']) => findSymbol(symbol, signal, rank) : undefined;
+      if (action === undefined) {
+        this.notifyUser('当前选区已失效，请重新选择代码。', 'warning');
+        return;
+      }
+      this.relatedNavigation?.abort();
+      const controller = new AbortController();
+      this.relatedNavigation = controller;
+      void action(controller.signal, message.type === 'rank-related-definition' ? this.deps.filterProposals : undefined).catch((error: unknown) => {
+        if (!controller.signal.aborted) this.notifyUser('查找定义失败：' + errorText(error), 'warning');
+      }).finally(() => {
+        if (this.relatedNavigation === controller) this.relatedNavigation = undefined;
+      });
       return;
     }
     if (message.type === 'find-definition') {
@@ -1277,8 +1306,13 @@ export class PanelController {
       this.findProposals(message.query);
       return;
     }
+    if (message.type === 'filter-proposals' || message.type === 'restore-proposals') {
+      if (message.type === 'filter-proposals') void this.filterProposalSnapshot(message.query);
+      else this.restoreProposalSnapshot(message.query);
+      return;
+    }
     if (message.type === 'open-proposal') {
-      void this.openProposalAt(message.path, message.line);
+      void this.openProposalAt(message.targetId);
       return;
     }
     if (message.type === 'save-note' || message.type === 'delete-note') {
@@ -1292,6 +1326,10 @@ export class PanelController {
         this.pushState();
       }
       if (message.type === 'stop') {
+        this.relatedNavigation?.abort();
+        this.resetRelatedRanking();
+        this.proposalFilter?.abort();
+        this.pushState();
         this.cancelCallUsages(true);
         if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。', true);
         else this.stopCodeAnalysisFollowup();
@@ -1300,7 +1338,6 @@ export class PanelController {
       if (message.type === 'clear-chat') this.clearChat();
       if (message.type === 'refresh-calls') void this.loadCalls();
       if (message.type === 'jump-to-call') void this.jumpToCall(message.id);
-      if (message.type === 'jump-to-graph-node') void this.jumpToGraphNode(message.path, message.line);
       const actions = this.codeAnalysisActions;
       const review = this.state.codeAnalysis;
       let task: Promise<void> | undefined;
@@ -1327,11 +1364,6 @@ export class PanelController {
         return;
       case 'jump-to-call':
         void this.jumpToCall(message.id);
-        return;
-      case 'jump-to-graph-node':
-        // 小图也在「代码解读」模式下可见，而那条分支在上面已经 return；两条通道
-        // 都要处理，否则在解读区点节点没反应。侧栏普通模式走这里。
-        void this.jumpToGraphNode(message.path, message.line);
         return;
       case 'copy':
         void this.copyAll();
@@ -1650,11 +1682,18 @@ export class PanelController {
       this.notifyUser('当前面板未接入按名字查找定义。', 'warning');
       return;
     }
+    this.definitionSearch?.abort();
+    const controller = new AbortController();
+    this.definitionSearch = controller;
     try {
-      await action(query);
+      await action(query, controller.signal);
     } catch (err) {
-      this.deps.log('panel.findDefinition.failed', { error: errorText(err) });
-      this.notifyUser(`查找定义失败：${errorText(err)}`, 'warning');
+      if (!controller.signal.aborted) {
+        this.deps.log('panel.findDefinition.failed', { error: errorText(err) });
+        this.notifyUser(`查找定义失败：${errorText(err)}`, 'warning');
+      }
+    } finally {
+      if (this.definitionSearch === controller) this.definitionSearch = undefined;
     }
   }
 
@@ -1668,6 +1707,8 @@ export class PanelController {
    * （`searchProposals` 会立刻 emit 一个空列表）。
    */
   private findProposals(query: string): void {
+    this.proposalFilter?.abort();
+    this.proposalSnapshot = undefined;
     this.proposalSearch?.abort();
     this.proposalSearch = undefined;
     const action = this.deps.findProposals;
@@ -1683,18 +1724,102 @@ export class PanelController {
     }
   }
 
+  /** Only explicitly requested, already-resolved call destinations enter this view.
+   * The webview can rank or restore the current snapshot, never supply targets to the API. */
+  private async filterRelatedLinks(): Promise<void> {
+    const action = this.deps.filterProposals;
+    const locations = this.callLocations;
+    if (!action || !locations.size || this.relatedFilter || this.disposed) return;
+    const labels = new Map<string, string>();
+    const rows: ProposalItem[] = [];
+    for (const [section, role] of [[this.state.incomingCalls, 'caller'], [this.state.outgoingCalls, 'callee']] as const) {
+      if (section?.kind !== 'ready') continue;
+      for (const group of section.groups) {
+        const add = (id: string, kind: string, label: string) => {
+          const location = locations.get(id);
+          if (!location || labels.has(id)) return;
+          const file = location.uri.path.split('/').at(-1) || group.name;
+          labels.set(id, label);
+          rows.push({ targetId: id, name: group.name, path: file, line: location.range.start.line + 1,
+            column: location.range.start.character + 1, kind, signature: '', usage: kind !== 'definition' });
+        };
+        if (group.definitionId) add(group.definitionId, 'definition', group.name + ' · 定义');
+        for (const site of group.sites) add(site.id, role, group.name + ' · ' + site.label + ':' + site.column);
+      }
+    }
+    if (!rows.length) return;
+    const controller = new AbortController();
+    this.relatedFilter = controller;
+    const current = () => !controller.signal.aborted && this.callLocations === locations && !this.disposed;
+    this.state = { ...this.state, relatedRanking: { status: 'running' } };
+    this.pushState();
+    try {
+      const subject = this.state.codeAnalysis?.status === 'ready' ? this.state.codeAnalysis.reading?.title : this.state.symbol?.name;
+      const result = await action(subject || '当前选区的定义和调用关系', rows, controller.signal);
+      if (!current() || result.status === 'cancelled') return;
+      if (result.status !== 'filtered' || !result.items.length) {
+        this.state = { ...this.state, relatedRanking: { status: 'fallback',
+          note: result.status === 'filtered' ? 'AI 未推荐链接，仍可使用下方本地关系。' : 'AI 排序不可用，仍可使用下方本地关系。' } };
+      } else {
+        const { items, annotations } = displayRanking(rows, result);
+        this.state = { ...this.state, relatedRanking: { status: 'ready', links: items.map(row => ({
+          id: row.targetId, label: labels.get(row.targetId)!, reason: annotations[row.targetId]!,
+        })) } };
+      }
+    } catch {
+      if (current()) this.state = { ...this.state, relatedRanking: { status: 'fallback', note: 'AI 排序不可用，仍可使用下方本地关系。' } };
+    } finally {
+      if (this.relatedFilter === controller) this.relatedFilter = undefined;
+      if (current()) this.pushState();
+    }
+  }
+
+  private async filterProposalSnapshot(query: string): Promise<void> {
+    const snapshot = this.proposalSnapshot;
+    if (!snapshot || snapshot.query !== query || snapshot.items.length === 0) return;
+    if (this.proposalFilter && !this.proposalFilter.signal.aborted) return;
+    const action = this.deps.filterProposals;
+    if (!action) return;
+    const controller = new AbortController();
+    this.proposalFilter = controller;
+    this.post({ type: 'find-proposals', ...snapshot, status: 'ready', filter: 'running' });
+    const stillCurrent = () => !controller.signal.aborted && this.proposalSnapshot === snapshot;
+    try {
+      const result = await action(query, snapshot.items, controller.signal);
+      if (!stillCurrent() || result.status === 'cancelled') return;
+      if (result.status === 'fallback' || !result.items.length) {
+        this.post({ type: 'find-proposals', ...snapshot, status: 'ready',
+          filterNote: result.status === 'fallback' ? 'AI 排序不可用，已保留本地结果。' : 'AI 未推荐候选，已保留本地结果。' });
+      } else {
+        const { items, annotations } = displayRanking(snapshot.items, result);
+        this.post({ type: 'find-proposals', query, status: 'ready', filter: 'applied', items, filterReasons: annotations });
+      }
+    } catch (err) {
+      if (stillCurrent()) this.post({ type: 'find-proposals', ...snapshot, status: 'ready', filterNote: errorText(err) });
+    } finally {
+      if (this.proposalFilter === controller) this.proposalFilter = undefined;
+    }
+  }
+
+  private restoreProposalSnapshot(query: string): void {
+    const snapshot = this.proposalSnapshot;
+    if (!snapshot || snapshot.query !== query) return;
+    this.proposalFilter?.abort();
+    this.post({ type: 'find-proposals', ...snapshot, status: 'ready' });
+  }
+
   /** 点了候选：打开文件并定位；失败落 `notifyUser`，不静默。 */
-  private async openProposalAt(path: string, line: number): Promise<void> {
+  private async openProposalAt(targetId: string): Promise<void> {
     const action = this.deps.openProposal;
     if (action === undefined) {
       this.notifyUser('当前面板未接入候选跳转。', 'warning');
       return;
     }
     try {
-      await action(path, line);
-      this.deps.log('panel.proposal.open', { path, line });
+      await action(targetId);
+      this.deps.log('panel.proposal.open', {});
     } catch (err) {
-      this.deps.log('panel.proposal.open-failed', { path, line, error: errorText(err) });
+      this.deps.log('panel.proposal.open-failed', { error: errorText(err) });
       this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
     }
   }
@@ -1741,6 +1866,8 @@ export class PanelController {
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
   }): void {
+    this.proposalFilter?.abort();
+    this.proposalSnapshot = payload.status === 'ready' ? { query: payload.query, items: payload.items } : undefined;
     this.post({ type: 'find-proposals', ...payload });
   }
 
@@ -1926,8 +2053,13 @@ export class PanelController {
    * abort 全部在途请求并清空表（`dispose` / view 销毁 / 扩展停用时）。
    */
   private abortAll(): void {
+    this.resetRelatedRanking();
+    this.relatedNavigation?.abort();
     this.cancelCallUsages();
     // 候选搜索也要停：它是子进程，留着不在面板里显示的结果只会白烧 CPU。
+    this.proposalFilter?.abort();
+    this.definitionSearch?.abort();
+    this.proposalSnapshot = undefined;
     this.proposalSearch?.abort();
     this.proposalSearch = undefined;
     for (const { controller } of this.inFlight.values()) {
@@ -1957,8 +2089,13 @@ export class PanelController {
    * 幂等：没有在途请求时也只是把骨架收尾一次，重复点「停止」不会报错。
    */
   private stopAll(): void {
+    this.relatedNavigation?.abort();
+    this.resetRelatedRanking();
     this.cancelCallUsages(true);
     // 用户点「停止」就是要一切安静下来：候选搜索的子进程也停。
+    this.proposalFilter?.abort();
+    this.definitionSearch?.abort();
+    this.proposalSnapshot = undefined;
     this.proposalSearch?.abort();
     this.proposalSearch = undefined;
     const aborted = this.inFlight.size;

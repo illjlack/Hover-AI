@@ -46,17 +46,11 @@ export function captureSelectionAnalysis(editor: vscode.TextEditor | undefined):
   const uri = document.uri;
   const range = new vscode.Range(document.positionAt(document.offsetAt(selection.start) + material.length - material.trimStart().length),
     document.positionAt(document.offsetAt(selection.end) - (material.length - material.trimEnd().length)));
-  const contextLines = (first: number, last: number): string[] => {
-    const lines: string[] = [];
-    for (let line = first; line < last; line++) lines.push(document.lineAt(line).text.slice(0, 160));
-    return lines;
-  };
   return {
     input: {
       kind: 'selection', material,
       subtitle: `${relativePathOf(uri)}:${start}${end === start ? '' : `–${end}`}`,
       range: { start, end },
-      context: { before: contextLines(Math.max(0, start - 13), start - 1), after: contextLines(end, Math.min(document.lineCount, end + 12)) },
     },
     sourceUris: [uri.toString()],
     document,
@@ -70,7 +64,7 @@ export function captureSelectionAnalysis(editor: vscode.TextEditor | undefined):
 }
 
 export function isDiffEditor(): boolean {
-  const tab = vscode.window.tabGroups?.activeTabGroup.activeTab;
+  const tab = vscode.window?.tabGroups?.activeTabGroup.activeTab;
   return activeDiffs(tab?.input).length > 0 || historicalTabRef(tab?.label) !== undefined;
 }
 
@@ -104,7 +98,7 @@ function historicalTabRef(label: string | undefined): string | undefined {
 export function historySource(document: vscode.TextDocument): HistoricalSelection | undefined {
   const revision = gitRevision(document.uri);
   if (revision === undefined) return undefined;
-  const tab = vscode.window.tabGroups?.activeTabGroup.activeTab;
+  const tab = vscode.window?.tabGroups?.activeTabGroup.activeTab;
   const uri = document.uri.toString();
   const diff = activeDiffs(tab?.input).find((pair) => pair.original?.toString() === uri || pair.modified?.toString() === uri);
   if (diff !== undefined) {

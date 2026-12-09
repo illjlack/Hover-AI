@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "在同一面板解释选中代码、查看相关跳转、记录代码笔记并追问",
-  "version": "0.5.7",
+  "version": "0.5.9",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -326,8 +326,8 @@
         },
         "hoverAi.followupTools": {
           "type": "boolean",
-          "default": true,
-          "description": "追问时允许 AI 主动查资料（读文件、查定义、查调用者、列符号），一轮追问可能产生多次网关请求。关闭后回到单轮追问：只依据已经提供的材料作答，不再读取工作区内的其它代码。"
+          "default": false,
+          "description": "选区讲解和追问可按需查当前项目的附近源码、定义和调用点，并把有限摘录发给配置的 AI 服务。可能产生额外 API 请求；关闭后不主动查找额外源码。"
         },
         "hoverAi.enabledLanguages": {
           "type": "array",

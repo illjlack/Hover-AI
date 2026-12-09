@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import {
   LIVE_EXCLUDED_DIR_NAMES, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LiveHitCollector,
   buildLiveSearchArgs, classifyHit, identifierAt, liveSearchPattern, parseRipgrepEvent,
-  rankLiveCandidates,
+  rankLiveCandidates, parseRipgrepHits, ContextualRipgrepRows, LIVE_CONTEXT_AFTER,
 } from '../../src/core/live-search.ts';
 import type { RipgrepHit } from '../../src/core/live-search.ts';
 import type { FuzzyCandidate } from '../../src/core/fuzzy.ts';
@@ -36,7 +36,7 @@ function matchEvent(path: string, line: number, text: string, matchText: string)
 
 function hit(overrides: Partial<RipgrepHit> & Pick<RipgrepHit, 'text'>): RipgrepHit {
   return {
-    path: overrides.path ?? 'src/a.cpp',
+    ...overrides, path: overrides.path ?? 'src/a.cpp',
     line: overrides.line ?? 1,
     text: overrides.text,
     matchText: overrides.matchText ?? 'ReadConfig',
@@ -66,8 +66,8 @@ test('liveSearchPattern: 长句抽出标识符做「或」匹配', () => {
   assert.equal(pattern, '\\b(?:ReadConfig)[A-Za-z0-9_]*');
 });
 
-test('liveSearchPattern: 纯中文句子抽不出标识符 → 空串（调用方跳过搜索）', () => {
-  assert.equal(liveSearchPattern('这个函数怎么用'), '');
+test('liveSearchPattern: 纯中文输入按源码文本字面查找', () => {
+  assert.equal(liveSearchPattern('这个函数怎么用'), '这个函数怎么用');
 });
 
 test('liveSearchPattern: 空输入 / 纯空白 → 空串', () => {
@@ -165,7 +165,7 @@ test('classifyHit: 调用行是使用点', () => {
 
 test('classifyHit: 参数换行的签名行算定义（`scanDefinitions` 漏掉的那类）', () => {
   const classified = classifyHit(hit({
-    text: 'void SurfaceNodeCommandHelper::SetContainerWindow(', matchText: 'SetContainer',
+    text: 'void SurfaceNodeCommandHelper::SetContainerWindow(', matchText: 'SetContainer', after: ['  int window) noexcept {'],
   }));
   assert.equal(classified?.usage, false);
   assert.equal(classified?.name, 'SurfaceNodeCommandHelper::SetContainerWindow');
@@ -198,7 +198,7 @@ test('LiveHitCollector: 同一行既有定义又有调用 → 两条目标（名
 
 test('LiveHitCollector: 同一 (path,line,name) 重复出现时保留定义那条', () => {
   const collector = new LiveHitCollector();
-  collector.add(hit({ text: '  ReadConfig();', matchText: 'ReadConfig' }));
+  collector.add(hit({ text: '     ReadConfig();', matchText: 'ReadConfig' }));
   collector.add(hit({ text: 'void ReadConfig() {}', matchText: 'ReadConfig' }));
   const all = collector.rank('ReadConfig', 10);
   assert.equal(all.length, 1);
@@ -244,4 +244,87 @@ test('rankLiveCandidates: 同一批输入排序确定（跑两遍结果一致）
   ];
   assert.deepEqual(rankLiveCandidates(batch, 'ReadConfig', 10).map((c) => c.id),
     rankLiveCandidates(batch, 'ReadConfig', 10).map((c) => c.id));
+});
+
+test('重复命中 + 非 ASCII 前缀：rg 字节列转 UTF-16；注释/字符串与源码命中分开', () => {
+  const text = 'log("😀ReadConfig"); ReadConfig();';
+  const first = text.indexOf('ReadConfig'), second = text.lastIndexOf('ReadConfig');
+  const raw = JSON.stringify({ type:'match', data:{ path:{text:'a.cpp'},line_number:1,lines:{text},
+    submatches:[first,second].map(at => ({start:Buffer.byteLength(text.slice(0,at)),match:{text:'ReadConfig'}})) } });
+  const hits = parseRipgrepHits(raw);
+  assert.deepEqual(hits.map(h => h.start),[first,second]);
+  assert.deepEqual(hits.map(h => classifyHit(h)?.kind),['text','usage']);
+  const result = collect(hits).rank('ReadConfig',1)[0];
+  assert.equal(result?.column,second+1);
+  assert.equal(result?.kind,'usage');
+});
+
+test('完整调用或源码描述：按名称查参数不同的定义，不能将调用/注释认作方法声明', () => {
+  assert.equal(liveSearchPattern('A::ReadConfig(123);'),liveSearchPattern('A::ReadConfig'));
+  for (const text of ['return ReadConfig();', 'A::ReadConfig()', 'if (ok) { return ReadConfig('])
+    assert.equal(classifyHit(hit({text}))?.usage,true,text);
+  assert.equal(classifyHit(hit({text:'// void ReadConfig() {'}))?.kind,'text');
+  assert.equal(classifyHit(hit({text:'// 初始化完成',matchText:'初始化'}))?.kind,'text');
+});
+
+test('C++ callable roles require evidence beyond the name and argument list', () => {
+  const role = (text: string, after: string[] = [], before: string[] = [], matchText = 'ReadConfig') =>
+    classifyHit(hit({text, after, before, matchText}))?.kind;
+  assert.equal(role('FMT_API auto ReadConfig(int k) noexcept -> int;'), 'declaration');
+  assert.equal(role('FMT_FUNC auto ReadConfig(int k,', ['  const char* info) noexcept', ' -> int {']), 'function');
+  assert.equal(role('auto ReadConfig( int x = foo(T{1,2}), const char* s = "){" )', ['noexcept(noexcept(q())) -> int;','void unrelated() {']), 'declaration');
+  assert.equal(role('ReadConfig(int x)', ['{'], ['const char *']), 'function');
+  assert.equal(role('ReadConfig(int x);', [], ['return']), 'usage');
+  assert.equal(role('int ReadConfig(', ['#if X', 'int x) {']), 'usage');
+  assert.equal(role('int ReadConfig('), 'usage');
+  assert.equal(role('x << beta, ns::ReadConfig(x));'), 'usage');
+  assert.equal(role('void ReadConfig() = delete;'), 'function');
+  assert.equal(role('virtual void ReadConfig() const = 0;'), 'declaration');
+  assert.equal(role('ReadConfig::~ReadConfig() = default;', [], [], '~ReadConfig'), 'method');
+  assert.equal(role(' * int ReadConfig(int x);', ['*/'], ['/*']), 'text');
+  assert.equal(role('class ReadConfig;'), 'declaration');
+  assert.equal(role('enum class ReadConfig : unsigned;'), 'declaration');
+  assert.equal(role('class ReadConfig final : public Base', ['{']), 'class');
+});
+
+test('排序与去重都按实现、声明、引用、文本；声明绝不盖掉同位置的实现', () => {
+  const body = hit({ text:'int ReadConfig() {', line:4 });
+  const proto = hit({ text:'int ReadConfig();',line:1 });
+  const usage = hit({ text:'ReadConfig();', line:3 });
+  const literal = hit({ text:'// ReadConfig', line:2 });
+  assert.deepEqual(collect([proto, usage, literal, body]).rank('ReadConfig').map(c => c.kind),
+    ['function','declaration','usage','text']);
+  for (const rows of [[proto,body],[body,proto]]) {
+    assert.equal(collect(rows.map(h => ({...h,line:1}))).rank('ReadConfig')[0]?.kind,'function');
+  }
+});
+
+test('流上下文：相邻命中补上下文；文件边界、行号缺口和预算窗口不拼接；最后一条不丢', () => {
+  const collector = new LiveHitCollector(), rows = new ContextualRipgrepRows(h => collector.add(h));
+  const row = (type:string, path:string,line:number,text:string,needle:string) =>
+    JSON.stringify({type,data:{path:{text:path},line_number:line,lines:{text:text+'\n'},
+      submatches:needle ? [{start:Buffer.byteLength(text.slice(0,text.indexOf(needle))),match:{text:needle}}] : []}});
+  rows.accept(row('match','a.cpp',1,'int ReadConfig(int x,','ReadConfig'));
+  rows.accept(row('match','a.cpp',2,'  ReadConfigType y) noexcept {','ReadConfigType'));
+  rows.accept(row('match','b.cpp',1,'int ReadConfig(', 'ReadConfig'));
+  rows.accept(row('context','b.cpp',3,'  int x) {',''));
+  rows.accept(row('match','c.cpp',1,'int ReadConfig(', 'ReadConfig'));
+  for (let i = 0; i < LIVE_CONTEXT_AFTER; i++) rows.accept(row('context','c.cpp',i+2,'/* ... */',''));
+  rows.accept(row('context','c.cpp',LIVE_CONTEXT_AFTER+2,'  int x) {',''));
+  rows.accept(row('match','d.cpp',1,'int ReadConfig();','ReadConfig'));
+  rows.flush();
+  const results = collector.rank('ReadConfig');
+  assert.deepEqual(Object.fromEntries(results.filter(c => c.name === 'ReadConfig').map(c => [c.path,c.kind])),
+    {'a.cpp':'function','b.cpp':'usage','c.cpp':'usage','d.cpp':'declaration'});
+});
+
+
+test('相同行两个调用和两个根目录不合并，保留 UTF-16 列并识别带属性的实现', () => {
+  const collector = new LiveHitCollector(), text = '/*🌲*/ f(); f();';
+  for (const rootPath of ['/one','/two']) for (const start of [text.indexOf('f('), text.lastIndexOf('f(')])
+    collector.add(hit({text, matchText:'f', start}), {rootPath});
+  const rows = collector.rank('f');
+  assert.equal(new Set(rows.map(c => c.id)).size,4);
+  assert.deepEqual([...new Set(rows.map(c => c.column))],[text.indexOf('f(')+1,text.lastIndexOf('f(')+1]);
+  assert.equal(classifyHit(hit({text:'[[noreturn]] void ReadConfig(int) {'}))?.kind,'function');
 });

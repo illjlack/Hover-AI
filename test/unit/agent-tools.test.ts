@@ -75,7 +75,12 @@ function makeDocument(p) {
     uri: uriOf(p),
     lineCount: lines.length,
     lineAt: (n) => ({ text: lines[n] ?? '', lineNumber: n }),
-    getText: () => text,
+    getText: (range) => range
+      ? lines[range.start.line].slice(range.start.character, range.end.character)
+      : text,
+    validateRange: (range) => ({ isEqual: (original) => original === range
+      && range.start.line === range.end.line && range.start.line >= 0
+      && range.start.character >= 0 && range.end.character <= (lines[range.start.line]?.length ?? 0) }),
     version: 1,
   };
 }
@@ -432,6 +437,7 @@ test('find_callers：语言服务不可用时返回失败说明，不用文本�
 test('find_callers：有直接调用者时给出「名字：文件:行」清单', async () => {
   const callerUri = { fsPath: '/repo/src/caller.cpp', path: '/repo/src/caller.cpp', scheme: 'file', toString: () => 'file:///repo/src/caller.cpp' };
   setStub(baseState({
+    files: { ...baseState().files, [callerUri.fsPath]: Array(24).fill('').concat('  Consume();').join('\n') },
     prepared: [{
       uri: { fsPath: '/repo/src/main.cpp', path: '/repo/src/main.cpp', scheme: 'file', toString: () => 'file:///repo/src/main.cpp' },
       name: 'Consume',

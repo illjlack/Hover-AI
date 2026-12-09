@@ -137,9 +137,11 @@
       '    <div class="panel-proposals">' +
       '      <div class="panel-find-row">' +
       '        <input class="panel-find-input" id="propose-input" type="text" autocomplete="off" spellcheck="false"' +
-      ' aria-label="输入函数名或符号名，候选随输入刷新" placeholder="输入函数名，候选随输入刷新">' +
+      ' aria-label="输入符号名或源码文本，候选随输入刷新" placeholder="输入符号名或源码文本">' +
       '      </div>' +
       '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
+      '      <div class="panel-find-row"><button type="button" class="panel-button" id="propose-filter" hidden title="向你配置的 AI 服务发送查询和少量候选信息">AI 筛选</button>' +
+      '<button type="button" class="panel-button" id="propose-restore" hidden>恢复本地排序</button></div>' +
       '      <ul class="panel-proposal-list" id="propose-list" hidden aria-label="跳转候选"></ul>' +
       '    </div>' +
       '    <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
@@ -190,6 +192,8 @@
       findGo: root.querySelector('#find-go'),
       proposeInput: root.querySelector('#propose-input'),
       proposeStatus: root.querySelector('#propose-status'),
+      proposeFilter: root.querySelector('#propose-filter'),
+      proposeRestore: root.querySelector('#propose-restore'),
       proposeList: root.querySelector('#propose-list'),
       chat: root.querySelector('.panel-chat'),
       chatHead: root.querySelector('#chat-head'),
@@ -310,6 +314,7 @@
       needsRefresh: next.needsRefresh,
       codeAnalysis: next.codeAnalysis,
       notes: next.notes,
+      relatedRanking: next.relatedRanking,
       incomingCalls: next.incomingCalls,
       outgoingCalls: next.outgoingCalls,
       // 图由调用关系派生，但 `callGraph` 是独立字段：将来加「跨两跳」时它会在调用
@@ -543,23 +548,22 @@
   function graphEdgeRow(edge, byId, incoming) {
     var row = el('li', 'panel-graph-edge');
     var other = byId[incoming ? edge.from : edge.to];
-    var name = el('span', 'panel-graph-name', other ? other.name : (incoming ? edge.from : edge.to));
-    name.title = other ? other.path + ':' + other.line : '';
+    var targetName = other ? other.name : (incoming ? edge.from : edge.to);
+    var isDefinition = !incoming && (!edge.evidence || edge.navigationId !== edge.evidence.id);
+    var name = edge.navigationId
+      ? button(targetName, 'panel-call-site panel-graph-name')
+      : el('span', 'panel-graph-name', targetName);
+    name.title = (isDefinition ? '跳到定义' : '跳到调用点') + (other ? ' · ' + other.path + ':' + other.line : '');
+    if (edge.navigationId) name.addEventListener('click', jumpToCallSite(edge.navigationId));
     row.appendChild(name);
     row.appendChild(el('span', 'panel-graph-verb', edge.label || '调用'));
-    if (edge.evidence) {
+    if (edge.evidence && edge.evidence.id) {
       var link = button(edge.evidence.path + ':' + edge.evidence.line, 'panel-call-site panel-graph-evidence');
       link.title = '跳到支撑这条关系的代码';
-      link.addEventListener('click', jumpToGraphNode(edge.evidence.path, edge.evidence.line));
+      link.addEventListener('click', jumpToCallSite(edge.evidence.id));
       row.appendChild(link);
     }
     return row;
-  }
-
-  function jumpToGraphNode(path, line) {
-    return function () {
-      postAction({ type: 'jump-to-graph-node', path: path, line: line });
-    };
   }
 
   /**
@@ -692,6 +696,39 @@
       var definition = button('跳到相关定义…');
       definition.addEventListener('click', function () { postAction({ type: 'find-related-definition' }); });
       dom.relatedActions.appendChild(definition);
+      if (!review || review.kind !== 'history') {
+        var rankDefinitions = button('AI 推荐相关定义…');
+        rankDefinitions.addEventListener('click', function () { postAction({ type: 'rank-related-definition' }); });
+        dom.relatedActions.appendChild(rankDefinitions);
+      }
+    }
+    if ([next.incomingCalls, next.outgoingCalls].some(function (section) {
+      return section && section.kind === 'ready' && section.groups.some(function (group) { return group.definitionId || group.sites.length; });
+    })) {
+      var ranked = next.relatedRanking;
+      if (!ranked || ranked.status === 'fallback') {
+        var rankCalls = button('AI 筛选相关跳转');
+        rankCalls.addEventListener('click', function () { postAction({ type: 'filter-related' }); });
+        dom.relatedActions.appendChild(rankCalls);
+      } else {
+        var restore = button('恢复本地相关跳转');
+        restore.addEventListener('click', function () { postAction({ type: 'restore-related' }); });
+        dom.relatedActions.appendChild(restore);
+      }
+      if (ranked && ranked.status === 'running') dom.relatedActions.appendChild(el('span', '', 'AI 正在排序…'));
+      if (ranked && ranked.note) dom.relatedActions.appendChild(el('span', '', ranked.note));
+      if (ranked && ranked.links) {
+        var list = el('ol', 'panel-related-recommendations');
+        ranked.links.forEach(function (item) {
+          var row = el('li', 'panel-call-site-item');
+          var link = button(item.label, 'panel-call-site');
+          link.addEventListener('click', jumpToCallSite(item.id));
+          row.appendChild(link);
+          row.appendChild(el('span', 'panel-call-explanation', item.reason));
+          list.appendChild(row);
+        });
+        dom.relatedActions.appendChild(list);
+      }
     }
     // 显隐统一由 render() 裁决：空面板整块藏起来（顶部已有「按名字找定义」），
     // 有内容时按高度常驻。这里只负责填按钮，不碰 hidden。
@@ -1455,7 +1492,18 @@
 
     // 相关跳转输入框：输入即搜（防抖在下面 requestProposals 里），Enter 立刻搜。
     // 组字中的 Enter 不触发——输入法确认候选词不该发起搜索。
-    dom.proposeInput.addEventListener('input', requestProposals);
+    dom.proposeInput.addEventListener('input', function (event) {
+      if (!event.isComposing) requestProposals();
+    });
+    dom.proposeInput.addEventListener('compositionend', requestProposals);
+    dom.proposeFilter.addEventListener('click', function () {
+      if (proposeTimer === null && proposeQuery === currentProposalQuery())
+        postAction({ type: 'filter-proposals', query: proposeQuery });
+    });
+    dom.proposeRestore.addEventListener('click', function () {
+      if (proposeTimer === null && proposeQuery === currentProposalQuery())
+        postAction({ type: 'restore-proposals', query: proposeQuery });
+    });
     dom.proposeInput.addEventListener('keydown', function (event) {
       if (event.key === 'Enter' && !event.isComposing) {
         event.preventDefault();
@@ -1483,8 +1531,15 @@
   var proposeQuery = '';
   var proposeTimer = null;
 
+  function currentProposalQuery() {
+    // 与 core/normalizeQuery 一致，超长输入也能收到对应的结果。
+    return Array.from(dom.proposeInput.value.trim()).slice(0, 400).join('');
+  }
+
   /** 清空候选列表与状态行。 */
   function clearProposals() {
+    dom.proposeFilter.hidden = true;
+    dom.proposeRestore.hidden = true;
     dom.proposeList.textContent = '';
     dom.proposeList.hidden = true;
     dom.proposeStatus.textContent = '';
@@ -1505,7 +1560,7 @@
    */
   function renderProposals(payload) {
     if (!payload || typeof payload !== 'object') return;
-    if (typeof payload.query === 'string' && payload.query !== proposeQuery) return;
+    if (proposeTimer !== null || payload.query !== proposeQuery || payload.query !== currentProposalQuery()) return;
     // 空面板时 `#related` 整块隐藏；候选回来了却看不见等于白搜。自动展开这一块，
     // 让用户敲完就见到结果（输入框本身在顶部「按名字找定义」对面，不必再点开）。
     if (dom.related.hidden) dom.related.hidden = false;
@@ -1514,6 +1569,8 @@
     var items = Array.isArray(payload.items) ? payload.items : [];
 
     if (status === 'loading') {
+      dom.proposeFilter.hidden = true;
+      dom.proposeRestore.hidden = true;
       dom.proposeStatus.textContent = '搜索中…';
       dom.proposeStatus.hidden = false;
       return;
@@ -1540,10 +1597,16 @@
       return;
     }
 
-    dom.proposeStatus.textContent = items.length + ' 条结果';
+    var running = payload.filter === 'running';
+    var filtered = payload.filter === 'applied';
+    dom.proposeFilter.hidden = filtered;
+    dom.proposeFilter.disabled = running;
+    dom.proposeRestore.hidden = !filtered && !running;
+    dom.proposeStatus.textContent = running ? 'AI 筛选中，本地结果仍可使用…'
+      : (payload.filterNote || ((filtered ? 'AI 筛选 · ' : '') + items.length + ' 条结果'));
     dom.proposeStatus.hidden = false;
     for (var i = 0; i < items.length; i++) {
-      dom.proposeList.appendChild(proposalRow(items[i]));
+      dom.proposeList.appendChild(proposalRow(items[i], payload.filterReasons && payload.filterReasons[items[i].targetId]));
     }
     dom.proposeList.hidden = false;
   }
@@ -1554,18 +1617,21 @@
    * 路径必须显示出来——只给名字的列表在「同名定义遍布全仓」时无法判断哪条是目标，
    * 这正是用户反馈「不是目标/没有文件路径」的问题。
    */
-  function proposalRow(item) {
+  function proposalRow(item, reason) {
+    var renderedQuery = proposeQuery;
     var row = el('li', 'panel-proposal' + (item.usage === true ? ' is-usage' : ''));
     var open = el('button', 'panel-proposal-open');
     open.type = 'button';
     open.setAttribute('aria-label', '跳到 ' + item.name + ' 的 ' + item.path + ':' + item.line);
     open.appendChild(el('span', 'panel-proposal-name', item.name));
     open.appendChild(el('span', 'panel-proposal-path', item.path + ':' + item.line));
-    if (item.usage === true) open.appendChild(el('span', 'panel-proposal-tag', '调用'));
+    if (item.usage === true || item.kind === 'declaration')
+      open.appendChild(el('span', 'panel-proposal-tag', item.kind === 'declaration' ? '声明' : item.kind === 'text' ? '文本' : '引用'));
+    if (reason) open.appendChild(el('span', 'panel-proposal-tag', reason));
     if (item.signature) open.appendChild(el('span', 'panel-proposal-sig', item.signature));
     open.addEventListener('click', function () {
-      // 回传相对路径与行号；扩展侧按 `graphNodePath` 那套规则再校验一次。
-      postAction({ type: 'open-proposal', path: item.path, line: item.line });
+      if (typeof item.targetId !== 'string' || proposeTimer !== null || currentProposalQuery() !== renderedQuery) return;
+      postAction({ type: 'open-proposal', targetId: item.targetId });
     });
     row.appendChild(open);
     return row;
@@ -1573,7 +1639,7 @@
 
   /** 输入变化：防抖后发 `find-proposals`。空输入立刻发（把列表撤掉）。 */
   function requestProposals() {
-    var query = dom.proposeInput.value.trim();
+    var query = currentProposalQuery();
     proposeQuery = query;
     if (proposeTimer !== null) {
       clearTimeout(proposeTimer);
@@ -1587,6 +1653,8 @@
     // 先清掉旧结果：新查询的候选还没回来，继续显示上一批名字会让人点错。
     dom.proposeList.textContent = '';
     dom.proposeList.hidden = true;
+    dom.proposeFilter.hidden = true;
+    dom.proposeRestore.hidden = true;
     dom.proposeStatus.textContent = '搜索中…';
     dom.proposeStatus.hidden = false;
     var pending = query;
@@ -1599,13 +1667,14 @@
 
   /** 输入框的 Enter：立刻搜一次（跳过防抖），光标留在输入框里。 */
   function requestProposalsNow() {
-    var query = dom.proposeInput.value.trim();
+    var query = currentProposalQuery();
     if (query === '') return;
     proposeQuery = query;
     if (proposeTimer !== null) {
       clearTimeout(proposeTimer);
       proposeTimer = null;
     }
+    clearProposals();
     postAction({ type: 'find-proposals', query: query });
   }
 

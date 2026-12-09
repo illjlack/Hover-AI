@@ -112,7 +112,7 @@ export interface HoverSettings {
    * 追问是否允许模型**主动查资料**（agent 循环）。
    *
    * `false` 时两条追问路径回到改造前的「一次请求 → 一次解析」：模型只能看调用方
-   * 预先塞进去的材料。默认 `true`。之所以做成开关而不是常开：工具轮次每轮都是一次
+   * 预先塞进去的材料。默认 `false`。之所以做成开关而不是常开：工具轮次每轮都是一次
    * 真实网关请求，配额紧张或模型不稳定时可一键退回单轮行为，且退回路径与旧版本
    * **逐字节相同**（`runFollowup` / `askCodeAnalysis` 缺省 `agent` 即旧逻辑）。
    */
@@ -164,7 +164,7 @@ export const LOG_LEVELS = Object.freeze(['off', 'error', 'warn', 'info', 'debug'
  */
 export const DEFAULT_HOVER_SETTINGS: Readonly<HoverSettings> = Object.freeze({
   enabled: true,
-  followupTools: true,
+  followupTools: false,
   // 运行时已冻结；接口类型按规格保持 `string[]`，故此处需要一次断言。
   enabledLanguages: Object.freeze(['cpp', 'c']) as unknown as string[],
   baseUrl: 'http://gateway.example.invalid',

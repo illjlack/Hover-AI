@@ -42,7 +42,7 @@ test('DEFAULT_HOVER_SETTINGS: 20 项逐条对齐 03 §7.3（外加 followupTools
   // 第 19、20 项是 03 §7.3 旧表外新增的开关（`followupTools` / `hoverCompact`），
   // 规格的唯一来源是 `core/config.ts` 的接口注释与 `package.json` 的清单。
   assert.equal(DEFAULT_HOVER_SETTINGS.enabled, true);
-  assert.equal(DEFAULT_HOVER_SETTINGS.followupTools, true);
+  assert.equal(DEFAULT_HOVER_SETTINGS.followupTools, false);
   assert.deepEqual(DEFAULT_HOVER_SETTINGS.enabledLanguages, ['cpp', 'c']);
   assert.equal(DEFAULT_HOVER_SETTINGS.baseUrl, 'http://gateway.example.invalid');
   assert.equal(DEFAULT_HOVER_SETTINGS.model, 'deepseek-v4.1-flash');

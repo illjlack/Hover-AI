@@ -458,7 +458,14 @@ export async function runFollowup(
       const agentResult = await runAgentLoop(
         { system, user, signal: hookedSignal },
         {
-          complete: deps.complete,
+          complete: async (options) => {
+            hookedSignal.throwIfAborted();
+            const check = input.agent?.assertCurrent;
+            check?.();
+            const response = await deps.complete(check ? { ...options, assertMaySend: check } : options);
+            hookedSignal.throwIfAborted(); check?.();
+            return response;
+          },
           execute: input.agent!.execute,
           tools: input.agent!.tools,
           logger: deps.logger,

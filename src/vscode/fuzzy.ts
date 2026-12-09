@@ -49,6 +49,8 @@ import { parsePicks } from '../core/fuzzy.ts';
 import { budgetBlockedMessage } from '../core/budget-port.ts';
 import type { BudgetGuard } from '../core/budget-port.ts';
 import type { LlmClient } from '../core/llm/client.ts';
+import { findSymbolAt } from '../core/parse/cpp.ts';
+import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import type { TagIndex } from '../core/index/ctags.ts';
 import type { Logger } from '../core/log.ts';
 import { buildFuzzyPrompt } from '../core/prompt/fuzzy.ts';
@@ -160,6 +162,8 @@ function symbolKindName(kind: number): string | undefined {
 
 /** 主流程需要的外部依赖（全部可注入，便于不启动 VS Code 时测命令层）。 */
 export interface FuzzyDeps {
+  /** Open the local parser only when validating an ambiguous scoped tag on selection. */
+  syntax?: () => Promise<SyntaxHandle | null>;
   logger: Pick<Logger, 'info' | 'warn' | 'error'>;
   statusBar: Pick<StatusBar, 'set'>;
   /**
@@ -217,7 +221,7 @@ export function isShortQuery(query: string): boolean {
 }
 
 type WorkspaceLocation = ReturnType<typeof workspaceLocation>;
-type CandidateFile = Pick<FuzzyCandidate, 'path' | 'workspacePath'> & {
+type CandidateFile = Pick<FuzzyCandidate, 'path' | 'workspacePath' | 'targetUri'> & {
   fsPath: string;
   sameFile: boolean;
   sharedDirectoryDepth: number;
@@ -242,6 +246,7 @@ function describeFilesFrom(activeUri: vscode.Uri | undefined, active: WorkspaceL
     return {
       path: relative,
       fsPath: uri.fsPath,
+      targetUri: uri.toString(),
       workspacePath,
       // 没有活动文档时（面板里手输查询）所有候选一视同仁，不虚标「同文件」。
       sameFile: activeUri !== undefined
@@ -251,8 +256,8 @@ function describeFilesFrom(activeUri: vscode.Uri | undefined, active: WorkspaceL
   };
 }
 
-function lineKey(file: Pick<FuzzyCandidate, 'workspacePath' | 'path'>, line: number): string {
-  return `${file.workspacePath ?? file.path}:${line}`;
+function lineKey(file: Pick<FuzzyCandidate, 'targetUri' | 'workspacePath' | 'path'>, line: number): string {
+  return `${file.targetUri ?? file.workspacePath ?? file.path}:${line}`;
 }
 
 interface PoolCandidate {
@@ -308,7 +313,8 @@ function finalizePool(pool: Map<string, PoolCandidate>, query: string, limit: nu
   const candidates = [...pool.values()].map((entry) => (
     entry.sameFile ? { ...entry.candidate, sameFile: true } : entry.candidate
   ));
-  return rankCandidates(candidates, query, limit);
+  // Local identity may contain a host name or absolute path. Model-facing IDs are per-query only.
+  return rankCandidates(candidates, query, limit).map((candidate, i) => ({ ...candidate, id: String(i + 1) }));
 }
 
 /**
@@ -406,7 +412,7 @@ async function pushDefinitionResults(
     const uri = location.uri ?? location.targetUri;
     const target = location.range ?? location.targetSelectionRange ?? location.targetRange;
     if (uri === undefined || target === undefined) continue;
-    if (uri.scheme !== 'file') continue;
+    if (uri.scheme !== 'file' && uri.scheme !== 'vscode-remote') continue;
     const locationInfo = workspaceLocation(uri);
     if (locationInfo === undefined || !isCandidatePath(locationInfo.relative)) continue;
     const file = describeFile(uri, locationInfo);
@@ -430,14 +436,20 @@ async function pushDefinitionResults(
     pool.set(key, { candidate, sameFile: file.sameFile });
     let signatureTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const signature = await Promise.race([
-        Promise.resolve(vscode.workspace.openTextDocument(uri)).then((targetDocument) =>
-          line - 1 < targetDocument.lineCount ? targetDocument.lineAt(line - 1).text.trim().slice(0, 200) : ''),
-        new Promise<string>((resolve) => {
-          signatureTimer = setTimeout(() => resolve(''), DEFINITION_SIGNATURE_TIMEOUT_MS);
+      const snapshot = await Promise.race([
+        Promise.resolve(vscode.workspace.openTextDocument(uri)).then((targetDocument) => {
+          const text = line - 1 < targetDocument.lineCount ? targetDocument.lineAt(line - 1).text : '';
+          return { signature: text.trim().slice(0, 200),
+            selectedText: candidate.endColumn === undefined ? '' : text.slice(column - 1, candidate.endColumn - 1) };
+        }),
+        new Promise<undefined>((resolve) => {
+          signatureTimer = setTimeout(() => resolve(undefined), DEFINITION_SIGNATURE_TIMEOUT_MS);
         }),
       ]);
-      if (!signal.aborted && signature !== '') candidate.signature = signature;
+      if (!signal.aborted && snapshot?.signature) {
+        candidate.signature = snapshot.signature;
+        if (snapshot.selectedText) candidate.selectedText = snapshot.selectedText;
+      }
     } catch {
       // Opening the chosen definition is deferred until the user selects it.
     } finally {
@@ -809,56 +821,86 @@ export async function collectCandidatesForQuery(
 /** tags 的行号可能随源码编辑而漂移。只在用户选中候选时扫描附近的源码。 */
 const REVEAL_DRIFT_WINDOW = 80;
 
-export function candidateSelection(candidate: FuzzyCandidate, document: vscode.TextDocument): vscode.Range {
-  const indexed = Math.max(0, Math.min(candidate.line - 1, document.lineCount - 1));
-  const line = document.lineAt(indexed).text;
-  const column = Math.max(0, Math.min((candidate.column ?? 1) - 1, line.length));
-  if (!candidate.fromTagIndex) {
-    const end = candidate.endColumn === undefined ? column + candidate.name.length : candidate.endColumn - 1;
-    return new vscode.Range(indexed, column, indexed, Math.max(column, Math.min(end, line.length)));
-  }
-
+export function candidateSelection(
+  candidate: FuzzyCandidate, document: vscode.TextDocument,
+  confirmOwner?: (qualified: string, row: number, column: number) => boolean,
+): vscode.Range | undefined {
+  if (document.lineCount <= 0) return undefined;
+  const indexed = candidate.line - 1;
+  const validRow = Number.isInteger(indexed) && indexed >= 0 && indexed < document.lineCount;
+  if (!Number.isSafeInteger(indexed)) return undefined;
   const name = candidate.name.split('::').at(-1) || candidate.name;
-  const first = Math.max(0, indexed - REVEAL_DRIFT_WINDOW);
-  const last = Math.min(document.lineCount - 1, indexed + REVEAL_DRIFT_WINDOW);
-  const lines = Array.from({ length: last - first + 1 }, (_, i) => document.lineAt(first + i).text);
-  const definitions = scanDefinitions(lines.map(stripStringsAndComments).join('\n'), candidate.path);
-  let best: ScannedDefinition | undefined;
-  let nearest = Infinity;
-  for (const def of definitions) {
-    if (def.name.split('::').at(-1) !== name) continue;
-    const sameKind = def.kind === candidate.kind
-      || (candidate.kind === 'method' && def.kind === 'function')
-      || (candidate.kind === 'function' && def.kind === 'method')
-      || (candidate.kind === 'struct' && def.kind === 'class');
-    if (candidate.kind !== 'symbol' && !sameKind) continue;
-    if (def.name.includes('::') && candidate.signature.includes('::') &&
-      candidate.signature !== def.name && !candidate.signature.endsWith('::' + def.name)) continue;
-    const distance = Math.abs(first + def.line - 1 - indexed);
-    if (distance < nearest) {
-      nearest = distance;
-      best = def;
+  const column = (candidate.column ?? 1) - 1;
+  const wordHits = (line: string) => [...stripStringsAndComments(line).matchAll(/~?[A-Za-z_$][\w$]*/gu)]
+    .filter((m) => m[0] === name);
+
+  if (validRow && !candidate.fromTagIndex) {
+    const line = document.lineAt(indexed).text;
+    // 语义 provider 可能解析别名 X 到 LongName；比较解析当时的目标而非调用处 X。
+    if (candidate.pinned && line.trim().slice(0, 200) === candidate.signature
+      && candidate.selectedText && candidate.endColumn !== undefined
+      && line.slice(column, candidate.endColumn - 1) === candidate.selectedText
+      && /^[~\w$]+$/u.test(candidate.selectedText)) {
+      return new vscode.Range(indexed, column, indexed, candidate.endColumn - 1);
+    }
+    if (line.trim().slice(0, 200) === candidate.signature) {
+      const hits = wordHits(line);
+      const at = hits.find((hit) => hit.index === column) ?? (hits.length === 1 ? hits[0] : undefined);
+      if (at) return new vscode.Range(indexed, at.index, indexed, at.index + name.length);
     }
   }
-  if (best !== undefined) {
+
+  const first = Math.max(0, indexed - REVEAL_DRIFT_WINDOW);
+  const last = Math.min(document.lineCount - 1, indexed + REVEAL_DRIFT_WINDOW);
+  if (last < first) return undefined;
+  const lines = Array.from({ length: last - first + 1 }, (_, i) => document.lineAt(first + i).text);
+  const qualified = candidate.name.includes('::') ? candidate.name : candidate.scope ? `${candidate.scope}::${candidate.name}` : undefined;
+  const defs = scanDefinitions(lines.map(stripStringsAndComments).join('\n'), candidate.path)
+    .filter((def) => {
+      if (def.name.split('::').at(-1) !== name) return false;
+      if (qualified && def.name.includes('::') && qualified !== def.name && !qualified.endsWith('::' + def.name)) return false;
+      if (qualified && candidate.fromTagIndex && qualified !== def.name
+        && !confirmOwner?.(qualified, first + def.line - 1, def.column - 1 + def.name.length - name.length)) return false;
+      return candidate.kind === 'symbol' || def.kind === candidate.kind
+        || (['method', 'function'].includes(candidate.kind) && ['method', 'function'].includes(def.kind))
+        || (candidate.kind === 'struct' && def.kind === 'class');
+    });
+  // 有原始源码签名时，只接受原签名。原来的行若被另一个同名重载占用，不能用行号猜。
+  // tags 和缺少源码的语义候选只知道名字，才使用索引行或唯一候选纠偏。
+  const exactSignature = defs.filter(d => lines[d.line - 1]?.trim().slice(0, 200) === candidate.signature);
+  const hasSourceSignature = !candidate.fromTagIndex && candidate.signature !== candidate.name
+    && candidate.signature !== name && candidate.signature !== qualified;
+  const best = exactSignature.length === 1 ? exactSignature[0]
+    : hasSourceSignature ? undefined
+      : defs.find(d => first + d.line - 1 === indexed) ?? (defs.length === 1 ? defs[0] : undefined);
+  if (best) {
     const row = first + best.line - 1;
     const start = best.column - 1 + best.name.length - name.length;
     return new vscode.Range(row, start, row, start + name.length);
   }
 
-  // 字段和枚举值没有独立的扫描规则。回退时使用完整标识符，避免跳到字符串或较长的名字。
-  const unsupported = ['field', 'constant', 'enumerator', 'typedef', 'union', 'symbol'].includes(candidate.kind);
-  for (let distance = 0; distance <= (unsupported ? REVEAL_DRIFT_WINDOW : 0); distance++) {
-    const rows = distance === 0 ? [indexed] : [indexed + distance, indexed - distance];
-    for (const row of rows) {
-      const text = lines[row - first];
-      if (text === undefined) continue;
-      const code = stripStringsAndComments(text);
-      const hit = [...code.matchAll(/~?[A-Za-z_$][\w$]*/gu)].find((m) => m[0] === name);
-      if (hit) return new vscode.Range(row, hit.index, row, hit.index + name.length);
+  // 字段 / 枚举等缺 scanner。仅在原行或窗口中唯一且像声明的行定位，不选最近的使用处。
+  if (!['field', 'constant', 'enumerator', 'typedef', 'union', 'symbol'].includes(candidate.kind)) return undefined;
+  const declarations: vscode.Range[] = [];
+  for (let row = first; row <= last; row++) {
+    const text = lines[row - first] ?? '';
+    if (hasSourceSignature && text.trim().slice(0, 200) !== candidate.signature) continue;
+    const code = stripStringsAndComments(text);
+    for (const hit of wordHits(code)) {
+      const prefix = code.slice(0, hit.index);
+      if (/\b(?:return|if|while|for|switch|case|throw)\b/u.test(prefix) || /(?:->|\.)\s*$/u.test(prefix)) continue;
+      // Cheap, conservative fallback for names the definition scanner does not cover.
+      const before = prefix.split(/[;{}]/u).at(-1) ?? '';
+      if (!(/^\s*(?:[\w:<>]+[\s*&]+)+$/u.test(before)
+        || (candidate.kind === 'enumerator' && !before.trim() && /^\s*(?:[,}=]|$)/u.test(code.slice(hit.index + name.length)))))
+        continue;
+      if (qualified && candidate.fromTagIndex && !confirmOwner?.(qualified, row, hit.index)) continue;
+      const range = new vscode.Range(row, hit.index, row, hit.index + name.length);
+      if (row === indexed) return range;
+      declarations.push(range);
     }
   }
-  return new vscode.Range(indexed, column, indexed, column);
+  return declarations.length === 1 ? declarations[0] : undefined;
 }
 
 /** 用等长空格遮盖字符串与行注释，保留原始 UTF-16 列号。 */
@@ -867,14 +909,35 @@ export function stripStringsAndComments(text: string): string {
 }
 
 /** 打开候选所在文件并把光标放到定义处（借鉴 `call-hierarchy.ts` 的 `revealCallLocation`）。 */
-async function revealCandidate(candidate: FuzzyCandidate): Promise<void> {
-  const uri = candidate.fsPath !== undefined
-    ? vscode.Uri.file(candidate.fsPath)
-    : vscode.Uri.file(candidate.path);
+async function revealCandidate(candidate: FuzzyCandidate, signal: AbortSignal, getSyntax: FuzzyDeps['syntax']): Promise<boolean> {
+  const uri = candidate.targetUri ? vscode.Uri.parse(candidate.targetUri)
+    : candidate.fsPath && path.isAbsolute(candidate.fsPath) ? vscode.Uri.file(candidate.fsPath) : undefined;
+  if (!uri) return false;
   const document = await vscode.workspace.openTextDocument(uri);
-  const selection = candidateSelection(candidate, document);
+  if (signal.aborted) return false;
+  // Inline C++ methods often have a bare name. A nearby match is not evidence of its owner.
+  let needsOwner = false;
+  let selection = candidateSelection(candidate, document, () => { needsOwner = true; return false; });
+  if (!selection && needsOwner && getSyntax) {
+    const syntax = await getSyntax();
+    if (signal.aborted || !syntax) return false;
+    const source = document.getText();
+    if (source.length > MAX_FILE_BYTES) return false;
+    const tree = syntax.parse(source, candidate.path);
+    if (tree) {
+      try {
+        selection = candidateSelection(candidate, document, (qualified, row, column) => {
+          const symbol = findSymbolAt(tree.rootNode, source, row + 1, column);
+          return !!symbol?.scope && `${symbol.scope}::${symbol.name}` === qualified;
+        });
+      } finally { tree.delete(); }
+    }
+  }
+  if (!selection || signal.aborted) return false;
   const editor = await vscode.window.showTextDocument(document, { preview: false, selection });
+  if (signal.aborted) return false;
   editor.revealRange(selection, vscode.TextEditorRevealType.InCenter);
+  return true;
 }
 
 /** QuickPick 的一项。 */
@@ -891,12 +954,19 @@ interface FuzzyPickItem extends vscode.QuickPickItem {
  * 语言服务给的。
  */
 function toPickItems(candidates: readonly FuzzyCandidate[]): FuzzyPickItem[] {
-  return candidates.map((candidate) => ({
-    label: candidate.name,
-    description: `${candidate.pinned === true ? '$(symbol-method) 当前光标处 · ' : ''}${lineKey(candidate, candidate.line)}`,
-    detail: candidate.signature,
-    candidate,
-  }));
+  const labelOf = (candidate: FuzzyCandidate) => `${candidate.workspacePath ?? candidate.path}:${candidate.line}`;
+  const counts = new Map<string, number>();
+  for (const candidate of candidates) counts.set(labelOf(candidate), (counts.get(labelOf(candidate)) ?? 0) + 1);
+  return candidates.map((candidate) => {
+    const short = labelOf(candidate);
+    // Use each target URI only in the local UI when the usual display paths collide.
+    const where = (counts.get(short) ?? 0) > 1 && candidate.targetUri ? `${candidate.targetUri}:${candidate.line}` : short;
+    return {
+      label: candidate.name,
+      description: `${candidate.pinned === true ? '$(symbol-method) 当前光标处 · ' : ''}${where}`,
+      detail: candidate.signature, candidate,
+    };
+  });
 }
 
 /** 失败路径的统一提示（状态栏 + 一条信息框；命令显式触发，不怕一次 toast）。 */
@@ -937,6 +1007,7 @@ async function pickWithModel(
     });
     complete = null;
   }
+  if (signal.aborted) return local;
   if (complete === null) {
     notify(deps, '未配置 AI 连接，已按本地匹配结果排序。');
     return local;
@@ -971,6 +1042,7 @@ async function pickWithModel(
     });
     raw = result.text;
   } catch (err) {
+    if (signal.aborted) return local;
     deps.logger.warn('command.gotoFuzzy.model-failed', {
       error: err instanceof Error ? err.message : 'unknown',
     });
@@ -978,6 +1050,7 @@ async function pickWithModel(
     return local;
   }
 
+  if (signal.aborted) return local;
   const picks = parsePicks(raw, allowed);
   if (picks.length === 0) {
     notify(deps, 'AI 没有返回有效候选，已改用本地排序结果。');
@@ -1042,8 +1115,10 @@ export async function gotoFuzzy(deps: FuzzyDeps): Promise<void> {
 export async function gotoDefinitionForQuery(
   rawQuery: string,
   deps: FuzzyDeps,
-  options: { document?: vscode.TextDocument; selection?: vscode.Selection; started?: number } = {},
+  options: { document?: vscode.TextDocument; selection?: vscode.Selection; started?: number; signal?: AbortSignal } = {},
 ): Promise<'picked' | 'cancelled' | 'empty' | 'failed'> {
+  const signal = options.signal ?? new AbortController().signal;
+  if (signal.aborted) return 'cancelled';
   const started = options.started ?? Date.now();
   const elapsedMs = () => Date.now() - started;
   const query = normalizeQuery(rawQuery);
@@ -1053,7 +1128,6 @@ export async function gotoDefinitionForQuery(
     return 'cancelled';
   }
 
-  const controller = new AbortController();
   let candidates: FuzzyCandidate[];
   try {
     candidates = await collectCandidatesForQuery(
@@ -1061,15 +1135,17 @@ export async function gotoDefinitionForQuery(
       options.document,
       { ...(options.selection === undefined ? {} : { selection: options.selection }), tagIndex: deps.tagIndex },
       MAX_CANDIDATES,
-      controller.signal,
+      signal,
     );
   } catch (error) {
+    if (signal.aborted) return 'cancelled';
     deps.logger.warn('command.gotoFuzzy.collect-failed', {
       elapsedMs: elapsedMs(), errorName: error instanceof Error ? error.name : 'unknown',
     });
     notify(deps, '查找定义失败，请换一个符号名后重试。');
     return 'failed';
   }
+  if (signal.aborted) return 'cancelled';
   const collection = collectionResults.get(candidates);
   if (collection?.timedOut) {
     deps.logger.warn('command.gotoFuzzy.timeout', { stage: collection.stage, elapsedMs: elapsedMs(), candidates: candidates.length });
@@ -1094,30 +1170,45 @@ export async function gotoDefinitionForQuery(
   // Semantic answers and partial results should be usable without an additional AI round.
   const ordered = isShortQuery(query) || pinned > 0 || collection?.timedOut === true
     ? rankCandidates(candidates, query, MAX_CANDIDATES)
-    : await pickWithModel(deps, query, candidates, controller.signal);
+    : await pickWithModel(deps, query, candidates, signal);
+  if (signal.aborted) return 'cancelled';
   if (ordered.length === 0) {
     notify(deps, '没有找到匹配的定义。请换一个更具体的符号名或换一种说法。');
     deps.logger.info('command.gotoFuzzy.cancel', { stage: 'ranking', reason: 'no-candidates', elapsedMs: elapsedMs() });
     return 'empty';
   }
 
-  const picked = await vscode.window.showQuickPick(toPickItems(ordered), {
-    title: collection?.timedOut ? 'Hover AI · 跳转到定义（已取得的结果）' : 'Hover AI · 跳转到定义',
-    placeHolder: query.length > 80 ? `${query.slice(0, 79)}…` : query,
-    matchOnDescription: true, matchOnDetail: true, ignoreFocusOut: true,
-  });
-  if (picked === undefined) {
+  const cancel = options.signal ? new vscode.CancellationTokenSource() : undefined;
+  const onAbortPick = () => cancel?.cancel();
+  signal.addEventListener('abort', onAbortPick, { once: true });
+  let picked: FuzzyPickItem | undefined;
+  try {
+    picked = await vscode.window.showQuickPick(toPickItems(ordered), {
+      title: collection?.timedOut ? 'Hover AI · 跳转到定义（已取得的结果）' : 'Hover AI · 跳转到定义',
+      placeHolder: query.length > 80 ? `${query.slice(0, 79)}…` : query,
+      matchOnDescription: true, matchOnDetail: true, ignoreFocusOut: true,
+    }, cancel?.token);
+  } finally {
+    signal.removeEventListener('abort', onAbortPick);
+    cancel?.dispose();
+  }
+  if (signal.aborted || picked === undefined) {
     deps.logger.info('command.gotoFuzzy.cancel', { stage: 'quick-pick', reason: 'user', elapsedMs: elapsedMs() });
     return 'cancelled';
   }
   deps.logger.info('command.gotoFuzzy.selected', { path: picked.candidate.path, line: picked.candidate.line, elapsedMs: elapsedMs() });
   try {
-    await revealCandidate(picked.candidate);
+    if (!(await revealCandidate(picked.candidate, signal, deps.syntax))) {
+      if (signal.aborted) return 'cancelled';
+      notify(deps, '无法确认该定义的位置，没有跳转。请刷新索引或重新搜索。');
+      return 'failed';
+    }
     deps.logger.info('command.gotoFuzzy.goto', {
       path: picked.candidate.path, line: picked.candidate.line, kind: picked.candidate.kind, elapsedMs: elapsedMs(),
     });
     return 'picked';
   } catch (error) {
+    if (signal.aborted) return 'cancelled';
     deps.logger.warn('command.gotoFuzzy.reveal-failed', {
       path: picked.candidate.path, line: picked.candidate.line,
       errorName: error instanceof Error ? error.name : 'unknown', elapsedMs: elapsedMs(),

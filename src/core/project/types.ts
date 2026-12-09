@@ -187,7 +187,9 @@ export interface GraphEdge {
   from: string;
   to: string;
   label: string;
-  evidence?: { path: string; line: number };
+  /** Opaque host location for the other endpoint (definition or verified call site). */
+  navigationId: string;
+  evidence?: { id: string; path: string; line: number };
 }
 
 /** 一张小图。节点与边都不追求全，只收「值得读」的那些。 */

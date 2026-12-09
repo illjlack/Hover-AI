@@ -10,12 +10,24 @@ import type { SyntaxHandle } from '../core/parse/treesitter.ts';
 import { relativePathOf, resolveDocumentText, symbolRefOf, workspaceDocumentUri } from './adapters.ts';
 import { CLANGD_EXTENSION_ID, clangdActive, workspaceHasCompileDatabase } from './definition.ts';
 
+type CallTarget = Pick<vscode.CallHierarchyItem, 'name' | 'uri' | 'selectionRange'>;
+interface SourceSnapshot { document: vscode.TextDocument; version: number }
+interface OutgoingGroup {
+  to: CallTarget;
+  fromUri: vscode.Uri;
+  fromRanges: vscode.Range[];
+  callerSnapshot?: SourceSnapshot;
+  definitionSnapshot?: SourceSnapshot;
+}
+
 export interface CallLocation {
   uri: vscode.Uri;
   range: vscode.Range;
+  snapshot?: SourceSnapshot;
   definition?: {
     scope: vscode.Uri;
-    target: vscode.CallHierarchyItem;
+    target: CallTarget;
+    snapshot?: SourceSnapshot;
   };
 }
 
@@ -112,7 +124,7 @@ function isPathWithin(root: string, file: string): boolean {
   return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
 }
 
-async function buildProjectOf(uri: vscode.Uri, workspace: vscode.Uri, signal: AbortSignal): Promise<vscode.Uri> {
+export async function buildProjectOf(uri: vscode.Uri, workspace: vscode.Uri, signal: AbortSignal): Promise<vscode.Uri> {
   let folder = uri.with({ path: path.posix.dirname(uri.path) });
   while (isWithin(workspace, folder)) {
     signal.throwIfAborted();
@@ -155,11 +167,13 @@ async function verifyOutgoingSites(
   root: vscode.Uri,
   getSyntax: () => Promise<SyntaxHandle | null>,
   signal: AbortSignal,
-): Promise<{ to: vscode.CallHierarchyItem; fromRanges: vscode.Range[] }[] | null> {
+): Promise<OutgoingGroup[] | null> {
   if (outgoing.length === 0) return [];
   const syntax = await getSyntax();
+  signal.throwIfAborted();
   if (syntax === null) return null;
   const document = await vscode.workspace.openTextDocument(caller.uri);
+  signal.throwIfAborted();
   const version = document.version;
   const tree = syntax.parse(document.getText(), caller.uri.fsPath);
   if (tree === null) return null;
@@ -204,7 +218,169 @@ async function verifyOutgoingSites(
     }
   }
   if (document.version !== version) return null;
-  return [...groups.values()];
+  return [...groups.values()].map((g) => ({ ...g, fromUri: caller.uri, callerSnapshot: {document, version} }));
+}
+
+const MAX_SYNTAX_TEXT = 1_000_000;
+const MAX_FALLBACK_SITES = 12;
+const SKIP_CALL_SUBTREES = new Set([
+  'lambda_expression', 'function_definition', 'class_specifier', 'struct_specifier',
+  'sizeof_expression', 'alignof_expression', 'decltype', 'noexcept_expression', 'requires_expression',
+  'typeid_expression', 'static_assert_declaration',
+]);
+
+function live(snapshot: SourceSnapshot): boolean {
+  return !snapshot.document.isClosed && snapshot.document.version === snapshot.version;
+}
+
+/** Query providers cannot be cancelled by VS Code's executeCommand API. Late answers do no UI work. */
+async function untilAbort<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let rejectCancelled!: (reason: unknown) => void;
+  const cancelled = new Promise<never>((_, reject) => { rejectCancelled = reject; });
+  const abort = () => rejectCancelled(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try { return await Promise.race([work(), cancelled]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+function definitionNode(root: SyntaxNode, position: vscode.Position, expected: string): SyntaxNode | null {
+  const point = { row: position.line, column: position.character };
+  for (let node = root.descendantForPosition(point); node; node = node.parent) {
+    if (node.type !== 'function_definition') continue;
+    const name = localFunctionName(node);
+    // findSymbolAt alone also accepts a *use* of the same name anywhere in the function body.
+    if (name?.text !== expected || name.startPosition.row !== point.row) return null;
+    const delta = point.column - name.startPosition.column;
+    return delta === 0 || (delta === 1 && expected.startsWith('~')) ? node : null;
+  }
+  return null;
+}
+
+interface ProbeDefinition {
+  target: CallTarget;
+  snapshot: SourceSnapshot;
+  sites: { name: string; range: vscode.Range }[];
+}
+
+async function fallbackOutgoing(
+  caller: vscode.CallHierarchyItem, root: vscode.Uri, workspace: vscode.Uri,
+  getSyntax: () => Promise<SyntaxHandle | null>, signal: AbortSignal,
+): Promise<OutgoingGroup[]> {
+  if (!vscode.workspace.isTrusted || !caller.name || !caller.selectionRange) return [];
+  const syntax = await getSyntax();
+  if (!syntax) return [];
+  const documents = new Map<string, Promise<SourceSnapshot | undefined>>();
+  function currentDocument(uri: vscode.Uri) {
+    const key = uri.toString();
+    let pending = documents.get(key);
+    if (!pending) {
+      pending = (async () => {
+        if (!isWithin(root, uri)) return;
+        const lang = langFromPath(uri.path);
+        if (lang !== 'c' && lang !== 'cpp') return;
+        if ((await buildProjectOf(uri, workspace, signal)).toString() !== root.toString()) return;
+        signal.throwIfAborted();
+        const document = await vscode.workspace.openTextDocument(uri);
+        return { document, version: document.version };
+      })();
+      documents.set(key, pending);
+    }
+    return pending;
+  }
+  async function probe(location: CallLocation, name: string, scan: boolean, active: AbortSignal): Promise<ProbeDefinition | undefined> {
+    active.throwIfAborted();
+    const snap = await currentDocument(location.uri);
+    active.throwIfAborted();
+    if (!snap || !live(snap)) return;
+    const source = snap.document.getText();
+    if (source.length > MAX_SYNTAX_TEXT) return;
+    const tree = syntax!.parse(source, location.uri.fsPath);
+    if (!tree) return;
+    try {
+      const fn = definitionNode(tree.rootNode, location.range.start, name);
+      const token = fn && localFunctionName(fn);
+      const body = fn?.childForFieldName('body');
+      if (!token || !body) return;
+      const found: ProbeDefinition = { target: { name, uri: location.uri, selectionRange: nodeRange(token) }, snapshot: snap, sites: [] };
+      if (!scan) return found;
+      // Bounded depth-first traversal of the actual body. Do not attribute calls inside a
+      // nested lambda/local class/function to the enclosing function.
+      const todo: SyntaxNode[] = [body];
+      for (let visited = 0; todo.length && visited < 5000 && found.sites.length < MAX_FALLBACK_SITES; visited++) {
+        const node = todo.pop()!;
+        if (SKIP_CALL_SUBTREES.has(node.type)) continue;
+        if (node.type === 'call_expression') {
+          const callName = calleeName(node.childForFieldName('function'));
+          if (callName) found.sites.push({ name: callName.text, range: nodeRange(callName) });
+        }
+        // Avoid constructing an unbounded child array for generated source.
+        for (let i = Math.min(node.namedChildCount, 5000 - visited - todo.length) - 1; i >= 0; i--) {
+          const child = node.namedChild(i);
+          if (child) todo.push(child);
+        }
+      }
+      return found;
+    } finally { tree.delete(); }
+  }
+  async function semantic(uri: vscode.Uri, pos: vscode.Position, name: string, scan: boolean, active: AbortSignal) {
+    active.throwIfAborted();
+    const locations = await definitionsAt(uri, pos);
+    active.throwIfAborted();
+    // Even a single implementation + a different declaration can denote two overloads.
+    // Do not turn an ambiguous provider answer into a 'unique' one by dropping the latter.
+    if (locations.length > 12) return;
+    const unique = new Map(locations.map((loc) => [locationKey(loc.uri, loc.range), loc]));
+    const only = unique.size === 1 ? unique.values().next().value : undefined;
+    return only && probe(only, name, scan, active);
+  }
+  const name = unqualifiedName(caller.name);
+  const body = await probe({ uri: caller.uri, range: caller.selectionRange }, name, true, signal)
+    ?? await semantic(caller.uri, caller.selectionRange.start, name, true, signal);
+  if (!body || !live(body.snapshot)) return [];
+  const groups = new Map<string, OutgoingGroup>();
+  for (let i = 0; i < body.sites.length; i += 4) {
+    signal.throwIfAborted();
+    const batch = await Promise.all(body.sites.slice(i, i + 4).map(async (site) => {
+      const limit = AbortSignal.any([signal, AbortSignal.timeout(450)]);
+      const match = await untilAbort(limit, () => semantic(body.target.uri, site.range.start, site.name, false, limit)).catch(() => undefined);
+      return match && { site, match };
+    }));
+    for (const hit of batch) if (hit) {
+      const { site, match } = hit;
+      const key = locationKey(match.target.uri, match.target.selectionRange);
+      let group = groups.get(key);
+      if (!group) {
+        group = { to: match.target, fromUri: body.target.uri, fromRanges: [],
+          callerSnapshot: body.snapshot, definitionSnapshot: match.snapshot };
+        groups.set(key, group);
+      }
+      group.fromRanges.push(site.range);
+    }
+  }
+  return live(body.snapshot) ? [...groups.values()].filter((g) => live(g.definitionSnapshot!)) : [];
+}
+
+function locationKey(uri: vscode.Uri, range: vscode.Range): string {
+  return JSON.stringify([uri.toString(), range.start.line, range.start.character]);
+}
+
+async function outgoingFor(
+  caller: vscode.CallHierarchyItem, root: vscode.Uri, workspace: vscode.Uri,
+  getSyntax: () => Promise<SyntaxHandle | null>, signal: AbortSignal,
+): Promise<OutgoingGroup[]> {
+  const nativeSignal = AbortSignal.any([signal, AbortSignal.timeout(1400)]);
+  const verified = await untilAbort(nativeSignal, async () => {
+    const rows = await vscode.commands.executeCommand<vscode.CallHierarchyOutgoingCall[]>('vscode.provideOutgoingCalls', caller);
+    nativeSignal.throwIfAborted();
+    return rows?.length ? verifyOutgoingSites(caller, rows, root, getSyntax, nativeSignal) : undefined;
+  }).catch(() => undefined);
+  signal.throwIfAborted();
+  if (verified?.length) return verified;
+  // An empty array can mean "method not found" (-32601) normalized by the VS Code adapter.
+  // Keep incoming independent, including when this fallback/provider hangs.
+  const fallbackSignal = AbortSignal.any([signal, AbortSignal.timeout(2100)]);
+  return untilAbort(fallbackSignal, () => fallbackOutgoing(caller, root, workspace, getSyntax, fallbackSignal)).catch(() => []);
 }
 
 export async function findCallRelationships(
@@ -223,6 +399,39 @@ export async function findCallRelationships(
   const name = ref.word?.slice(nameOffset) ?? '';
   const position = new vscode.Position(ref.line - 1, ref.character + nameOffset + (name.startsWith('~') ? 1 : 0));
   return findCallRelationshipsAt(uri, position, getSyntax, signal, 'panel');
+}
+
+/** A native provider range is not a durable locator. Bind each incoming site to the
+ * version we inspected, or don't publish a clickable coordinate for it. */
+async function incomingFor(target: vscode.CallHierarchyItem, root: vscode.Uri, signal: AbortSignal) {
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+  // A document may be opened/edited between dispatch and the provider response.
+  // VS Code does not version provider rows, so invalidate files changed in that window.
+  const changed = new Set<string>();
+  const listener = vscode.workspace.onDidChangeTextDocument?.(event => changed.add(event.document.uri.toString()));
+  return untilAbort(budget, async () => {
+    const rows = await vscode.commands.executeCommand<vscode.CallHierarchyIncomingCall[]>('vscode.provideIncomingCalls', target);
+    budget.throwIfAborted();
+    if (rows == null) return undefined;
+    const docs = new Map<string, Promise<vscode.TextDocument>>();
+    const groups = [];
+    for (const {from, fromRanges} of rows.slice(0,256)) {
+      if (!isWithin(root, from.uri)) continue;
+      const key = from.uri.toString();
+      if (!docs.has(key)) {
+        if (docs.size >= 48) continue;
+        docs.set(key, Promise.resolve(vscode.workspace.openTextDocument(from.uri)));
+      }
+      const doc = await docs.get(key)!.catch(() => undefined);
+      budget.throwIfAborted();
+      if (!doc || doc.isClosed || changed.has(key)) continue;
+      const name = target.name && unqualifiedName(target.name);
+      const ranges = fromRanges.slice(0,128).filter(r => doc.validateRange(r).isEqual(r) &&
+        (!name || unqualifiedName(doc.getText(r).trim()) === name));
+      if (ranges.length) groups.push({from, fromRanges:ranges, snapshot:{document:doc, version:doc.version}});
+    }
+    return groups;
+  }).finally(() => listener?.dispose());
 }
 
 export async function findCallRelationshipsAt(
@@ -266,12 +475,8 @@ export async function findCallRelationshipsAt(
   if (target === undefined) return unavailable('请把鼠标停在要查询的函数定义上。');
 
   const [incoming, outgoing] = await Promise.allSettled([
-    vscode.commands.executeCommand<vscode.CallHierarchyIncomingCall[]>('vscode.provideIncomingCalls', target),
-    (async () => {
-      const calls = await vscode.commands.executeCommand<vscode.CallHierarchyOutgoingCall[]>('vscode.provideOutgoingCalls', target);
-      signal.throwIfAborted();
-      return calls == null ? null : verifyOutgoingSites(target, calls, root, getSyntax, signal);
-    })(),
+    incomingFor(target, root, signal),
+    outgoingFor(target, root, workspace, getSyntax, signal),
   ]);
   signal.throwIfAborted();
 
@@ -283,14 +488,14 @@ export async function findCallRelationshipsAt(
     return id;
   }
 
-  function collectSites(file: vscode.Uri, ranges: readonly vscode.Range[], seen: Set<string>): CallSite[] {
+  function collectSites(file: vscode.Uri, ranges: readonly vscode.Range[], seen: Set<string>, snapshot?: SourceSnapshot): CallSite[] {
     const label = relativePathOf(file);
     return ranges.flatMap((range) => {
       const key = JSON.stringify([file.toString(), range.start.line, range.start.character]);
       if (seen.has(key)) return [];
       seen.add(key);
       return [{
-        id: register({ uri: file, range }),
+        id: register({ uri: file, range, ...(snapshot && { snapshot }) }),
         label: `${label}:${range.start.line + 1}`,
         column: range.start.character + 1,
       }];
@@ -301,21 +506,20 @@ export async function findCallRelationshipsAt(
   const downstream: CallGroup[] = [];
   const seenIncoming = new Set<string>();
   if (incoming.status === 'fulfilled' && incoming.value != null) {
-    for (const { from, fromRanges } of incoming.value) {
+    for (const { from, fromRanges, snapshot } of incoming.value) {
       if (!isWithin(root, from.uri)) continue;
-      const sites = collectSites(from.uri, fromRanges, seenIncoming);
+      const sites = collectSites(from.uri, fromRanges, seenIncoming, snapshot);
       if (sites.length > 0) upstream.push({ name: from.name, sites });
     }
   }
   if (outgoing.status === 'fulfilled' && outgoing.value != null) {
-    for (const { to, fromRanges } of outgoing.value) {
+    for (const { to, fromUri, fromRanges, callerSnapshot, definitionSnapshot } of outgoing.value) {
       const first = fromRanges[0];
       if (first === undefined) continue;
-      const sites = collectSites(target.uri, fromRanges, new Set());
+      const sites = collectSites(fromUri, fromRanges, new Set(), callerSnapshot);
       const definitionId = register({
-        uri: target.uri,
-        range: first,
-        definition: { scope: root, target: to },
+        uri: fromUri, range: first, ...(callerSnapshot && { snapshot: callerSnapshot }),
+        definition: { scope: root, target: to, ...(definitionSnapshot && { snapshot: definitionSnapshot }) },
       });
       downstream.push({ name: to.name, sites, definitionId });
     }
@@ -331,7 +535,8 @@ export async function findCallRelationshipsAt(
 
   return {
     incoming: section(upstream, incoming.status === 'fulfilled' && incoming.value != null, '当前项目里没有找到直接调用者。'),
-    outgoing: section(downstream, outgoing.status === 'fulfilled' && outgoing.value != null, '当前项目里没有找到被直接调用的函数。'),
+    outgoing: downstream.length ? { kind: 'ready', groups: downstream } : { kind: 'message',
+      message: '未能确认项目内的被调函数。语言服务可能不支持出调用，或当前函数体没有可解析的直接调用。' },
     locations,
     // 主体随结果回来：调用方（`panel.ts`）不再从 `state.symbol` 反推图中心。
     // 语言服务只给 `range` 或什么都不给时，用**调用方查询所用的坐标**兜底——
@@ -365,6 +570,7 @@ function functionDefinition(document: vscode.TextDocument, position: vscode.Posi
   const tree = syntax.parse(source, document.uri.fsPath);
   if (tree === null) return undefined;
   try {
+    if (!definitionNode(tree.rootNode, position, expected)) return undefined;
     const symbol = findSymbolAt(tree.rootNode, source, position.line + 1, position.character);
     if (symbol?.isDefinition && symbol.name === expected && (symbol.kindTag === 'function' || symbol.kindTag === 'method')) return symbol;
   } finally {
@@ -374,6 +580,14 @@ function functionDefinition(document: vscode.TextDocument, position: vscode.Posi
 
 export async function selectionFunctionPosition(document: vscode.TextDocument, range: vscode.Range): Promise<vscode.Position | undefined> {
   if (vscode.workspace.getWorkspaceFolder(document.uri) === undefined) return undefined;
+  // A line selection commonly ends at column 0 of the *next* line, outside the symbol.
+  // Ignore only surrounding whitespace; a selection spanning two functions remains ambiguous.
+  const selectionText = document.getText(range);
+  if (selectionText && selectionText.trim() && selectionText.trim() !== selectionText) {
+    const base = document.offsetAt(range.start);
+    range = new vscode.Range(document.positionAt(base + selectionText.length - selectionText.trimStart().length),
+      document.positionAt(base + selectionText.trimEnd().length));
+  }
   const symbols = await vscode.commands.executeCommand<(vscode.DocumentSymbol | vscode.SymbolInformation)[]>(
     'vscode.executeDocumentSymbolProvider', document.uri,
   );
@@ -392,6 +606,146 @@ export async function selectionFunctionPosition(document: vscode.TextDocument, r
   }
   const positions = new Map(search(symbols ?? []).map((position) => [`${position.line}:${position.character}`, position]));
   if (positions.size === 1) return positions.values().next().value;
+}
+
+export interface SelectionNavigationTarget {
+  name: string;
+  document: vscode.TextDocument;
+  version: number;
+  range: vscode.Range;
+  /** Local syntax matches are suggestions, not resolved call bindings. */
+  source: 'provider' | 'local';
+}
+
+type SyntaxNode = import('web-tree-sitter').Node;
+function nodeRange(node: SyntaxNode): vscode.Range {
+  return new vscode.Range(node.startPosition.row, node.startPosition.column, node.endPosition.row, node.endPosition.column);
+}
+
+function calleeName(node: SyntaxNode | null): SyntaxNode | null {
+  while (node) {
+    if (['identifier', 'field_identifier', 'property_identifier', 'destructor_name', 'operator_name'].includes(node.type)) return node;
+    const field = ({ qualified_identifier: 'name', field_expression: 'field', member_expression: 'property',
+      template_function: 'name', template_method: 'name' } as Record<string, string>)[node.type];
+    if (!field) return null;
+    node = node.childForFieldName(field);
+  }
+  return null;
+}
+
+function localFunctionName(node: SyntaxNode): SyntaxNode | null {
+  if (node.type !== 'function_definition') return calleeName(node.childForFieldName('name'));
+  let decl = node.childForFieldName('declarator');
+  while (decl && ['function_declarator', 'pointer_declarator', 'reference_declarator',
+    'parenthesized_declarator', 'attributed_declarator'].includes(decl.type)) {
+    decl = decl.childForFieldName('declarator') ?? decl.lastNamedChild;
+  }
+  return calleeName(decl);
+}
+
+/**
+ * Navigation is anchored in the captured selection (never the active editor). Unlike AI evidence
+ * extraction, local jumps need no snippet, external AI, or full enclosing function; same-file
+ * targets and an explicitly selected type/variable are useful destinations too.
+ */
+export async function selectionNavigationTargets(
+  document: vscode.TextDocument, selection: vscode.Range,
+  getSyntax: () => Promise<SyntaxHandle | null>, signal: AbortSignal,
+): Promise<SelectionNavigationTarget[]> {
+  return untilAbort(signal, () => collectSelectionTargets(document, selection, getSyntax, signal));
+}
+
+async function collectSelectionTargets(
+  document: vscode.TextDocument, selection: vscode.Range,
+  getSyntax: () => Promise<SyntaxHandle | null>, signal: AbortSignal,
+): Promise<SelectionNavigationTarget[]> {
+  signal.throwIfAborted();
+  const version = document.version;
+  const workspace = vscode.workspace.getWorkspaceFolder(document.uri)?.uri;
+  if (workspace === undefined || !vscode.workspace.isTrusted) return [];
+  const selected = document.getText(selection);
+  if (!selected.trim() || selected.length > 32_000) return [];
+  const sites: { name: string; range: vscode.Range }[] = [];
+  const addSite = (name: string, range: vscode.Range) => {
+    if (sites.length < 8 && !sites.some((s) => s.range.isEqual(range))) sites.push({ name, range });
+  };
+  // A selected identifier / C++ qualified name doesn't require a parser or call expression.
+  const match = /^\s*(?:(?:[\p{ID_Start}_$][\p{ID_Continue}$]*)(?:::|\.))*(~?[\p{ID_Start}_$][\p{ID_Continue}$]*)\s*$/u.exec(selected);
+  if (match?.[1]) {
+    const offset = document.offsetAt(selection.start) + selected.trimEnd().length - match[1].length;
+    addSite(match[1], new vscode.Range(document.positionAt(offset), document.positionAt(offset + match[1].length)));
+  }
+
+  const syntax = await getSyntax().catch(() => null);
+  signal.throwIfAborted();
+  const local: SelectionNavigationTarget[] = [];
+  // Avoid a whole-file synchronous parse on generated megafiles just to answer a click.
+  const source = document.getText();
+  const tree = source.length <= MAX_SYNTAX_TEXT ? syntax?.parse(source, document.uri.fsPath) : undefined;
+  if (tree) {
+    try {
+      const point = (pos: vscode.Position) => ({ row: pos.line, column: pos.character });
+      for (const call of tree.rootNode.descendantsOfType('call_expression', point(selection.start), point(selection.end))) {
+        const name = call && calleeName(call.childForFieldName('function'));
+        if (name) {
+          const range = nodeRange(name);
+          if (selection.contains(range)) addSite(name.text, range);
+        }
+        if (sites.length === 8) break;
+      }
+      const names = new Set(sites.map((s) => s.name));
+      if (names.size) {
+        for (const node of tree.rootNode.descendantsOfType(['function_definition', 'function_declaration', 'method_definition'])) {
+          if (!node) continue;
+          const name = localFunctionName(node);
+          if (!name || !names.has(name.text)) continue;
+          const range = nodeRange(name);
+          if (!sites.some((s) => s.range.isEqual(range))) local.push({ name: name.text, document, version, range, source: 'local' });
+          if (local.length === 24) break;
+        }
+      }
+    } finally { tree.delete(); }
+  }
+  if (!sites.length || document.version !== version) return [];
+  const root = await buildProjectOf(document.uri, workspace, signal);
+  const targets = new Map<string, SelectionNavigationTarget>();
+  const resolved = new Set<string>();
+  const checks = await Promise.all(sites.map(async (site) => {
+    // The VS Code command has no cancellation parameter. Keep a stalled provider from hiding
+    // available local candidates; late replies never write to the panel or the returned list.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let locations: CallLocation[];
+    try {
+      locations = await Promise.race([
+        definitionsAt(document.uri, site.range.start),
+        new Promise<CallLocation[]>((resolve) => { timer = setTimeout(() => resolve([]), 900); }),
+      ]);
+    } catch { locations = []; }
+    finally { clearTimeout(timer); }
+    const found: SelectionNavigationTarget[] = [];
+    for (const location of locations.slice(0, 12)) {
+      signal.throwIfAborted();
+      if (!isWithin(root, location.uri)) continue;
+      const same = location.uri.toString() === document.uri.toString();
+      if (!same && (await buildProjectOf(location.uri, workspace, signal)).toString() !== root.toString()) continue;
+      const target = same ? document : await vscode.workspace.openTextDocument(location.uri);
+      const start = location.range.start;
+      const range = new vscode.Range(start, new vscode.Position(start.line, start.character + site.name.length));
+      if (!target.validateRange(range).isEqual(range) || target.getText(range) !== site.name) continue;
+      const text = target.lineAt(start.line).text;
+      if (/[\p{ID_Continue}$]/u.test(text[start.character - 1] ?? '')
+        || /[\p{ID_Continue}$]/u.test(text[range.end.character] ?? '')) continue;
+      if (same && range.isEqual(site.range)) continue;
+      found.push({ name: site.name, document: target, version: target.version, range, source: 'provider' });
+    }
+    return found;
+  }).map((task) => task.catch(() => [] as SelectionNavigationTarget[])));
+  signal.throwIfAborted();
+  if (document.version !== version) return [];
+  const key = (t: SelectionNavigationTarget) => JSON.stringify([t.document.uri.toString(), t.range.start.line, t.range.start.character]);
+  for (const found of checks) for (const t of found) { targets.set(key(t), t); resolved.add(t.name); }
+  for (const t of local) if (!resolved.has(t.name)) targets.set(key(t), t);
+  return [...targets.values()].filter((t) => t.version === t.document.version);
 }
 
 export async function crossFileSelectionDefinitions(
@@ -490,12 +844,13 @@ async function resolveDefinition(
     const document = await vscode.workspace.openTextDocument(candidate.uri);
     const { line, character } = candidate.range.start;
     if (functionDefinition(document, candidate.range.start, expected, syntax) !== undefined) {
-      verified.set(JSON.stringify([candidate.uri.toString(), line, character]), candidate);
+      verified.set(JSON.stringify([candidate.uri.toString(), line, character]), {...candidate, snapshot:{document,version:document.version}});
     }
   }
 
   for (const candidate of candidates) await check(candidate);
-  if (verified.size === 0) await check({ uri: target.uri, range: target.selectionRange });
+  // No result from this call site means no proof: the provider's old target range
+  // can now belong to a different same-name overload. Never reopen that coordinate.
   if (verified.size > 1) throw new Error('找到多个项目内定义，请在调用点使用编辑器选择。');
   const definition = verified.values().next().value;
   if (definition === undefined) throw new Error('当前项目里没有找到可跳转的函数定义。');
@@ -507,15 +862,29 @@ export async function revealCallLocation(
   getSyntax: () => Promise<SyntaxHandle | null>,
   signal: AbortSignal,
 ): Promise<void> {
+  const checkSnapshots = () => {
+    if ((location.snapshot && !live(location.snapshot)) || (location.definition?.snapshot && !live(location.definition.snapshot))) {
+      throw new Error('调用位置已变化，请刷新调用关系。');
+    }
+  };
+  checkSnapshots();
   let { uri, range } = location;
-  if (location.definition !== undefined) {
+  let resolvedSnapshot: SourceSnapshot | undefined;
+  if (location.definition?.snapshot) {
+    // This location was already resolved from this exact call and AST-verified; changing
+    // either document invalidates it rather than rebinding to a different same-name method.
+    uri = location.definition.target.uri;
+    range = location.definition.target.selectionRange;
+  } else if (location.definition !== undefined) {
     const syntax = await getSyntax();
     if (syntax === null) throw new Error('代码解析器暂不可用，无法确认函数定义。');
-    ({ uri, range } = await resolveDefinition(location, location.definition, syntax));
+    ({ uri, range, snapshot: resolvedSnapshot } = await resolveDefinition(location, location.definition, syntax));
   }
   signal.throwIfAborted();
   const doc = await vscode.workspace.openTextDocument(uri);
   signal.throwIfAborted();
+  checkSnapshots();
+  if (resolvedSnapshot && !live(resolvedSnapshot)) throw new Error('定义位置已变化，请刷新调用关系。');
   const selection = doc.validateRange(range);
   if (!selection.isEqual(range)) throw new Error('调用位置已变化，请刷新调用关系。');
   const editor = await vscode.window.showTextDocument(doc, { preview: false, selection });

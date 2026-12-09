@@ -1204,3 +1204,31 @@ test('find-definition：没注入入口时提示而不是静默', async () => {
   assert.equal(h.notices[0]?.level, 'warning');
   assert.match(h.notices[0]?.message ?? '', /未接入/);
 });
+
+test('选区「跳到相关定义」绑定当前选区；切换后取消旧点击，保留新选区按钮', async () => {
+  const h = await setup();
+  const picks: string[] = [];
+  const deferredOld = deferred<void>();
+  let pending: AbortSignal | undefined;
+  try {
+    await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'first' }, [], async () => ({}), {
+      selection: 'A', actions: { findDefinition: async (signal) => {
+        pending = signal;
+        await deferredOld.promise;
+        signal.throwIfAborted();
+        picks.push('A');
+      } },
+    });
+    h.send({ type: 'find-related-definition', analysisId: usageState(h).codeAnalysis?.id });
+    await flush();
+    assert.equal(pending?.aborted, false);
+    await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'second' }, [], async () => ({}), {
+      selection: 'B', actions: { findDefinition: async () => { picks.push('B'); } },
+    });
+    assert.equal(pending?.aborted, true);
+    deferredOld.resolve();
+    h.send({ type: 'find-related-definition', analysisId: usageState(h).codeAnalysis?.id });
+    await flush();
+    assert.deepEqual(picks, ['B']);
+  } finally { h.controller.dispose(); }
+});

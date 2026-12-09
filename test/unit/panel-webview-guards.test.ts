@@ -95,7 +95,7 @@ test('命令工厂：旧讲解命令统一发送 selection 分析请求', () => 
   const code = stripLineComments(COMMANDS_TS_SOURCE);
   for (const command of ['explainSymbol', 'retryThis', 'openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout']) {
     assert.match(code,
-      new RegExp(`'hoverAi\\.${command}'\\s*:\\s*\\(deps\\)\\s*=>\\s*async\\s*\\(\\)\\s*=>\\s*\\{\\s*await\\s+deps\\.analyzeCode\\('selection'\\);?\\s*\\}`),
+      new RegExp(`'hoverAi\\.${command}'\\s*:\\s*\\(deps\\)\\s*=>\\s*async\\s*\\(\\)\\s*=>\\s*\\{\\s*await\\s+deps\\.analyzeCode\\('selection'${command === 'showRelations' ? ',\\s*true' : ''}\\);?\\s*\\}`),
       `${command} 不能通过旧符号参数或编辑器面板入口绕过选区。${EXTRACT_HINT}`);
   }
 });

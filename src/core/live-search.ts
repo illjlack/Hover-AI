@@ -39,6 +39,7 @@
  *    交给 ripgrep 默认行为跳过，不在这里点名。
  */
 
+import { createHash } from 'node:crypto';
 import { CANDIDATE_EXTENSIONS, identifierTokens, scanDefinitions, scoreCandidate } from './fuzzy.ts';
 import type { FuzzyCandidate } from './fuzzy.ts';
 
@@ -47,6 +48,9 @@ export const LIVE_QUERY_MAX_CHARS = 120;
 
 /** 展示的候选上限。 */
 export const LIVE_MAX_RESULTS = 40;
+export const LIVE_CONTEXT_BEFORE = 2;
+export const LIVE_CONTEXT_AFTER = 8;
+const MAX_SIGNATURE_CHARS = 4096;
 
 /** 整个搜索累计命中的上限，到了就提前停掉子进程。 */
 export const LIVE_MAX_MATCHES = 400;
@@ -91,7 +95,7 @@ export const LIVE_EXCLUDED_DIR_NAMES: readonly string[] = Object.freeze([
  *   让 `SetContainer` 命中 `SetContainerWindow`——输入前缀时就该看到完整名字；
  * - **长输入**（含空白或中文）：整句不可能和任何符号名逐字匹配，改为抽出句中的
  *   标识符 token 做「或」匹配（`\b(foo|bar)[A-Za-z0-9_]*`），与悬停/跳转对长句
- *   的既有口径一致；一个标识符都抽不出来时返回空串（纯中文句子），调用方跳过搜索。
+ *   的既有口径一致；一个标识符都抽不出来时按字面源码文本搜索，不把文本命中伪装成函数定义。
  *
  * 转义是必须的：用户输入 `foo(` 不能让 ripgrep 报「未闭合分组」。
  */
@@ -99,6 +103,9 @@ export function liveSearchPattern(query: string): string {
   const trimmed = Array.from(query.trim()).slice(0, LIVE_QUERY_MAX_CHARS).join('');
   if (trimmed === '') return '';
   const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Pasting a call still searches the symbol, not the exact argument list.
+  const call = /^((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*\([^()]*\)\s*;?$/.exec(trimmed);
+  if (call?.[1]) return liveSearchPattern(call[1]);
   const looksShort = /^[\x21-\x7e]+$/.test(trimmed);
   if (looksShort) {
     const leading = /^[A-Za-z0-9_]/.test(trimmed) ? '\\b' : '';
@@ -106,7 +113,7 @@ export function liveSearchPattern(query: string): string {
     return `${leading}${escape(trimmed)}${trailing}`;
   }
   const tokens = identifierTokens(trimmed).slice(0, 4).map(escape);
-  if (tokens.length === 0) return '';
+  if (tokens.length === 0) return escape(trimmed);
   return `\\b(?:${tokens.join('|')})[A-Za-z0-9_]*`;
 }
 
@@ -118,13 +125,13 @@ export function liveSearchPattern(query: string): string {
  * `--no-config`：不读用户/仓库里的 ripgreprc，保证行为可复现；
  * `--max-count`：单文件条数上限。
  */
-export function buildLiveSearchArgs(query: string, target: string = '.'): string[] {
+export function buildLiveSearchArgs(query: string, target = '.', perFile = LIVE_PER_FILE_MATCHES): string[] {
   const pattern = liveSearchPattern(query);
   return [
-    '--json',
+    '--json', '--before-context', String(LIVE_CONTEXT_BEFORE), '--after-context', String(LIVE_CONTEXT_AFTER),
     '--no-messages',
     '--no-config',
-    '--max-count', String(LIVE_PER_FILE_MATCHES),
+    '--max-count', String(perFile),
     '--max-filesize', String(LIVE_MAX_BYTES_PER_FILE),
     ...LIVE_EXCLUDED_DIR_NAMES.flatMap((name) => ['--glob', `!**/${name}/**`]),
     '--glob', `*.{${CANDIDATE_EXTENSIONS.join(',')}}`,
@@ -143,6 +150,10 @@ export interface RipgrepHit {
   text: string;
   /** 实际命中的文本（可能是完整标识符，比用户输入更长）。 */
   matchText: string;
+  /** UTF-16 offset in text when supplied by rg. */
+  start?: number;
+  before?: readonly string[];
+  after?: readonly string[];
 }
 
 interface RipgrepEvent {
@@ -162,7 +173,7 @@ interface RipgrepEvent {
  * 路径统一成 POSIX 分隔符，去掉前导 `./`：Windows 上 ripgrep 输出反斜杠，
  * 与 `isCandidatePath` / `relativePathOf` 的口径必须一致。
  */
-export function parseRipgrepEvent(raw: string): RipgrepHit | null {
+function parseMatch(raw: string): { isMatch: boolean; first: RipgrepHit; subs: NonNullable<NonNullable<RipgrepEvent['data']>['submatches']> } | null {
   const text = raw.trim();
   if (text === '' || !text.startsWith('{')) return null;
   let event: RipgrepEvent;
@@ -171,7 +182,7 @@ export function parseRipgrepEvent(raw: string): RipgrepHit | null {
   } catch {
     return null;
   }
-  if (event.type !== 'match') return null;
+  if (event.type !== 'match' && event.type !== 'context') return null;
   const data = event.data;
   const path = data?.path?.text;
   const lineNumber = data?.line_number;
@@ -179,13 +190,75 @@ export function parseRipgrepEvent(raw: string): RipgrepHit | null {
   if (typeof path !== 'string' || path === '' || typeof lineNumber !== 'number' || typeof lineText !== 'string') {
     return null;
   }
-  const matchText = data?.submatches?.[0]?.match?.text ?? '';
-  return {
+  return { isMatch: event.type === 'match', first: {
     path: path.replace(/\\/g, '/').replace(/^\.\//, ''),
     line: lineNumber,
     text: lineText.replace(/\r?\n$/, ''),
-    matchText,
-  };
+    matchText: data?.submatches?.[0]?.match?.text ?? '',
+  }, subs: data?.submatches ?? [] };
+}
+
+/** First match, for callers needing only the row. */
+export function parseRipgrepEvent(raw: string): RipgrepHit | null {
+  const parsed = parseMatch(raw);
+  return parsed?.isMatch ? parsed.first : null;
+}
+
+/** rg offsets count UTF-8 bytes; editor columns count UTF-16 code units. */
+export function parseRipgrepHits(raw: string): RipgrepHit[] {
+  const parsed = parseMatch(raw);
+  return parsed?.isMatch ? hitsForRow(parsed) : [];
+}
+
+function hitsForRow({ first, subs }: NonNullable<ReturnType<typeof parseMatch>>): RipgrepHit[] {
+  const bytes = Buffer.from(first.text);
+  const hits: RipgrepHit[] = [];
+  let prevByte = 0, column = 0;
+  for (const sub of subs.slice(0, 32)) {
+    const start = sub.start, match = sub.match?.text;
+    if (!match || start === undefined || !Number.isSafeInteger(start) || start < prevByte || start > bytes.length) continue;
+    column += bytes.toString('utf8', prevByte, start).length;
+    if (first.text.startsWith(match, column)) hits.push({ ...first, start: column, matchText: match });
+    prevByte = start;
+  }
+  return hits;
+}
+
+/** rg emits interleaved match/context rows, not one window per match. Keep a single
+ * contiguous run; adjacent matches can supply one another's context. */
+export class ContextualRipgrepRows {
+  private rows: { path: string; line: number; text: string; hits: RipgrepHit[] }[] = [];
+  private readonly emit: (hit: RipgrepHit) => void;
+  constructor(emit: (hit: RipgrepHit) => void) { this.emit = emit; }
+
+  accept(raw: string): void {
+    const parsed = parseMatch(raw);
+    if (!parsed) { this.flush(); return; }
+    const row = parsed.first;
+    const prev = this.rows.at(-1);
+    if (prev && (prev.path !== row.path || prev.line + 1 !== row.line)) this.flush();
+    this.rows.push({ path: row.path, line: row.line, text: row.text.slice(0, MAX_SIGNATURE_CHARS),
+      hits: parsed.isMatch ? hitsForRow(parsed) : [] });
+    const ready = this.rows.length - 1 - LIVE_CONTEXT_AFTER;
+    if (ready >= 0) this.emitRow(ready);
+    if (this.rows.length > LIVE_CONTEXT_BEFORE + LIVE_CONTEXT_AFTER) this.rows.shift();
+  }
+  private emitRow(i: number): void {
+    const row = this.rows[i];
+    if (!row?.hits.length) return;
+    const before = this.rows.slice(Math.max(0, i - LIVE_CONTEXT_BEFORE), i).map(r => r.text);
+    const after = this.rows.slice(i + 1, i + 1 + LIVE_CONTEXT_AFTER).map(r => r.text);
+    const hits = row.hits; row.hits = [];
+    for (const hit of hits) this.emit({ ...hit, before, after });
+  }
+  flush(): void {
+    this.rows.forEach((_row, i) => this.emitRow(i));
+    this.rows.length = 0;
+  }
+}
+
+export function liveLineDigest(text: string): string {
+  return createHash('sha256').update(text.trim()).digest('base64');
 }
 
 /** 标识符字符（C/C++ 的 `::` 限定名也当同一个名字处理）。 */
@@ -199,13 +272,13 @@ function isIdentifierChar(char: string): boolean {
  * `SetContainer` 命中 `RSSurfaceNode::SetContainerWindow(`，返回
  * `RSSurfaceNode::SetContainerWindow`；排序和展示都用这个更完整的名字。
  */
-export function identifierAt(text: string, needle: string): string | null {
+export function identifierAt(text: string, needle: string, at = text.indexOf(needle)): string | null {
   if (needle === '') return null;
-  const at = text.indexOf(needle);
-  if (at < 0) return null;
+  if (at < 0 || !text.startsWith(needle, at)) return null;
   let start = at;
   let end = at + needle.length;
   while (start > 0 && isIdentifierChar(text[start - 1] ?? '')) start -= 1;
+  if (text[start - 1] === '~') start--;
   while (end < text.length && isIdentifierChar(text[end] ?? '')) end += 1;
   // 左边继续吃 `::`（可能多段：`A::B::C`）。
   for (;;) {
@@ -223,73 +296,80 @@ export function identifierAt(text: string, needle: string): string | null {
   return name === '' ? null : name;
 }
 
-/** 语句关键字开头、却以 `(` 结尾的行几乎一定是跨行调用，不是定义。 */
-const STATEMENT_KEYWORD = /^\s*(?:return|if|for|while|switch|catch|delete|new|sizeof|throw|case|else|co_await|co_return)\b/;
-
-/**
- * 跨行签名的定义行：一行以 `(` 结尾，且名字前面还有返回类型之类的词。
- * 单行定义由 `scanDefinitions` 识别；这里只补「参数换行」这一类它漏掉的。
- *
- * `void SurfaceNodeCommandHelper::SetContainerWindow(` → 定义；
- * `node->SetContainerWindow(` / `SetContainerWindowTransparent();` → 不是。
- */
-function looksLikeMultilineSignature(text: string, name: string): boolean {
-  if (!text.trimEnd().endsWith('(')) return false;
-  if (STATEMENT_KEYWORD.test(text)) return false;
-  const at = text.lastIndexOf(name);
-  if (at <= 0) return false;
-  const before = text.slice(0, at);
-  if (before.includes('->') || before.includes('.')) return false;
-  // 名字前面必须有至少一个词（返回类型或限定符）并紧跟空白，否则只是一行裸调用。
-  // 允许单字返回类型（`void SurfaceNodeCommandHelper::Foo(`）。
-  return /[A-Za-z_~][\w:<>,*&]*\s+$/.test(before);
-}
-
-/** 命中行是定义还是使用点。`kind` 为 `'usage'` 表示调用/引用。 */
 export interface ClassifiedHit {
   name: string;
   kind: string;
   usage: boolean;
 }
 
-/**
- * 函数体开在同一行的定义：`void ReadConfig() {}`、`int Foo::Bar() const { ... }`。
- *
- * `scanDefinitions` 的函数正则结尾只接受 `;` 或 `{`，遇到 `{}`、`{ ... }` 这类
- * 体与签名同行的写法就漏掉；`looksLikeMultilineSignature` 又只认以 `(` 结尾的行。
- * 两处都不接，于是单行定义会被判成调用点，排到调用之后——用户搜一个函数名时，
- * 这正好把最想看的那条压下去了。
- *
- * 判据：名字前面是返回类型/限定符（不是 `->`、`.` 这类成员访问），形参表闭合后
- * 只剩 `const` / `noexcept` / `override` / `final` 之类的限定词，紧接着就是 `{`。
- */
-function looksLikeInlineDefinition(text: string, name: string): boolean {
-  if (STATEMENT_KEYWORD.test(text)) return false;
-  const at = text.lastIndexOf(name);
-  if (at <= 0) return false;
-  const before = text.slice(0, at);
-  if (before.includes('->') || before.includes('.')) return false;
-  if (!/[A-Za-z_~][\w:<>,*&~]*\s+$/.test(before)) return false;
+export function isCppLivePath(path: string): boolean {
+  return /\.(?:c|cc|cpp|cxx|h|hh|hpp)$/i.test(path);
+}
 
-  const after = text.slice(at + name.length);
-  if (!after.startsWith('(')) return false;
-  // 按括号深度找到形参表的收尾。默认参数里的 `)`（`f(std::function<void()> cb)`）
-  // 不影响配对结果，因为没有未配对的 `(`。
+/** Equal-width masking: brackets in strings, comments or raw strings don't end a declarator.
+ * Keep newlines/UTF-16 positions so names always refer to the actual rg hit. */
+function maskCpp(s: string): string {
+  return s.replace(/R"([^\s()\\]{0,16})\([\s\S]*?(?:\)\1"|$)|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)/gu,
+    part => part.replace(/[^\n]/g, ' '));
+}
+
+function typePrefix(prefix: string): boolean {
+  const s = prefix.replace(/\[\[[^\[\]]{1,200}\]\]/gu, ' ').trim().replace(/^(?:public|private|protected)\s*:\s*/u, '');
+  if (!s || !/^[\w:\s*&<>,]+$/u.test(s) || !/[A-Za-z_]/u.test(s)
+    || /<<|\b(?:return|throw|co_return|co_await|new|delete|if|while|for|case|goto|else)\b/u.test(s)) return false;
+  let angles = 0;
+  for (const ch of s) {
+    if (ch === '<') angles++;
+    if (ch === '>' && --angles < 0) return false;
+    if (ch === ',' && !angles) return false;
+  }
+  return angles === 0;
+}
+
+/** Skip a balanced parenthesized group from its opening '('. */
+function afterParams(text: string, open: number): number {
   let depth = 0;
-  let end = -1;
-  for (let index = 0; index < after.length; index += 1) {
-    const char = after[index];
-    if (char === '(') depth += 1;
-    else if (char === ')') {
-      depth -= 1;
-      if (depth === 0) {
-        end = index;
-        break;
-      }
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    if (text[i] === ')' && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** C/C++ callable proof, not a general C++ parser. Unknown/incomplete windows are
+ * deliberately left as references. Never accept a '{' from the next declaration. */
+function cppCallable(masked: string, at: number, name: string, lineStart: number): ClassifiedHit | undefined {
+  const fullPrefix = masked.slice(lineStart, at);
+  const currentPrefix = fullPrefix.slice(Math.max(fullPrefix.lastIndexOf(';'), fullPrefix.lastIndexOf('}'), fullPrefix.lastIndexOf('{')) + 1).trim();
+  const parts = name.split('::');
+  const ctor = parts.length >= 2 && parts.at(-2) === parts.at(-1)?.replace(/^~/u, '');
+  const prev = masked.slice(0, lineStart).trimEnd().split('\n').at(-1) ?? '';
+  if (!typePrefix(currentPrefix) && !(!fullPrefix.trim() && (ctor || typePrefix(prev)))) return;
+  // A preprocessor fork may close an entirely different parameter list.
+  let suffix = masked.slice(at + name.length).split(/\n[ \t]*#/u, 1)[0]!.trimStart();
+  if (suffix[0] !== '(') return;
+  const end = afterParams(suffix, 0);
+  if (end < 0) return;
+  suffix = suffix.slice(end).trimStart();
+  for (;;) {
+    const q = /^(?:const\b|volatile\b|override\b|final\b|&&?|\[\[[^\]]*\]\])/u.exec(suffix);
+    if (q) { suffix = suffix.slice(q[0].length).trimStart(); continue; }
+    const ex = /^noexcept\b/u.exec(suffix);
+    if (!ex) break;
+    suffix = suffix.slice(ex[0].length).trimStart();
+    if (suffix.startsWith('(')) {
+      const pos = afterParams(suffix, 0); if (pos < 0) return;
+      suffix = suffix.slice(pos).trimStart();
     }
   }
-  if (end < 0) return false;
-  return /^\s*(?:const\b|noexcept(?:\s*\([^)]*\))?|override\b|final\b|\s)*\{/.test(after.slice(end + 1));
+  if (suffix.startsWith('->')) {
+    const trailing = /^->\s*([\w:\s<>,*&]+?)\s*(?=[;{=])/u.exec(suffix);
+    if (!trailing?.[1] || !typePrefix(trailing[1])) return;
+    suffix = suffix.slice(trailing[0].length);
+  }
+  const definition = suffix.startsWith('{') || /^=\s*(?:default|delete)\s*;/u.test(suffix);
+  const declaration = suffix.startsWith(';') || /^=\s*0\s*;/u.test(suffix);
+  return definition || declaration ? { name, kind: definition ? (ctor ? 'method' : 'function') : 'declaration', usage: false } : undefined;
 }
 
 /**
@@ -300,25 +380,68 @@ function looksLikeInlineDefinition(text: string, name: string): boolean {
  * 3. 都不成立就是使用点。
  */
 export function classifyHit(hit: RipgrepHit): ClassifiedHit | null {
-  const name = identifierAt(hit.text, hit.matchText);
+  const offset = hit.start ?? hit.text.indexOf(hit.matchText);
+  if (!hit.matchText || offset < 0 || !hit.text.startsWith(hit.matchText, offset)) return null;
+  if (!/[A-Za-z_]/.test(hit.matchText)) return { name: hit.matchText, kind: 'text', usage: true };
+  const name = identifierAt(hit.text, hit.matchText, offset);
   if (name === null) return null;
   const last = name.split('::').pop() ?? name;
 
-  for (const definition of scanDefinitions(hit.text, hit.path, 4)) {
-    const defined = definition.name.split('::').pop() ?? definition.name;
-    if (defined === last) return { name: definition.name, kind: definition.kind, usage: false };
+  const at = hit.text.lastIndexOf(name, offset);
+  const cpp = isCppLivePath(hit.path);
+  const beforeRows = cpp ? (hit.before ?? []).slice(-LIVE_CONTEXT_BEFORE) : [];
+  const before = beforeRows.map(s => s.slice(0, 1024)).join('\n') + (beforeRows.length ? '\n' : '');
+  const tail = cpp ? (hit.after ?? []).slice(0, LIVE_CONTEXT_AFTER).map(s => s.slice(0, MAX_SIGNATURE_CHARS)).join('\n') : '';
+  const text = (hit.text + '\n' + tail).slice(0, MAX_SIGNATURE_CHARS);
+  const context = maskCpp(before + text);
+  const masked = context.slice(before.length).split('\n', 1)[0] ?? '';
+  if (offset >= MAX_SIGNATURE_CHARS || masked.slice(offset, offset + hit.matchText.length) !== hit.matchText
+    || (hit.path.endsWith('.py') && /^\s*#/u.test(hit.text)))
+    return { name, kind: 'text', usage: true };
+  for (const def of scanDefinitions(masked, hit.path, 4)) {
+    // The scanner deliberately accepts callable prototypes; only the context probe below
+    // may label a C/C++ callable body or declaration.
+    if (cpp && (def.kind === 'function' || def.kind === 'method')) continue;
+    if (def.name.split('::').at(-1) !== last || at !== def.column - 1) continue;
+    if (cpp && (def.kind === 'class' || def.kind === 'enum')) {
+      const tail = context.slice(before.length + at + name.length).split(/\n[ \t]*#/u, 1)[0]!;
+      const terminator = /^\s*(?:final\b\s*)?(?::(?!:)\s*[\w:,<>\s]+)?([;{])/u.exec(tail)?.[1];
+      if (!terminator) continue;
+      return { name: def.name, kind: terminator === ';' ? 'declaration' : def.kind, usage: false };
+    }
+    return { name: def.name, kind: def.kind, usage: false };
   }
-  if (looksLikeMultilineSignature(hit.text, name) || looksLikeInlineDefinition(hit.text, name)) {
-    return { name, kind: 'function', usage: false };
+  if (cpp) {
+    const evidence = cppCallable(context, at + before.length, name, before.length);
+    if (evidence) return evidence;
   }
   return { name, kind: 'usage', usage: true };
+}
+
+/** Only fingerprint lines required by a multi-line declarator, not the following body.
+ * Choosing the shortest witness lets an edit outside the signature keep the target valid. */
+function witness(hit: RipgrepHit, kind: string): FuzzyCandidate['declaratorSnapshot'] {
+  if (!isCppLivePath(hit.path) || !['function','method','class','enum','declaration'].includes(kind)) return;
+  const prev = (hit.before ?? []).slice(-LIVE_CONTEXT_BEFORE);
+  const next = (hit.after ?? []).slice(0, LIVE_CONTEXT_AFTER);
+  // Adjacent lines (notably the previous return type or an overload parameter) can
+  // supply evidence that the first line by itself lacks.
+  for (let a = 0; a <= next.length; a++) for (let b = 0; b <= prev.length; b++) {
+    const before = b ? prev.slice(-b) : [], after = next.slice(0,a);
+    if (classifyHit({...hit, before, after})?.kind !== kind) continue;
+    if (!a && !b) return;
+    return {before:b, after:a, digest:liveWitnessDigest(before, after)};
+  }
+}
+
+export function liveWitnessDigest(before: readonly string[], after: readonly string[]): string {
+  return liveLineDigest(JSON.stringify([before, after].map(rows => rows.map(s => s.slice(0,MAX_SIGNATURE_CHARS).trim()))));
 }
 
 /**
  * 累积命中、去重、排序。
  *
- * 去重键是 `path:line:name`：同一行可能既有定义又有使用（`void Foo::Bar() { Bar(1); }`），
- * 它们是两个不同的跳转目标。同一个 (path, line, name) 重复出现时**保留定义那条**。
+ * 去重键绑定根、路径、行、UTF-16 列及完整名称。同一行同名的两次调用是不同的目标。
  */
 export class LiveHitCollector {
   private readonly byKey = new Map<string, FuzzyCandidate>();
@@ -328,14 +451,11 @@ export class LiveHitCollector {
     if (this.byKey.size >= LIVE_MAX_MATCHES) return false;
     const classified = classifyHit(hit);
     if (classified === null) return false;
-    const key = `${hit.path}:${hit.line}:${classified.name}`;
+    const column = hit.text.lastIndexOf(classified.name, hit.start ?? hit.text.indexOf(hit.matchText)) + 1;
+    const key = JSON.stringify([options.rootPath ?? '', hit.path, hit.line, column, classified.name]);
     const existing = this.byKey.get(key);
     if (existing !== undefined) {
-      if (existing.usage === true && !classified.usage) {
-        existing.usage = false;
-        existing.kind = classified.kind;
-      }
-      return false;
+      if (liveTier(existing) <= liveTier(classified)) return false;
     }
     const absolute = options.rootPath === undefined
       ? hit.path
@@ -346,13 +466,15 @@ export class LiveHitCollector {
       kind: classified.kind,
       path: hit.path,
       line: hit.line,
-      column: Math.max(1, hit.text.indexOf(hit.matchText) + 1),
+      column,
+      declaratorSnapshot: witness(hit, classified.kind),
+      sourceDigest: liveLineDigest(hit.text),
       signature: hit.text.trim().slice(0, 200),
       sameFile: options.currentPath !== undefined && options.currentPath === hit.path,
       fsPath: absolute,
       usage: classified.usage,
     });
-    return true;
+    return !existing;
   }
 
   get size(): number {
@@ -372,6 +494,8 @@ export class LiveHitCollector {
  * 真实意图：先看到定义，再看到谁在调用。其余比较项（名字 / 路径 / 行号 / 输入顺序）
  * 全部确定性，保证同一批结果每次顺序一致。
  */
+function liveTier(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): number { return c.kind === 'text' ? 3 : c.usage ? 2 : c.kind === 'declaration' ? 1 : 0; }
+
 export function rankLiveCandidates(
   candidates: readonly FuzzyCandidate[],
   query: string,
@@ -381,16 +505,22 @@ export function rankLiveCandidates(
   const cap = Math.min(Math.floor(limit), LIVE_MAX_RESULTS);
   const scored = candidates.map((candidate, index) => ({
     candidate,
-    score: scoreCandidate(candidate, query) - (candidate.usage === true ? 0.5 : 0),
+    score: scoreCandidate(candidate, query),
     index,
   }));
   scored.sort((a, b) => {
+    const byKind = liveTier(a.candidate) - liveTier(b.candidate);
+    if (byKind) return byKind;
     if (a.score !== b.score) return b.score - a.score;
     const byName = a.candidate.name < b.candidate.name ? -1 : a.candidate.name > b.candidate.name ? 1 : 0;
     if (byName !== 0) return byName;
     const byPath = a.candidate.path < b.candidate.path ? -1 : a.candidate.path > b.candidate.path ? 1 : 0;
     if (byPath !== 0) return byPath;
     if (a.candidate.line !== b.candidate.line) return a.candidate.line - b.candidate.line;
+    const byColumn = (a.candidate.column ?? 1) - (b.candidate.column ?? 1);
+    if (byColumn) return byColumn;
+    const ar = a.candidate.searchRoot ?? '', br = b.candidate.searchRoot ?? '';
+    if (ar !== br) return ar < br ? -1 : 1;
     return a.index - b.index;
   });
   return scored.slice(0, cap).map((entry) => entry.candidate);

@@ -78,7 +78,10 @@ step "1/10 类型检查（npm run check）"
 npm run check || die "类型检查失败。按上面的 tsc 报错修好 src/ 或 scripts/ 后再打包；esbuild 不做类型检查，这一步不能跳。"
 
 # ---------- 2. 单元测试 ----------
-step "2/10 单元测试（npm test）"
+step "2/10 测试资源与单元测试（npm test）"
+# A clean checkout has no generated Tree-sitter runtime or grammar WASMs.
+# Build them before the tests; step 4 rebuilds after any version bump.
+npm run build || die "无法生成测试用的 Tree-sitter 资源。"
 npm test || die "单元测试未通过（或一条测试都没跑到，run-tests.mjs 会把它判为失败）。修好测试再打包。"
 
 # ---------- 3. 版本号 ----------

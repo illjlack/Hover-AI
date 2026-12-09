@@ -41,7 +41,10 @@ function makeUri(fsPath) {
 export const Uri = {
   file(fsPath) { return makeUri(fsPath); },
   joinPath(base, ...parts) { return makeUri([base.fsPath, ...parts].join('/')); },
-  parse(value) { return makeUri(value); },
+  parse(value) {
+    if (value.startsWith('file://')) return makeUri(decodeURIComponent(value.slice(7)));
+    return makeUri(value);
+  },
 };
 
 export class Range {
@@ -57,6 +60,11 @@ export class Range {
   contains() { return true; }
 }
 
+export class CancellationTokenSource {
+  constructor() { this.token = { isCancellationRequested: false }; }
+  cancel() { this.token.isCancellationRequested = true; }
+  dispose() {}
+}
 export class Selection extends Range {}
 export class Position {
   constructor(line, character) { this.line = line; this.character = character; }
@@ -124,8 +132,9 @@ export const commands = {
 
 export const window = {
   get activeTextEditor() { return host().activeEditor; },
-  async showQuickPick(items) {
+  async showQuickPick(items, _options, token) {
     host().quickPicks.push(items);
+    host().onQuickPick?.(token);
     return host().pickIndex === undefined ? undefined : items[host().pickIndex];
   },
   async showInformationMessage(message) { host().messages.push(message); return undefined; },
@@ -167,6 +176,7 @@ interface StubState {
   findFilesWait?: Promise<StubUri[]>;
   activeEditor?: { document: ReturnType<typeof fakeDocument>; selection: ReturnType<typeof fakeSelection> };
   pickIndex?: number;
+  onQuickPick?: (token: { isCancellationRequested: boolean }) => void;
   quickPicks: unknown[][];
   messages: string[];
   revealed: unknown[];
@@ -763,12 +773,12 @@ test('索引候选漂移时：选中后按符号名找回真实定义行，不�
   };
   for (const line of [1, 2, 3, 5]) {
     const selection = candidateSelection({ ...candidate, line }, document as never);
+    assert.ok(selection);
     assert.deepEqual(selection.start, { line: 4, character: 12 });
     assert.deepEqual(selection.end, { line: 4, character: 15 });
   }
   const missing = candidateSelection({ ...candidate, name: 'Missing' }, document as never);
-  assert.deepEqual(missing.start, { line: 1, character: 0 });
-  assert.deepEqual(missing.end, missing.start);
+  assert.equal(missing, undefined, '目标不存在时不应打开原行');
 });
 
 test('字段索引漂移时匹配完整标识符并保留原始列号', async () => {
@@ -778,18 +788,32 @@ test('字段索引漂移时匹配完整标识符并保留原始列号', async ()
   const candidate = { id: 'field', name: 'value', kind: 'field', path: 'mod.h', line: 1,
     column: 1, signature: 'Foo::value', fromTagIndex: true };
   const selection = candidateSelection(candidate, document as never);
+  assert.ok(selection);
   assert.deepEqual(selection.start, { line: 2, character: target.lastIndexOf('value') });
   assert.equal(selection.end.character, target.lastIndexOf('value') + 'value'.length);
 });
 
-test('语言服务选区保留实际宽度，过期的文档位置限制在末行内', async () => {
+test('语言服务别名保留实际宽度，过期位置不钳制到最后一行', async () => {
   const { candidateSelection } = await fuzzyPromise;
   const document = fakeDocument('/ws/mod.ts', 'const LongName = 0;');
   const candidate = { id: 'alias', name: 'X', kind: 'symbol', path: 'mod.ts',
-    line: 3, column: 7, endColumn: 15, signature: 'LongName' };
+    line: 1, column: 7, endColumn: 15, signature: 'const LongName = 0;', pinned: true, selectedText: 'LongName' };
   const selection = candidateSelection(candidate, document as never);
+  assert.ok(selection);
   assert.deepEqual(selection.start, { line: 0, character: 6 });
   assert.deepEqual(selection.end, { line: 0, character: 14 });
+  assert.equal(candidateSelection({ ...candidate, line: 3 }, document as never), undefined);
+});
+
+test('QuickPick 不把占据原行的同名重载当成原定义', async () => {
+  const { candidateSelection } = await fuzzyPromise;
+  const path = '/ws/render.cpp';
+  const original = 'int Render(int value) {';
+  const other = 'int Render(double value) {';
+  const candidate = { id: 'render', name: 'Render', kind: 'function', path, line: 1, column: 5, signature: original };
+  assert.equal(candidateSelection(candidate, fakeDocument(path, other) as never), undefined);
+  const moved = candidateSelection(candidate, fakeDocument(path, other + '\n' + original) as never);
+  assert.deepEqual(moved?.start, { line: 1, character: 4 });
 });
 
 test('stripStringsAndComments：字符串与行注释里的名字不算命中', async () => {
@@ -1035,9 +1059,11 @@ test('面板查询：限定名 UIAbility::OnBackground 只留该类的方法，�
 test('面板查询：gotoDefinitionForQuery 选中后跳转，并用注入的 notify 出提示（不弹信息框）', async () => {
   const { gotoDefinitionForQuery } = await fuzzyPromise;
   const doc = fakeDocument('/ws/current.cpp', cppSource(['ReadConfig']), 'ReadConfig');
-  const target = fakeDocument('/ws/src/read_config.cpp', 'void ReadConfig() {}');
   const state = resetState({
-    activeEditor: undefined, pickIndex: 0, openDocument: () => target,
+    activeEditor: undefined, pickIndex: 0, openDocument: (uri) => {
+      assert.equal((uri as StubUri).fsPath, '/ws/current.cpp');
+      return doc;
+    },
   });
   const notices: string[] = [];
   const result = await gotoDefinitionForQuery(
@@ -1081,4 +1107,76 @@ test('面板查询：空查询直接提示，不跑候选收集', async () => {
   assert.equal(result, 'cancelled');
   assert.equal(notices.length, 1);
   assert.equal(state.executeCalls.length, 0, '空查询不该触发任何 provider 调用');
+});
+
+const quietFuzzyDeps = { logger: { info() {}, warn() {}, error() {} }, statusBar: { set() {} }, notify() {} };
+
+test('stale scoped ctags entry never opens the other inline owner; a matching owner can relocate', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const { initSyntax } = await import('../../src/core/parse/treesitter.ts');
+  const syntax = await initSyntax(process.cwd());
+  const index = await makeWorkspaceIndex(['Run\t/ws/main.hpp\t2;"\tf\tline:2\tclass:Owner']);
+  try {
+    for (const valid of [false, true]) {
+      const source = ['struct Other {', '  void Run() {', '  }', '};', 'struct Owner {',
+        valid ? '  void Run() {' : '  void Stop() {', '  }', '};'].join('\n');
+      const doc = fakeDocument('/ws/main.hpp', source);
+      const state = resetState({ pickIndex: 0, openDocument: () => doc });
+      const result = await gotoDefinitionForQuery('Owner::Run', {
+        ...quietFuzzyDeps, syntax: async () => syntax, tagIndex: () => [index] as never,
+      });
+      assert.equal(result, valid ? 'picked' : 'failed');
+      const reveals = state.revealed as { options: { selection: { start: { line: number } } } }[];
+      assert.deepEqual(reveals.map(r => r.options.selection.start.line), valid ? [5] : []);
+    }
+  } finally { syntax.dispose(); index.close(); }
+});
+
+test('same basename and row from distinct SDK directories remain separate, visibly identifiable selections', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const targets = ['/sdk/v1/common.h', '/sdk/v2/common.h'];
+  const state = resetState({ pickIndex: 1,
+    symbols: { DoWork: targets.map(target => ({
+      name: 'DoWork', kind: 11, location: { uri: uriOf(target), range: { start: { line: 0, character: 5 } } },
+    })) },
+    openDocument: uri => fakeDocument((uri as StubUri).fsPath, 'void DoWork();'),
+  });
+  assert.equal(await gotoDefinitionForQuery('DoWork', quietFuzzyDeps), 'picked');
+  const items = state.quickPicks[0] as { description: string; candidate: { id: string } }[];
+  assert.equal(items.length, 2);
+  assert.ok(items[0]?.description.includes('/v1/common.h:1') && items[1]?.description.includes('/v2/common.h:1'));
+  assert.ok(items.every(item => !item.candidate.id.includes('/sdk')), 'opaque model IDs must not expose absolute paths');
+  assert.deepEqual((state.revealed as { document: { uri: StubUri } }[]).map(r => r.document.uri.fsPath), [targets[1]]);
+});
+
+test('superseded typed query cannot show a late picker, emit notices or reopen the old target', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const oldDoc = fakeDocument('/ws/old.cpp', cppSource(['OldThing']));
+  const newDoc = fakeDocument('/ws/new.cpp', cppSource(['NewThing']));
+  let resume!: (rows: StubSymbol[]) => void;
+  const state = resetState({ symbolWait: new Promise(r => { resume = r; }), pickIndex: 0,
+    openDocument: uri => (uri as StubUri).fsPath.endsWith('old.cpp') ? oldDoc : newDoc });
+  const oldSignal = new AbortController(), notices: string[] = [];
+  const deps = { ...quietFuzzyDeps, notify: (s: string) => notices.push(s) };
+  const old = gotoDefinitionForQuery('OldThing', deps, { document: oldDoc as never, signal: oldSignal.signal });
+  assert.deepEqual(state.executeCalls[0]?.args, ['OldThing']);
+  oldSignal.abort();
+  state.symbolWait = undefined;
+  assert.equal(await gotoDefinitionForQuery('NewThing', deps, { document: newDoc as never }), 'picked');
+  resume([]);
+  assert.equal(await old, 'cancelled');
+  assert.equal(state.quickPicks.length, 1);
+  assert.deepEqual((state.revealed as { document: { uri: StubUri } }[]).map(r => r.document.uri.fsPath), ['/ws/new.cpp']);
+  assert.deepEqual(notices, []);
+});
+
+test('supersession cancels an already visible native picker before accepting its target', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const controller = new AbortController();
+  const doc = fakeDocument('/ws/old.cpp', cppSource(['OldThing']));
+  const state = resetState({ pickIndex: 0, openDocument: () => doc,
+    onQuickPick: token => { assert.equal(token.isCancellationRequested, false); controller.abort(); assert.equal(token.isCancellationRequested, true); } });
+  assert.equal(await gotoDefinitionForQuery('OldThing', quietFuzzyDeps, { document: doc as never, signal: controller.signal }), 'cancelled');
+  assert.equal(state.quickPicks.length, 1);
+  assert.equal(state.revealed.length, 0);
 });

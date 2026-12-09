@@ -161,6 +161,10 @@ function makeDeps(gateway: ReturnType<typeof scriptedGateway>, overrides: Record
     logger,
     prev: { get: () => ({ l0: null, l1: null }), recordL0() {}, recordL1() {}, size: 0 },
     extract: fakeExtract(),
+    // The symbol test fixture has no real editor. Inject the same narrow capability shape;
+    // actual canonical-path checks and provider integration run in reading-context.test.ts.
+    readingTools: () => ({tools:[{name:'selection_definition',parameters:{symbol:'选区标识符'},description:'受限定义'}],
+      execute:async()=>({ok:false,text:'没有可用定义。'}),maxRounds:2}),
     ...overrides,
   };
   return { deps: base, logger };
@@ -219,7 +223,7 @@ test('followupTools=true：模型要资料 → 循环执行工具 → 每轮都�
   const gateway = scriptedGateway([
     // 越界路径：工具必然返回 `{ok:false}`，回填里带「失败」与中文原因——用例不依赖
     // 文件系统，也不依赖 vscode 桩能否读文件。
-    '{"action":"read_file","args":{"path":"/etc/passwd","start":1,"end":5}}',
+    '{"action":"selection_definition","args":{"path":"/etc/passwd","symbol":"other"}}',
     '{"action":"answer","answer":"第 12 行返回缓冲区。"}',
   ]);
   const budget = countingBudget();
@@ -235,7 +239,7 @@ test('followupTools=true：模型要资料 → 循环执行工具 → 每轮都�
   assert.equal(gateway.calls.length, 2, '一次工具调用 + 一次作答 = 2 次网关请求');
   // 首轮 user 里带协议；工具结果进入第二轮的历史。
   assert.match(gateway.calls[0]?.messages.map((m) => m.content).join('\n') ?? '', /动作名只能是/);
-  assert.match(gateway.calls[1]?.messages.map((m) => m.content).join('\n') ?? '', /动作 `read_file` 失败/);
+  assert.match(gateway.calls[1]?.messages.map((m) => m.content).join('\n') ?? '', /动作 `selection_definition` 失败/);
   // 每轮一次，且只在循环里记（入口那笔被跳过）。
   assert.deepEqual(budget.records, ['interactive', 'interactive']);
 });
@@ -310,7 +314,7 @@ test('askCodeAnalysis：传 agent 时走循环，工具轮次真实发出', asyn
 test('followupTools=true：执行器被真实调用（这里查一个越界路径，应得到失败回填而不是崩溃）', async () => {
   const { createFollowupRequester } = await adaptersPromise;
   const gateway = scriptedGateway([
-    '{"action":"read_file","args":{"path":"/etc/passwd","start":1,"end":5}}',
+    '{"action":"selection_definition","args":{"path":"/etc/passwd","symbol":"other"}}',
     '{"action":"answer","answer":"读不到外部文件，按材料作答。"}',
   ]);
   const { deps } = makeDeps(gateway, { run: runWithGateway(gateway) });
@@ -318,7 +322,7 @@ test('followupTools=true：执行器被真实调用（这里查一个越界路�
 
   assert.equal(answer, '读不到外部文件，按材料作答。');
   const second = gateway.calls[1]?.messages.map((m) => m.content).join('\n') ?? '';
-  assert.match(second, /动作 `read_file` 失败/, '越界路径必须被工具拒绝并把中文原因回填');
+  assert.match(second, /动作 `selection_definition` 失败/, '越界路径必须被工具拒绝并把中文原因回填');
 });
 
 test('askCodeAnalysis：循环中途失败时抛出的 Error 带中文原因，不是 undefined', async () => {
@@ -339,4 +343,18 @@ test('askCodeAnalysis：循环中途失败时抛出的 Error 带中文原因，�
       return true;
     },
   );
+});
+
+test('symbol follow-up does not send collected evidence after access was revoked',async()=>{
+  let allowed=true;
+  const gateway=scriptedGateway(['{"action":"selection_definition","args":{"symbol":"Consume"}}']);
+  const {deps}=makeDeps(gateway,{
+    run:runWithGateway(gateway),
+    readingTools:()=>({tools:[{name:'selection_definition',description:'definition',parameters:{symbol:'name'}}],
+      assertCurrent(){if(!allowed)throw Error('lookup revoked');},
+      execute:async()=>{allowed=false;return {ok:true,text:'DO_NOT_SEND'};},maxRounds:2}),
+  });
+  const {createFollowupRequester}=await adaptersPromise;
+  await assert.rejects(createFollowupRequester(deps as never)(makeSymbol(),'它返回什么？',[],new AbortController().signal));
+  assert.equal(gateway.calls.length,1);assert.doesNotMatch(JSON.stringify(gateway.calls),/DO_NOT_SEND/);
 });

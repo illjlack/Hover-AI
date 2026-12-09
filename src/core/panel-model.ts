@@ -262,7 +262,7 @@ export type CallSectionState =
  * 小图在面板上的三种形态。
  *
  * `graph` 里的节点 id 与 `CallSite.id` 无关（那是调用点，这是符号位置），所以点节点
- * 走的是另一条消息 `jump-to-graph-node`，由控制器把 `path:line` 翻成真位置。
+ * 与调用列表一样用宿主签发的调用位置 ID；显示路径不用于重建 URI。
  */
 export type CallGraphState =
   | { kind: 'loading' }
@@ -292,6 +292,11 @@ export interface PanelState {
   codeAnalysis?: PanelCodeAnalysis;
   incomingCalls?: CallSectionState;
   outgoingCalls?: CallSectionState;
+  relatedRanking?: {
+    status: 'running' | 'ready' | 'fallback';
+    links?: readonly { id: string; label: string; reason: string }[];
+    note?: string;
+  };
   /**
    * 调用关系的小图（`core/project/graph.ts`）。只在**有证据的边**存在时出现——
    * `null` / 缺省即「这张图不值得画」，webview 不显示图区。
@@ -697,7 +702,7 @@ export type PanelInboundMessage =
   | { type: 'configure-connection' }
   | { type: 'save-note'; anchorKey: string; text: string; id?: string }
   | { type: 'delete-note'; anchorKey: string; id: string }
-  | { type: 'find-related-definition' }
+  | { type: 'find-related-definition' | 'rank-related-definition' }
   /**
    * 面板常驻输入框：按用户**手输的查询**查找定义并跳转。
    *
@@ -717,28 +722,16 @@ export type PanelInboundMessage =
    * 其余口径与 `find-definition` 一致（去首尾空白、按 `MAX_QUERY_CHARS` 截断）。
    */
   | { type: 'find-proposals'; query: string }
-  /**
-   * 点了候选列表里的一条：打开该文件并定位。
-   *
-   * `path` 是相对工作区根的 POSIX 路径，与 `jump-to-graph-node` 同一套校验——
-   * 不信任 webview 给的字符串直接拼 `Uri`。
-   */
-  | { type: 'open-proposal'; path: string; line: number }
+  | { type: 'filter-proposals' | 'restore-proposals'; query: string }
+  | { type: 'filter-related' | 'restore-related' }
+  /** 只接受宿主签发的候选 ID；显示用的路径与行号不参与跳转。 */
+  | { type: 'open-proposal'; targetId: string }
   | { type: 'ready' }
   | { type: 'ask'; question: string }
   | { type: 'retry'; layer: PanelLayer }
   | { type: 'locate' }
   | { type: 'refresh-calls' }
   | { type: 'jump-to-call'; id: string }
-  /**
-   * 点了小图上的节点：`path` 是相对工作区根的路径，`line` 是 1-based 行号。
-   *
-   * 为什么不复用 `jump-to-call`：那里传的是扩展侧发出去时才知道的 site id，
-   * 而小图的节点来自 `ReadingGraph`（已翻译成相对路径），webview 手上没有 id，
-   * 只有它正在显示的那份位置。让 webview 把位置原样传回来，扩展侧再校验路径
-   * 是否真在工作区里——不信任 webview 给的字符串直接拼 `Uri`。
-   */
-  | { type: 'jump-to-graph-node'; path: string; line: number }
   | { type: 'copy' }
   | { type: 'clear-chat' }
   | { type: 'close-code-analysis' }
@@ -777,6 +770,9 @@ export type PanelOutboundMessage =
     query: string;
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
+    filter?: 'running' | 'applied';
+    filterNote?: string;
+    filterReasons?: Readonly<Record<string, string>>;
   }
   | { type: 'error'; message: string };
 
@@ -784,10 +780,14 @@ export type PanelOutboundMessage =
  * 候选项在协议里的形状。
  *
  * 与 `core/fuzzy.ts` 的 `FuzzyCandidate` 的区别：这里**不带** `fsPath`，只给相对
- * 工作区根的 `path`。webview 不需要绝对路径（点了要回传 `open-proposal`），少传
+ * 工作区根的 `path`。webview 点击时只回传候选 ID，少传
  * 一份宿主路径信息也少一个信任面。`column` 带上是因为标签页定位比只给行号准。
  */
 export interface ProposalItem {
+  /** Session-local opaque root identity; never an absolute path. */
+  scopeId?: string;
+  /** 只在签发此结果的面板与查询中有效。 */
+  targetId: string;
   /** 符号的完整名字（含 `::` 限定）。 */
   name: string;
   /** 相对工作区根的 POSIX 路径。 */
@@ -836,22 +836,6 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 /**
- * 小图节点回传的路径：只接受**工作区内的相对路径**。
- *
- * 拒绝绝对路径、反斜杠、盘符/协议里的冒号与 `..` 段——这几类拼进
- * `vscode.Uri.joinPath` 就能指到工作区之外。webview 是不可信输入，校验放在这里，
- * 与 `workspaceDocumentUri` 对命令链接的口径一致。
- */
-function graphNodePath(value: unknown): string | null {
-  const path = nonEmptyString(value);
-  if (path === null) return null;
-  if (path.startsWith('/') || /[\\:]/.test(path)) return null;
-  const segments = path.split('/');
-  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
-  return path;
-}
-
-/**
  * 解析来自 webview 的消息。非法消息返回 null（**不抛错**，webview 是不可信输入）。
  *
  * 来源与依据：
@@ -889,8 +873,11 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'toggle-pin':
     case 'configure-connection':
     case 'find-related-definition':
+    case 'rank-related-definition':
     case 'locate':
     case 'refresh-calls':
+    case 'filter-related':
+    case 'restore-related':
     case 'copy':
     case 'clear-chat':
     case 'close-code-analysis':
@@ -918,12 +905,15 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       return { type: 'find-proposals', query: normalizeQuery(value) };
     }
 
+    case 'filter-proposals':
+    case 'restore-proposals': {
+      const query = nonEmptyString(raw['query']);
+      return query === null ? null : { type, query: normalizeQuery(query) };
+    }
+
     case 'open-proposal': {
-      // 与 `jump-to-graph-node` 同一套路径校验：相对路径、不含 `..`、不含盘符。
-      const path = graphNodePath(raw['path']);
-      const line = raw['line'];
-      if (path === null || typeof line !== 'number' || !Number.isInteger(line) || line <= 0) return null;
-      return { type: 'open-proposal', path, line };
+      const targetId = nonEmptyString(raw['targetId']);
+      return targetId === null || targetId.length > 128 ? null : { type: 'open-proposal', targetId };
     }
 
     case 'retry': {
@@ -939,12 +929,6 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'jump-to-call': {
       const id = nonEmptyString(raw['id']);
       return id === null ? null : { type, id };
-    }
-    case 'jump-to-graph-node': {
-      const path = graphNodePath(raw['path']);
-      const line = raw['line'];
-      if (path === null || typeof line !== 'number' || !Number.isInteger(line) || line <= 0) return null;
-      return { type, path, line };
     }
     case 'jump-to-selection-line': {
       const line = raw['line'];

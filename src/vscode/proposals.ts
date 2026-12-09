@@ -30,8 +30,8 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 
 import {
-  LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs,
+  LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
+  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, liveLineDigest, liveWitnessDigest, rankLiveCandidates,
 } from '../core/live-search.ts';
 import { normalizeQuery } from '../core/fuzzy.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
@@ -43,12 +43,15 @@ import { workspaceFolderForUri, workspaceRelativePath } from './fuzzy.ts';
 
 /** 一次搜索的范围：cwd 是 ripgrep 的工作目录，`localTarget` 是第一阶段的子目录。 */
 export interface ProposalScope {
+  /** Keep scheme, authority and root identity for exact navigation. */
+  rootUri: vscode.Uri;
   /** 绝对路径，作为 ripgrep 的 cwd。 */
   cwd: string;
   /** 第一阶段目标（当前文件所在目录，相对 cwd）；没有子目录时为 `.`。 */
   localTarget: string;
   /** 当前文件相对 cwd 的 POSIX 路径。 */
   currentPath?: string;
+  otherRoots?: readonly vscode.Uri[];
 }
 
 /**
@@ -56,44 +59,127 @@ export interface ProposalScope {
  *
  * 1. 有活动文档且落在某个工作区根下 → 用那个根，第一阶段限定在文件所在目录；
  * 2. 有活动文档但在工作区外 → 用文件所在目录，只做邻近搜索（`localTarget = '.'`）；
- * 3. 没有活动文档 → 用第一个工作区根，全仓搜索。
+ * 3. 没有活动文档 → 用第一个工作区根作为第一阶段起点。
+ * 完整名称的第二阶段也搜索同一宿主的其它根，不跨 URI scheme / authority。
  *
  * 一个都算不出来（没开工作区、也没开文件）返回 `null`，调用方提示用户先打开工作区。
  */
 export function proposalScopeOf(document: vscode.TextDocument | undefined): ProposalScope | null {
-  if (document !== undefined) {
+  const siblings = (root: vscode.Uri) => (vscode.workspace.workspaceFolders ?? []).map(f => f.uri)
+    .filter(u => u.scheme === root.scheme && u.authority === root.authority && u.toString() !== root.toString());
+  if (document && ['file', 'vscode-remote'].includes(document.uri.scheme)) {
     const folder = workspaceFolderForUri(document.uri);
     if (folder !== undefined) {
       const cwd = folder.uri.fsPath;
       const relative = workspaceRelativePath(document.uri);
       const directory = path.posix.dirname(relative);
       return {
-        cwd,
+        cwd, rootUri: folder.uri, otherRoots: siblings(folder.uri),
         localTarget: directory === '.' || directory === '' ? '.' : directory,
         currentPath: relative,
       };
     }
     const directory = path.dirname(document.uri.fsPath);
     if (directory !== '' && directory !== document.uri.fsPath) {
-      return { cwd: directory, localTarget: '.', currentPath: path.basename(document.uri.fsPath) };
+      return { cwd: directory, rootUri: vscode.Uri.joinPath(document.uri, '..'), localTarget: '.', currentPath: path.basename(document.uri.fsPath) };
     }
   }
-  const folder = vscode.workspace.workspaceFolders?.[0];
+  const folder = vscode.workspace.workspaceFolders?.find(f => ['file', 'vscode-remote'].includes(f.uri.scheme));
   if (folder === undefined) return null;
-  return { cwd: folder.uri.fsPath, localTarget: '.', currentPath: undefined };
+  return { rootUri: folder.uri, otherRoots: siblings(folder.uri), cwd: folder.uri.fsPath, localTarget: '.', currentPath: undefined };
 }
 
-/** 候选 → 协议项。丢掉 `fsPath`（webview 不需要，也少一个信任面）。 */
-export function toProposalItems(candidates: readonly FuzzyCandidate[]): ProposalItem[] {
-  return candidates.map((candidate) => ({
-    name: candidate.name,
-    path: candidate.path,
-    line: candidate.line,
-    ...(candidate.column === undefined ? {} : { column: candidate.column }),
-    signature: candidate.signature,
-    kind: candidate.kind,
-    usage: candidate.usage === true,
-  }));
+/** Only rows actually shown by this panel may be opened. Never resolve a webview-supplied path. */
+export class ProposalTargets {
+  private epoch = 0;
+  private targets = new Map<string, { uri: vscode.Uri; candidate: FuzzyCandidate }>();
+
+  begin(scope: ProposalScope | null) {
+    const epoch = ++this.epoch;
+    this.targets.clear();
+    const ids = new Map<string, string>();
+    const roots = scope ? [scope.rootUri, ...(scope.otherRoots ?? [])] : [];
+    const scopeIds = new Map(roots.map((u,i) => [u.toString(), `s${epoch}-${i+1}`]));
+    const rootLabels = new Map(roots.map((u,i) => {
+      const basename = path.basename(u.fsPath);
+      const collision = roots.some((v,j) => i !== j && path.basename(v.fsPath) === basename);
+      return [u.toString(), collision ? `${basename} [${i+1}]` : basename];
+    }));
+    return {
+      bind: (candidates: readonly FuzzyCandidate[]): ProposalItem[] => {
+        if (!scope || epoch !== this.epoch) return [];
+        const visible = new Map<string, { uri: vscode.Uri; candidate: FuzzyCandidate }>();
+        const items: ProposalItem[] = [];
+        for (const candidate of candidates) {
+          const parts = candidate.path.split('/');
+          if (path.win32.isAbsolute(candidate.path) || parts.some(part => !part || part === '..' || part === '.')) continue;
+          const root = candidate.searchRoot ? roots.find(u => u.toString() === candidate.searchRoot) : scope.rootUri;
+          if (!root) continue;
+          const uri = vscode.Uri.joinPath(root, ...parts);
+          const identity = JSON.stringify([candidate.id, uri.toString(), candidate.line, candidate.column,
+            candidate.name, candidate.kind, candidate.sourceDigest, candidate.declaratorSnapshot]);
+          let targetId = ids.get(identity);
+          if (!targetId) { targetId = `p${epoch}-${ids.size + 1}`; ids.set(identity, targetId); }
+          visible.set(targetId, { uri, candidate });
+          const { name, path: displayPath, line, column, signature, kind, usage } = candidate;
+          const label = candidate.searchRoot && (scope.otherRoots?.length ?? 0) > 0 ? `${rootLabels.get(root.toString())}/${displayPath}` : displayPath;
+          const rootKey = root.toString();
+          items.push({ targetId, scopeId: scopeIds.get(rootKey), name, path: label, line, column, signature, kind, usage: usage === true });
+        }
+        this.targets = visible;
+        return items;
+      },
+      clear: () => {
+        if (epoch === this.epoch) { ++this.epoch; this.targets.clear(); }
+      },
+    };
+  }
+
+  async open(targetId: string): Promise<void> {
+    const entry = this.targets.get(targetId);
+    if (!entry) throw new Error('候选已更新，请从当前列表重新选择。');
+    const document = await vscode.workspace.openTextDocument(entry.uri);
+    const current = this.targets.get(targetId);
+    if (!current || current.candidate.id !== entry.candidate.id || current.uri.toString() !== entry.uri.toString() ||
+      current.candidate.sourceDigest !== entry.candidate.sourceDigest ||
+      current.candidate.declaratorSnapshot?.digest !== entry.candidate.declaratorSnapshot?.digest) throw new Error('候选已更新，请重新选择。');
+    const { line, column, name, sourceDigest, usage } = entry.candidate;
+    const originalRow = line - 1;
+    const locate = (row: number): vscode.Range | undefined => {
+      if (!sourceDigest || row < 0 || row >= document.lineCount) return;
+      const text = document.lineAt(row).text;
+      if (liveLineDigest(text) !== sourceDigest) return;
+      const start = (column ?? 1) - 1;
+      // If only indentation changed, a unique occurrence is still safe.
+      const at = text.startsWith(name, start) ? start : (text.indexOf(name) === text.lastIndexOf(name) ? text.indexOf(name) : -1);
+      if (at < 0) return;
+      const { path, kind } = entry.candidate;
+      if (isCppLivePath(path) && ['function', 'method', 'class', 'enum', 'declaration'].includes(kind)) {
+        const before = [], after = [];
+        for (let i = Math.max(0, row - LIVE_CONTEXT_BEFORE); i < row; i++) before.push(document.lineAt(i).text);
+        for (let i = row + 1; i < Math.min(document.lineCount, row + 1 + LIVE_CONTEXT_AFTER); i++) after.push(document.lineAt(i).text);
+        const witness = entry.candidate.declaratorSnapshot;
+        if (witness && (before.length < witness.before || after.length < witness.after ||
+          liveWitnessDigest(witness.before ? before.slice(-witness.before) : [], after.slice(0,witness.after)) !== witness.digest)) return;
+        if (classifyHit({ path, line: row + 1, text, matchText: name, start: at, before, after })?.kind !== kind) return;
+      }
+      return new vscode.Range(row, at, row, at + name.length);
+    };
+    let range = locate(originalRow);
+    // Never substitute a nearby call-site for a removed definition. Only follow a unique
+    // identical definition signature; repeated usages are never relocated by proximity.
+    if (!range && !usage) {
+      const nearby: vscode.Range[] = [];
+      for (let row = Math.max(0, originalRow - 80); row < Math.min(document.lineCount, originalRow + 81); row++) {
+        const hit = locate(row);
+        if (hit) nearby.push(hit);
+      }
+      if (nearby.length === 1) range = nearby[0];
+    }
+    if (!range) throw new Error('源码已变化，无法确认原位置。请重新搜索。');
+    const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
+    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+  }
 }
 
 /** 一条搜索的生命周期句柄：给调用方 abort，并判断结果是否已过期。 */
@@ -124,6 +210,7 @@ export function searchProposals(
   rawQuery: string,
   options: {
     scope: ProposalScope | null;
+    targets: ProposalTargets;
     emit: ProposalEmit;
     logger: Pick<Logger, 'warn'>;
     /** 预算覆盖，仅测试用。 */
@@ -132,17 +219,19 @@ export function searchProposals(
 ): ProposalSearch {
   const query = normalizeQuery(rawQuery);
   const controller = new AbortController();
+  const bound = options.targets.begin(options.scope);
+  const abort = () => { controller.abort(); bound.clear(); };
 
   if (query === '') {
     options.emit({ query: '', status: 'ready', items: [] });
-    return { abort: () => controller.abort(), done: Promise.resolve() };
+    return { abort, done: Promise.resolve() };
   }
   const scope = options.scope;
   if (scope === null) {
     // 算不出搜索根 = 没打开工作区、也没打开文件。这与「ripgrep 起不来」是两件事，
     // 面板上的文案也不同（见 `renderProposals` 的 `no-scope` 分支），所以单独报。
     options.emit({ query, status: 'no-scope', items: [] });
-    return { abort: () => controller.abort(), done: Promise.resolve() };
+    return { abort, done: Promise.resolve() };
   }
 
   const binary = findRipgrep();
@@ -150,16 +239,19 @@ export function searchProposals(
   const phase2Budget = options.budgets?.phase2 ?? LIVE_PHASE2_BUDGET_MS;
   const signal = controller.signal;
 
-  const run = (target: string, budgetMs: number): Promise<LiveSearchResult> => runLiveSearch(
+  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri): Promise<LiveSearchResult> => {
+    const result = await runLiveSearch(
     binary,
-    buildLiveSearchArgs(query, target),
-    { query, cwd: scope.cwd, target, budgetMs, currentPath: scope.currentPath, signal },
+    buildLiveSearchArgs(query, target, perFile),
+    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal },
     options.logger,
-  );
+    );
+    return {...result, candidates: result.candidates.map(c => ({...c, searchRoot: root.toString(), id: JSON.stringify([root.toString(),c.id])}))};
+  };
 
   const emitIfLive = (status: ProposalStatus, candidates: readonly FuzzyCandidate[]): void => {
     if (signal.aborted) return;
-    options.emit({ query, status, items: toProposalItems(candidates.slice(0, LIVE_MAX_RESULTS)) });
+    options.emit({ query, status, items: bound.bind(candidates.slice(0, LIVE_MAX_RESULTS)) });
   };
 
   const done = (async (): Promise<void> => {
@@ -177,20 +269,31 @@ export function searchProposals(
     const localOnly = query.length < LIVE_MIN_WORKSPACE_CHARS;
     // 第一阶段的结果先给出去：邻近目录常常几十毫秒就够。
     emitIfLive('ready', phase1.candidates);
-    if (localOnly || phase1.candidates.length >= LIVE_ENOUGH_TOTAL) return;
-
-    const phase2 = await run('.', phase2Budget);
+    const definitions = phase1.candidates.filter(c => !c.usage && c.kind !== 'declaration').length;
+    // rg's per-file max can hide a definition after six calls, even at the workspace root.
+    const counts = new Map<string, number>();
+    for (const c of phase1.candidates) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
+    const saturated = [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
+    if (localOnly) return;
+    const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
+    const roots = [...(expand ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
+    if (!roots.length) return;
+    const deadline = Date.now() + phase2Budget;
+    const merged = new Map(phase1.candidates.map(c => [c.id,c]));
+    // One shared time budget and at most two rg processes, even with many workspace roots.
+    let cursor = 0;
+    const scan = async () => {
+      while (!signal.aborted && cursor < roots.length) {
+        const root = roots[cursor++]!, remaining = deadline - Date.now();
+        if (remaining <= 0) return;
+        const batch = await run('.', Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length))), LIVE_PER_FILE_MATCHES * 8, root);
+        if (batch.failed) { options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length}); continue; }
+        for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
+      }
+    };
+    await Promise.all([scan(),scan()]);
     if (signal.aborted) return;
-    if (phase2.failed) {
-      // 第二阶段失败但第一阶段有结果：保留已显示的列表，只是不再扩展。
-      options.logger.warn('panel.proposals.phase2-failed', { queryChars: query.length });
-      return;
-    }
-    // 第二阶段是超集，但仍合并第一阶段：预算截断时第一阶段可能有它没有的条目。
-    const merged = new Map<string, FuzzyCandidate>();
-    for (const candidate of phase1.candidates) merged.set(candidate.id, candidate);
-    for (const candidate of phase2.candidates) merged.set(candidate.id, candidate);
-    emitIfLive('ready', [...merged.values()]);
+    emitIfLive('ready', rankLiveCandidates([...merged.values()], query));
   })().catch((err: unknown) => {
     options.logger.warn('panel.proposals.failed', {
       error: err instanceof Error ? err.message : 'unknown',
@@ -198,32 +301,5 @@ export function searchProposals(
     emitIfLive('failed', []);
   });
 
-  return { abort: () => controller.abort(), done };
-}
-
-/**
- * 打开候选位置。与面板里「跳图节点」同一口径：相对路径拼到工作区根下。
- *
- * 多根工作区里用**第一个命中该路径的根**：候选的 `path` 是相对它自己那个根的，
- * 而 webview 只回传了路径。逐个根探测比「只支持单根」宽容，也不会跳到错的根上
- * （文件不存在时 `openTextDocument` 会抛，我们据此试下一个根）。
- */
-export async function openProposal(path: string, line: number): Promise<void> {
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  if (folders.length === 0) throw new Error('没有打开的工作区');
-  let lastError: unknown;
-  for (const folder of folders) {
-    try {
-      const uri = vscode.Uri.joinPath(folder.uri, ...path.split('/'));
-      const document = await vscode.workspace.openTextDocument(uri);
-      const lineIndex = Math.max(0, Math.min(line - 1, document.lineCount - 1));
-      const range = document.lineAt(lineIndex).range;
-      const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
-      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-      return;
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error('打开候选位置失败');
+  return { abort, done };
 }

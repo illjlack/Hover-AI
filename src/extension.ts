@@ -14,7 +14,6 @@ import { defaultConfigPath, readConfigFileToken } from './core/credentials.ts';
 import { ensureConnectionFile } from './core/connection-file.ts';
 import { FileConnection } from './vscode/file-connection.ts';
 import { explainCallUsages } from './core/call-usage.ts';
-import type { CallUsageInput } from './core/call-usage.ts';
 import { buildDiagnoseReport } from './core/diagnose.ts';
 import type { DiagnoseInput } from './core/diagnose.ts';
 import { LlmClient, listModels, verifyOpenAiConnection } from './core/llm/client.ts';
@@ -37,8 +36,9 @@ import { registerCommands } from './vscode/commands.ts';
 import { captureSelectionAnalysis, codeSelectionKey, historySource, isCpp, isDiffEditor } from './vscode/code-analysis.ts';
 import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
 import { readSelectionHistory } from './vscode/selection-history.ts';
-import { crossFileSelectionDefinitions, findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition } from './vscode/call-hierarchy.ts';
-import { createAgentTools } from './vscode/agent-tools.ts';
+import { findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition, selectionNavigationTargets } from './vscode/call-hierarchy.ts';
+import { createReadingTools, hasSensitiveReadingMaterial, readCallUsageContext } from './vscode/reading-tools.ts';
+import { filterSearchProposals } from './core/search-filter.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
 import { gotoDefinitionForQuery, gotoFuzzy, workspaceFolderForUri } from './vscode/fuzzy.ts';
@@ -51,12 +51,12 @@ import { EMPTY_TRAIL, pushTrail, trailForPrompt } from './core/project/trail.ts'
 import { CONNECTION_STATE_KEY, OPENAI_MODEL_STATE_KEY, OPENAI_SECRET_KEY, projectProfileOf, readOpenAiModel, readVscodeConfig } from './vscode/config.ts';
 import type { ConnectionProvider, HoverAiConfigSnapshot, OpenAiModelSelection } from './vscode/config.ts';
 import {
-  createChannelLogger, createExtensionTokenReader, createPanelExplainer, createSecretTokenReader,
+  createChannelLogger, createExtensionTokenReader, createPanelExplainer, createSecretTokenReader, documentRevisionOf,
   hoverCachedToLayerState, panelExplanationKey, projectProfileFor, resolveDocumentText, symbolRefOf, workspaceDocumentUri, workspaceRootOf,
 } from './vscode/adapters.ts';
 import { openPersistCache } from './vscode/persist-cache.ts';
 import type { PersistLookup } from './vscode/persist-cache.ts';
-import { openProposal, proposalScopeOf, searchProposals } from './vscode/proposals.ts';
+import { ProposalTargets, proposalScopeOf, searchProposals } from './vscode/proposals.ts';
 import { PanelController, PANEL_VIEW_TYPE } from './vscode/panel.ts';
 import type { PanelDeps } from './vscode/panel.ts';
 import { createStatusBar } from './vscode/statusbar.ts';
@@ -320,6 +320,67 @@ interface PanelDepsCtx {
   fuzzyDepsForNotify: (notify: (message: string) => void) => FuzzyDeps;
 }
 
+async function openReadingDefinition(
+  document: vscode.TextDocument,
+  range: vscode.Range,
+  syntax: () => Promise<SyntaxHandle | null>,
+  signal: AbortSignal,
+  unchanged: () => boolean,
+  logger: Logger,
+  rank?: PanelDeps['filterProposals'],
+): Promise<void> {
+  if (!unchanged()) throw new Error('源码已变更，请重新选择要跳转的代码。');
+  const deadline = AbortSignal.timeout(3500);
+  let matches: Awaited<ReturnType<typeof selectionNavigationTargets>>;
+  try {
+    matches = await selectionNavigationTargets(document, range, syntax, AbortSignal.any([signal, deadline]));
+  } catch (err) {
+    if (signal.aborted) return;
+    if (deadline.aborted) throw new Error('查找相关定义超时；可刷新索引后重试，或在输入框按名搜索。');
+    throw err;
+  }
+  if (signal.aborted) return;
+  if (!unchanged()) throw new Error('源码已变更，请重新选择代码。');
+  const available = matches.filter(({ document: target, version }) => target.version === version && !target.isClosed);
+  if (available.length === 0) throw new Error('没找到可确认的定义。可选中函数名或标识符重试，或在下方按名字搜索。');
+  const only = !rank && available.length === 1 && available[0]?.source === 'provider' ? available[0] : undefined;
+  let choices = (only ? [] : available).map((target, index) => ({
+    label: target.name,
+    description: `${vscode.workspace.asRelativePath(target.document.uri, true)}:${target.range.start.line + 1}:${target.range.start.character + 1}`,
+    detail: target.source === 'local' ? '当前文件候选，未由语言服务确认' : '语言服务定义',
+    id: 'd' + index, target,
+  }));
+  let hint = '确认要打开的定义';
+  if (rank) {
+    const rows = choices.map(({ id, target }) => ({ targetId: id, name: target.name, kind: target.source === 'local' ? 'candidate' : 'definition',
+      path: target.document.uri.path.split('/').at(-1) || '', line: target.range.start.line + 1,
+      column: target.range.start.character + 1, signature: '', usage: false }));
+    try {
+      const ranked = await rank('选区中的相关定义', rows, signal);
+      if (ranked.status === 'filtered' && ranked.items.length) {
+        const byId = new Map(choices.map(choice => [choice.id, choice]));
+        const ordered = [...new Set(ranked.items.map(row => byId.get(row.targetId)).filter(choice => choice !== undefined))];
+        const picked = new Set(ordered);
+        choices = [...ordered, ...choices.filter(choice => !picked.has(choice))].map(choice => ({
+          ...choice, detail: choice.detail + ' · ' + (picked.has(choice)
+            ? ranked.reasons?.[choice.id] ?? 'AI 推荐（未附理由）' : '本地候选 · 未获 AI 推荐'),
+        }));
+      } else hint = ranked.status === 'filtered' ? 'AI 未推荐候选；按本地顺序显示' : 'AI 排序不可用；按本地顺序显示';
+    } catch { hint = 'AI 排序不可用；按本地顺序显示'; }
+    if (signal.aborted || !unchanged() || available.some(t => t.document.isClosed || t.document.version !== t.version)) return;
+  }
+  const choice = only ?? (await vscode.window.showQuickPick(choices, {
+    title: 'Hover AI · 选区中的相关定义', placeHolder: hint,
+  }))?.target;
+  if (choice === undefined || signal.aborted) return;
+  if (!unchanged() || choice.document.isClosed || choice.document.version !== choice.version) {
+    throw new Error('相关源码已变更，请重新选择代码。');
+  }
+  const editor = await vscode.window.showTextDocument(choice.document, { preview: false, selection: choice.range });
+  if (!signal.aborted) editor.revealRange(choice.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  logger.info('panel.relatedDefinitions.goto', { line: choice.range.start.line + 1, source: choice.source });
+}
+
 /** 由 `relPath` 定位符号所在文档的 URI：先找已打开文档，再按工作区文件夹拼绝对路径。 */
 /**
  * 注册面板 provider（`registerWebviewViewProvider`）。
@@ -373,21 +434,41 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
   });
 
   const syntax = () => profileSyntaxOf(stateRef, deps.extensionPath, deps.logger);
+  const proposalTargets = new ProposalTargets();
   // 所有讲解、定位与笔记操作共用同一控制器。
   const panelDeps: PanelDeps = {
     notes: deps.notes,
     notesChanged: deps.notesChanged,
     onUnpin: deps.onUnpin,
     configureConnection: async () => { await vscode.commands.executeCommand('hoverAi.configureConnection'); },
-    findDefinition: async () => { await vscode.commands.executeCommand('hoverAi.gotoFuzzy'); },
+    findDefinition: async (symbol, signal, rank) => {
+      const uri = workspaceDocumentUri(symbol);
+      if (uri === undefined) throw new Error('无法确认原文件，请重新选择代码。');
+      const document = await vscode.workspace.openTextDocument(uri);
+      if (signal.aborted) return;
+      const version = document.version;
+      const row = symbol.line - 1;
+      if (row < 0 || row >= document.lineCount
+        || (symbol.documentRevision !== undefined && documentRevisionOf(document) !== symbol.documentRevision)
+        || (symbol.documentRevision === undefined && symbol.documentVersion !== undefined && version !== symbol.documentVersion)) {
+        throw new Error('源码已变更，请重新选择代码。');
+      }
+      const line = document.lineAt(row).text;
+      const hits = [...line.matchAll(/(?:[\p{ID_Start}_$][\p{ID_Continue}$]*::)*~?[\p{ID_Start}_$][\p{ID_Continue}$]*/gu)]
+        .filter(hit => hit[0] === symbol.name || hit[0]?.split('::').at(-1) === symbol.name);
+      const match = hits.find(hit => hit.index === symbol.character) ?? (hits.length === 1 ? hits[0] : undefined);
+      if (!match) throw new Error('无法确认原符号的位置，请重新选择代码。');
+      const range = new vscode.Range(row, match.index, row, match.index + match[0].length);
+      await openReadingDefinition(document, range, syntax, signal, () => !document.isClosed && document.version === version, deps.logger, rank);
+    },
     // 面板常驻输入框：查询由用户手输，不读光标/选区。提示收进面板自己的错误条
     // （`notify` → webview 的 `error` 消息），不额外弹系统 toast——阅读时被打断的
     // 代价比命令面板里点一次还大。活动文档仍参与候选扫描（用户正看的文件优先）。
-    findDefinitionInPanel: async (query: string): Promise<void> => {
+    findDefinitionInPanel: async (query: string, signal: AbortSignal): Promise<void> => {
       await gotoDefinitionForQuery(
         query,
         deps.fuzzyDepsForNotify((message) => panel.notifyError(message)),
-        { document: vscode.window.activeTextEditor?.document, started: Date.now() },
+        { document: vscode.window.activeTextEditor?.document, started: Date.now(), signal },
       );
     },
     // 相关跳转输入框：边输入边搜。每次新查询先 abort 上一次（子进程不能堆），
@@ -398,13 +479,32 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
       const logger = deps.fuzzyDepsForNotify((message) => panel.notifyError(message)).logger;
       const search = searchProposals(query, {
         scope: proposalScopeOf(vscode.window.activeTextEditor?.document),
+        targets: proposalTargets,
         logger,
         emit: (payload) => panel.postProposals(payload),
       });
       return { abort: search.abort };
     },
-    openProposal: async (path: string, line: number): Promise<void> => {
-      await openProposal(path, line);
+    openProposal: (id: string) => proposalTargets.open(id),
+    filterProposals: async (query, items, signal) => {
+      if (!vscode.workspace.isTrusted) throw new Error('工作区未受信任，已保留本地结果。');
+      const snapshot = stateRef.config;
+      if (!snapshot.enabled) return { status: 'fallback', items: [...items] };
+      const token = await deps.getToken(snapshot);
+      if (signal.aborted) return { status: 'cancelled', items: [...items] };
+      if (!token) throw new Error('未配置 AI 连接，已保留本地结果。');
+      const budget = stateRef.budget.guard;
+      const verdict = budget.check('interactive');
+      if (!verdict.allowed) throw new Error('AI 调用额度已用完，已保留本地结果。');
+      const client = deps.createClient(snapshot, token);
+      const result = await filterSearchProposals(query, items, async (options) => {
+        signal.throwIfAborted();
+        if (stateRef.config !== snapshot || !vscode.workspace.isTrusted) throw new Error('搜索设置已变化。');
+        budget.record('interactive');
+        return client.complete(options);
+      }, { signal, timeoutMs: 7500 });
+      if (stateRef.config !== snapshot || !vscode.workspace.isTrusted) return { status: 'fallback', items: [...items] };
+      return result;
     },
     findCalls: (symbol, signal) => findCallRelationships(symbol, syntax, signal),
     revealCall: (location, signal) => revealCallLocation(location, syntax, signal),
@@ -801,6 +901,7 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
     logger,
     statusBar,
     budget: stateRef.budget.guard,
+    syntax: () => profileSyntaxOf(stateRef, context.extensionPath, logger),
     // 没有活动文档时（面板里手输查询而编辑器空着），`workspaceFolderForUri` 拿不到
     // 根。这里退到第一个工作区文件夹：tags 索引按根缓存，用错根只是少一个来源，
     // 比「一个索引都不查」更贴近用户预期（大仓里 tags 往往是最全的名字来源）。
@@ -1080,46 +1181,37 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
     captured: CapturedCodeAnalysis,
     preserveFocus = false,
     history?: NonNullable<ReturnType<typeof historySource>>,
+    explicitRelations = false,
   ): Promise<void> => {
     let input: CodeAnalysisInput = captured.input;
+    const sourceLabel = input.subtitle.replace(/:\d+(?:–\d+)?$/, '');
+    const rejectSensitive = (text: string) => {
+      if (hasSensitiveReadingMaterial(sourceLabel, text)) throw new Error('为保护隐私，含敏感文件名或疑似凭据的代码不会发送给 AI。');
+    };
     const allowLiveContext = history === undefined && captured.uri.scheme !== 'git' && !isDiffEditor();
-    let functionPosition: vscode.Position | undefined;
-    let definitions: Awaited<ReturnType<typeof crossFileSelectionDefinitions>> = [];
+    const extraContextEnabled = () => allowLiveContext && !isDiffEditor() && vscode.workspace.isTrusted
+      && stateRef.config.followupTools && !captured.document.isClosed && captured.document.version === captured.version;
     let usageSubject = '当前选区所属函数';
     const usageDocuments = new Map<string, { document: vscode.TextDocument; version: number }>();
     const sourceUris = [...captured.sourceUris];
     const syntax = () => profileSyntaxOf(stateRef, context.extensionPath, logger);
+    const readingAgent = () => extraContextEnabled()
+      ? createReadingTools({ document: captured.document, range: captured.range, version: captured.version, enabled: extraContextEnabled })
+      : undefined;
     return withPanel((panel) => panel.showCodeAnalysis(
       { kind: history === undefined ? 'selection' : 'history', subtitle: captured.input.subtitle, sourceLine: captured.start },
       sourceUris,
       async (signal, progress) => {
+        if (explicitRelations && allowLiveContext) progress({ canShowCalls: true });
+        rejectSensitive(input.material);
         if (history === undefined) {
-          if (allowLiveContext) {
-            const { document } = captured;
-            const supportSignal = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
-            let foundPosition: vscode.Position | undefined;
-            let foundDefinitions: typeof definitions = [];
-            const support = Promise.allSettled([
-              selectionFunctionPosition(document, captured.range).then((position) => { foundPosition = position; }),
-              crossFileSelectionDefinitions(document, captured.range, syntax, supportSignal).then((evidence) => { foundDefinitions = evidence; }),
-            ]);
-            const aborted = new Promise<undefined>((resolve) => {
-              if (supportSignal.aborted) resolve(undefined);
-              else supportSignal.addEventListener('abort', () => resolve(undefined), { once: true });
-            });
-            await Promise.race([support, aborted]);
-            signal.throwIfAborted();
-            if (document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
-            functionPosition = foundPosition;
-            definitions = foundDefinitions.filter(({ document: target, version }) => target.version === version);
-            sourceUris.push(...definitions.map(({ document: target }) => target.uri.toString()));
-            if (definitions.length) input = { ...input, definitions: definitions.map(({ evidence: definition }) => definition) };
-          }
-          progress({ canShowCalls: functionPosition !== undefined });
-          return runCodeAnalysis(signal, (complete) => explainCodeAnalysis(input, complete, signal));
+          // No speculative filesystem or language-server work. Tools run only on a model request.
+          // Call-graph discovery remains available as a separate, explicit navigation action.
+          return runCodeAnalysis(signal, (complete) => explainCodeAnalysis(input, complete, signal, readingAgent()));
         }
         const commit = await readSelectionHistory(history, captured.start, captured.end,
           AbortSignal.any([signal, AbortSignal.timeout(9000)]));
+        rejectSensitive(JSON.stringify(commit));
         const commits = [{ hash: commit.hash, message: commit.message }];
         input = { ...captured.input, kind: 'history', context: undefined,
           commits: [{ ...commit, message: commit.message.slice(0, 900) }], historySide: history.side };
@@ -1135,69 +1227,40 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
       { preserveFocus, selection: captured.selectionKey,
         noteAnchor: { uri: captured.uri.toString(), startLine: captured.range.start.line + 1, endLine: captured.range.end.line + 1,
           startCharacter: captured.range.start.character, endCharacter: captured.range.end.character,
-          code: captured.document.getText(captured.range) },
-        noteSnapshot: { uri: captured.uri.toString(), text: captured.document.getText() },
+          code: captured.input.material.trim() },
+        // Local note tracking requires this snapshot only when the reader actually saves a note.
+        noteSnapshot: () => captured.document.isClosed || captured.document.version !== captured.version ? undefined
+          : { uri: captured.uri.toString(), text: captured.document.getText() },
         actions: {
-        findDefinition: async () => {
-          if (captured.document.version !== captured.version) throw new Error('源码已变更，请重新选择要跳转的代码。');
-          const available = definitions.filter(({ document, version }) => document.version === version);
-          if (available.length > 0) {
-            logger.info('panel.relatedDefinitions.ready', { count: available.length });
-            const choice = await vscode.window.showQuickPick(available.map((definition) => ({
-              label: definition.evidence.call,
-              description: `${definition.evidence.file}:${definition.evidence.start}`,
-              definition,
-            })), { title: 'Hover AI · 选区中用到的定义', placeHolder: '选择要查看的实现' });
-            if (choice === undefined) return;
-            const { document, version, evidence } = choice.definition;
-            if (document.version !== version) throw new Error('相关源码已变更，请重新选择代码。');
-            const point = new vscode.Position(evidence.start - 1, 0);
-            const range = new vscode.Range(point, point);
-            const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
-            editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-            logger.info('panel.relatedDefinitions.goto', { line: evidence.start });
-            return;
-          }
-          await vscode.window.showTextDocument(captured.document, { preview: false, selection: captured.range });
-          await vscode.commands.executeCommand('hoverAi.gotoFuzzy');
+        findDefinition: async (signal, rank) => {
+          if (!allowLiveContext) throw new Error('历史版本不能用当前工作区的定义推断目标；可在输入框单独搜索当前源码。');
+          await openReadingDefinition(captured.document, captured.range, syntax, signal,
+            () => !captured.document.isClosed && captured.document.version === captured.version, logger, rank);
         },
         getCallUsages: async (calls, signal) => {
-          if (calls.incoming.kind !== 'ready') return [];
+          if (!extraContextEnabled() || calls.incoming.kind !== 'ready') return [];
           usageSubject = calls.subject?.name || '当前选区所属函数';
           usageDocuments.clear();
-          const usages: CallUsageInput[] = [];
-          for (const group of calls.incoming.groups) {
-            for (const site of group.sites) {
-              if (usages.length >= 5) return usages;
-              const location = calls.locations.get(site.id);
-              if (location === undefined) continue;
-              signal.throwIfAborted();
-              const document = await vscode.workspace.openTextDocument(location.uri);
-              signal.throwIfAborted();
-              const line = location.range.start.line;
-              if (line < 0 || line >= document.lineCount) continue;
-              const first = Math.max(0, line - 3);
-              const last = Math.min(document.lineCount, line + 4);
-              const source = Array.from({ length: last - first }, (_, index) =>
-                `${first + index + 1}: ${document.lineAt(first + index).text.slice(0, 200)}`).join('\n');
-              usageDocuments.set(location.uri.toString(), { document, version: document.version });
-              usages.push({ id: site.id, caller: group.name, file: site.label.replace(/:\d+$/, ''), line: line + 1, source });
-            }
-          }
-          return usages;
+          return readCallUsageContext({document: captured.document, version: captured.version, range: captured.range,
+            enabled: extraContextEnabled}, calls, usageDocuments, signal);
         },
         explainCallUsages: async (usages, signal) => {
-          const unchanged = () => [...usageDocuments.values()].every(({ document, version }) => document.version === version);
+          if (!extraContextEnabled()) return {};
+          const unchanged = () => extraContextEnabled() && [...usageDocuments.values()].every(({ document, version }) => document.version === version);
           if (!unchanged()) throw new Error('相关调用源码已变更，请刷新调用关系。');
-          const result = await runCodeAnalysis(signal, (complete) => explainCallUsages(
+          const result = await runCodeAnalysis(signal, (complete) => {
+            if (!unchanged()) return Promise.resolve({});
+            return explainCallUsages(
             { name: usageSubject, source: captured.input.material }, usages, complete, signal,
-          ), 40_000);
+          ); }, 40_000);
           if (!unchanged()) throw new Error('相关调用源码已变更，请刷新调用关系。');
           return result;
         },
-        canShowCalls: () => functionPosition !== undefined,
+        canShowCalls: () => allowLiveContext,
         findCalls: async (signal) => {
-          const document = await vscode.workspace.openTextDocument(captured.uri);
+          const document = captured.document;
+          if (!allowLiveContext || document.isClosed || document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
+          const functionPosition = await selectionFunctionPosition(document, captured.range);
           if (functionPosition === undefined || document.version !== captured.version) throw new Error('源码已变更，请重新选择要解释的代码。');
           signal.throwIfAborted();
           // 来源显式标为 `code-analysis`：这条路径查的是**编辑器选区里的符号**，
@@ -1206,23 +1269,24 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
           return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal, 'code-analysis');
         },
         ask: (explanation, question, turns, signal) => {
-          if (definitions.some(({ document, version }) => document.version !== version)) throw new Error('关联源码已变更，请重新选择要解释的代码。');
           // 追问工具（读文件 / 查定义 / 查调用者 / 列符号）：开关来自当前配置快照。
           // **不传 `beforeCall`**：`runCodeAnalysis` 包装的 `complete` 已经对每次真实
           // 请求判一次额度、记一笔（循环每轮都调它），再传一次会重复记账——这条路径
           // 的护栏本来就是逐请求生效的。
-          const agent = stateRef.config.followupTools
-            ? createAgentTools({ syntax })
-            : undefined;
+          rejectSensitive(input.material);
+          const agent = readingAgent();
           return runCodeAnalysis(signal, (complete) => askCodeAnalysis(
             input, explanation, question, turns, complete, signal, agent,
           ));
         },
         navigate: async (line) => {
           const document = await vscode.workspace.openTextDocument(captured.uri);
-          if (document.version !== captured.version) return;
-          const position = new vscode.Position(line - 1, 0);
-          const selection = new vscode.Range(position, position);
+          if (document.isClosed || document.version !== captured.version) return;
+          const lineStart = new vscode.Position(line - 1, 0);
+          // Returning to the selection must restore its original columns. Other
+          // explanation-step links intentionally point to the start of that line.
+          const selection = line === captured.start ? captured.range : new vscode.Range(lineStart, lineStart);
+          if (!document.validateRange(selection).isEqual(selection)) return;
           const editor = await vscode.window.showTextDocument(document, { preview: false, selection });
           editor.revealRange(selection, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
         },
@@ -1273,7 +1337,7 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
     }, 500);
   }
 
-  async function analyzeSelection(preserveFocus = false): Promise<void> {
+  async function analyzeSelection(preserveFocus = false, explicitRelations = false): Promise<void> {
     cancelQueuedSelection();
     if (stateRef.panel?.isPinned()) {
       void vscode.window.showInformationMessage('Hover AI · 当前讲解已固定，请先取消固定，再选择要解释的代码。');
@@ -1284,7 +1348,7 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
       void vscode.window.showInformationMessage(`Hover AI · ${captured.message}`);
       return;
     }
-    await showCodeAnalysis(captured, preserveFocus, historySource(captured.document));
+    await showCodeAnalysis(captured, preserveFocus, historySource(captured.document), explicitRelations);
   }
 
   async function resumeCurrentSelection(): Promise<void> {
@@ -1314,7 +1378,7 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
       getConfig: (): HoverAiConfigSnapshot => stateRef.config,
       explainSymbol: async () => { await analyzeSelection(); return true; },
       retryThis: async () => { await analyzeSelection(); return true; },
-      analyzeCode: async () => analyzeSelection(),
+      analyzeCode: async (_kind, explicitRelations) => analyzeSelection(false, explicitRelations),
       selectConnection: async (provider) => {
         await context.globalState.update(CONNECTION_STATE_KEY, provider);
         if (state === stateRef) applyConfiguration(true);

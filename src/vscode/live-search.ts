@@ -20,7 +20,7 @@ import { accessSync, constants } from 'node:fs';
 import path from 'node:path';
 import * as vscode from 'vscode';
 
-import { LiveHitCollector, LIVE_MAX_MATCHES, parseRipgrepEvent } from '../core/live-search.ts';
+import { LiveHitCollector, LIVE_MAX_MATCHES, ContextualRipgrepRows } from '../core/live-search.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
 import type { Logger } from '../core/log.ts';
 
@@ -60,11 +60,19 @@ export function findRipgrep(): RipgrepBinary {
   if (dir !== null) {
     const appRoot = vscode.env?.appRoot;
     if (typeof appRoot === 'string' && appRoot !== '') {
-      const bundled = path.join(
-        appRoot, 'node_modules', '@vscode', 'ripgrep-universal', 'bin', dir,
-        process.platform === 'win32' ? 'rg.exe' : 'rg',
-      );
-      if (isExecutable(bundled)) return { path: bundled, source: 'bundled' };
+      const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
+      const roots = ['node_modules', 'node_modules.asar.unpacked'];
+      for (const root of roots) {
+        for (const parts of [
+          ['@vscode', 'ripgrep-universal', 'bin', dir, exe],
+          [`@vscode/ripgrep-${dir}`, 'bin', exe],
+          ['@vscode', 'ripgrep', 'bin', exe],
+          ['vscode-ripgrep', 'bin', exe],
+        ]) {
+          const bundled = path.join(appRoot, root, ...parts);
+          if (isExecutable(bundled)) return { path: bundled, source: 'bundled' };
+        }
+      }
     }
   }
   // PATH 里的 rg 不检查可执行位：spawn 失败时有明确的错误路径，不必在这里猜。
@@ -135,9 +143,13 @@ export async function runLiveSearch(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    const rows = new ContextualRipgrepRows(hit => {
+      collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath });
+    });
     const finish = (): void => {
       if (settled) return;
       settled = true;
+      rows.flush();
       clearTimeout(timer);
       request.signal.removeEventListener('abort', onAbort);
       // 已经结束就不必再发信号；还在跑就先礼后兵。
@@ -170,13 +182,8 @@ export async function runLiveSearch(
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf('\n');
         if (line === '') continue;
-        const hit = parseRipgrepEvent(line);
-        if (hit === null) continue;
-        const added = collector.add(hit, {
-          rootPath: request.cwd,
-          currentPath: request.currentPath,
-        });
-        if (added && collector.size >= LIVE_MAX_MATCHES) {
+        rows.accept(line);
+        if (collector.size >= LIVE_MAX_MATCHES) {
           truncated = true;
           finish();
           return;
