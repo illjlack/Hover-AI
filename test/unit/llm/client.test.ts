@@ -814,14 +814,13 @@ test('listModels: 连不上（127.0.0.1:1 必拒端口）→ GatewayError(networ
   assert.ok(err.toUserMessage().includes('无法连接网关'));
 });
 
-test('listModels: DNS 解析失败 → GatewayError(network)，中文消息', async () => {
-  // .invalid 是 RFC 2606 保留的必失败域名，实测 fetch 抛 TypeError: fetch failed。
-  //
-  // 超时给到 10s 而不是 2s：这条用例测的是「DNS 失败归为 network」这一次分类，
-  // 不是超时行为。DNS 解析本身是系统调用，打包/全量测试的高负载下（或 WSL2 转发
-  // 变慢时）2s 可能先撞上 `AbortSignal.timeout`，于是拿到 TimeoutError 被归类成
-  // `timeout`，用例偶发变红且与真实缺陷无关。留足余量后，超时只会在环境真的卡死
-  // 时触发——那时失败是对的。
+test('listModels: DNS 解析失败 → GatewayError(network)，中文消息', async (t) => {
+  // Inject the error produced by Node fetch for DNS failure; the classifier must
+  // not depend on how long a host resolver or an HTTP proxy takes to answer.
+  t.mock.method(globalThis, 'fetch', async () => {
+    const cause = Object.assign(new Error('getaddrinfo ENOTFOUND no-such-host.invalid'), { code: 'ENOTFOUND' });
+    throw new TypeError('fetch failed', { cause });
+  });
   const err = await rejectsWithKind(
     listModels(makeConfig({ baseUrl: 'http://no-such-host.invalid', timeoutMs: 10_000 }), FAKE_TOKEN),
     'network',
@@ -1135,4 +1134,12 @@ test('退避刚睡完那一刻 signal 已 abort → 也不发下一次请求', a
   } finally {
     mock.timers.reset();
   }
+});
+
+test('a retry must recheck host permission before resending a request with source evidence',async t=>{
+  let sends=0,allowed=true;
+  t.mock.method(globalThis,'fetch',async()=>{sends++;allowed=false;return new Response('busy',{status:429});});
+  const client=new LlmClient(makeConfig({baseUrl:'http://127.0.0.1:9',maxRetries:1}),FAKE_TOKEN);
+  await assert.rejects(client.complete({messages:MESSAGES,assertMaySend(){if(!allowed)throw Error('revoked');}}),/revoked/);
+  assert.equal(sends,1);
 });

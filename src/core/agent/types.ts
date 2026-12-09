@@ -92,6 +92,8 @@ export const FINAL_ACTION = 'answer' as const;
  * `agent` 参数就是它——**不传即旧行为**（单轮，逐字节不变）。
  */
 export interface AgentTooling {
+  /** Reject stale selection/evidence before transmitting or displaying another model result. */
+  assertCurrent?: () => void;
   tools: readonly ToolSpec[];
   execute: ToolExecutor;
   /**

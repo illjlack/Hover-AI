@@ -272,7 +272,7 @@ test('authMode 从 secretStorage 切到 configFile：同一个读取器的下一
  * authMode=configFile 时，hover 的网关请求必须带配置文件里的令牌（若直读 SecretStorage
  * 会拿不到令牌、根本不发请求）。
  */
-test('同源性：extension.ts 不得直接读 SecretStorage，且探测与 hover 都用同一个读取器', () => {
+test('同源性：extension.ts 不得直接读 SecretStorage，且探测与面板都用同一个读取器', () => {
   const source = readFileSync(join(REPO_ROOT, 'src', 'extension.ts'), 'utf8');
 
   // 1) 入口文件不得自己碰 SecretStorage：既不该 import 键名常量，也不该调 secrets.get。
@@ -292,13 +292,13 @@ test('同源性：extension.ts 不得直接读 SecretStorage，且探测与 hove
   // 3) hover 与面板的 getToken 都走同一个实例，而不是各自写一段。
   assert.match(
     source,
-    /const getToken: ReadConnectionToken = \(config\) => config\.runtime\.provider === 'openai'/,
+    /const getToken: ReadConnectionToken = \(config\) => \{[\s\S]*?fileConnection\.tokenFor\(config\)[\s\S]*?fileToken\.managed[\s\S]*?config\.runtime\.provider === 'openai'/,
     '共享读取器必须按调用方捕获的连接快照选择凭据',
   );
   assert.match(
     source,
-    /getToken:\s*hoverDeps\.getToken/,
-    '面板依赖必须复用 hover 的 getToken（同一个读取器），不得另写一份',
+    /const panelDeps: PanelDepsCtx = \{[\s\S]*?\n\s*getToken,/,
+    '面板依赖必须复用共享 getToken（同一个读取器），不得另写一份',
   );
 
   // 4) 探测也拿同一个共享读取器。

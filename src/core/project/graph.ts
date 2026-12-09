@@ -63,14 +63,6 @@ export interface ReadingGraphInput {
   title?: string;
 }
 
-/** 一条候选边（还没做上限裁剪）。 */
-interface PendingEdge {
-  from: string;
-  to: string;
-  label: string;
-  evidence?: { path: string; line: number };
-}
-
 /** 取一个 `ready` 分区的所有调用组；非 `ready` 视为该方向没有数据。 */
 function groupsOf(state: CallSectionState | undefined): CallGroup[] {
   return state !== undefined && state.kind === 'ready' ? state.groups : [];
@@ -94,7 +86,7 @@ export function toReadingGraph(input: ReadingGraphInput): ReadingGraph | null {
   const rootId = nodeIdOf(subject.relPath, subject.line, subject.name);
 
   const nodes = new Map<string, GraphNode>();
-  const edges: PendingEdge[] = [];
+  const edges: GraphEdge[] = [];
 
   const addNode = (node: GraphNode): void => {
     if (!nodes.has(node.id)) nodes.set(node.id, node);
@@ -115,7 +107,7 @@ export function toReadingGraph(input: ReadingGraphInput): ReadingGraph | null {
       if (at === null) continue;
       const id = nodeIdOf(at.relPath, at.line, group.name);
       addNode({ id, name: group.name, path: at.relPath, line: at.line, kind: 'function' });
-      edges.push({ from: id, to: rootId, label: '调用', evidence: { path: at.relPath, line: at.line } });
+      edges.push({ from: id, to: rootId, label: '调用', navigationId: site.id, evidence: { id: site.id, path: at.relPath, line: at.line } });
     }
   }
 
@@ -133,7 +125,8 @@ export function toReadingGraph(input: ReadingGraphInput): ReadingGraph | null {
         from: rootId,
         to: id,
         label: '调用',
-        ...(at !== null ? { evidence: { path: at.relPath, line: at.line } } : {}),
+        navigationId: definition !== null && group.definitionId !== undefined ? group.definitionId : site.id,
+        ...(at !== null ? { evidence: { id: site.id, path: at.relPath, line: at.line } } : {}),
       });
     }
   }
@@ -147,23 +140,15 @@ export function toReadingGraph(input: ReadingGraphInput): ReadingGraph | null {
   const used = new Set<string>([rootId]);
   for (const pending of edges) {
     if (keptEdges.length >= MAX_GRAPH_EDGES) break;
-    if (!used.has(pending.from) && !used.has(pending.to)) {
-      // 两个端点都不在图里——理论上不会发生（上面每加一条边都先 addNode），
-      // 留着这条判断是为了将来加「跨两跳」时不撑破节点上限。
-      if (used.size >= MAX_GRAPH_NODES) break;
-    }
+    const additional = new Set([pending.from, pending.to].filter((id) => !used.has(id)));
+    if (used.size + additional.size > MAX_GRAPH_NODES) continue;
     used.add(pending.from);
     used.add(pending.to);
-    keptEdges.push({
-      from: pending.from,
-      to: pending.to,
-      label: pending.label,
-      ...(pending.evidence !== undefined ? { evidence: pending.evidence } : {}),
-    });
+    keptEdges.push(pending);
   }
 
   // 节点只保留被留下的边用到的那些，外加根节点。
-  const keptNodes = [...nodes.values()].filter((node) => used.has(node.id)).slice(0, MAX_GRAPH_NODES);
+  const keptNodes = [...nodes.values()].filter((node) => used.has(node.id));
   if (keptNodes.length === 0) return null;
 
   const withEvidence = keptEdges.filter((edge) => edge.evidence !== undefined).length;

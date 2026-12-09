@@ -1,5 +1,5 @@
 /**
- * 悬停卡片链接必须携带「生成这张卡片时的符号」，而不是让命令在点击瞬间读光标。
+ * 兼容悬停卡片的符号参数序列化，以及旧讲解命令转入当前选区的行为。
  *
  * ─────────────────────────────────────────────────────────────────────────
  * 要防的缺陷
@@ -11,8 +11,8 @@
  *      符号；
  *   2. 光标此刻不在任何符号上，直接弹「光标处没有可展示的符号」——用户明明正看着一个
  *      符号的卡片。
- * 修法：链接把符号身份（`relPath` + `line` + `name`）装进 `command:` URI 的参数，命令
- * 有参数就以参数为准，无参数（命令面板触发）才退回读光标。
+ * 历史链接仍保留符号身份（`relPath` + `line` + `name`）的纯转换能力；单面板版本中，
+ * 命令只调用当前选区分析，不能用旧参数重新打开符号面板。
  *
  * ─────────────────────────────────────────────────────────────────────────
  * 测试分两层
@@ -20,8 +20,7 @@
  * - 纯 core：`contentLinks` 生成带身份的参数、`renderHoverModel` 把它编码进 URI、
  *   `parseHoverLinkSymbol` 能原样解析回来；`setToken` 这类无身份链接的 URI 不变。
  * - 命令层：用 `module.register` 把 `'vscode'` 换成最小桩（手法同 `panel-wiring.test.ts`），
- *   真的调 `registerCommands` 拿到的 `openPanel` 处理器。**反向验证靶子在这里**——把
- *   `m5Handler` 改回「永远读光标」，参数用例会拿到光标符号或直接报无符号而变红。
+ *   真的调 `registerCommands` 拿到的兼容处理器，验证只发一次选区请求，不再消费旧符号。
  */
 
 import test from 'node:test';
@@ -160,6 +159,7 @@ function fakeEditorAt(word: string, line1Based: number): unknown {
 /** 记录式假依赖：只实现 M5 命令真正会碰到的成员。 */
 interface Harness {
   statuses: { status: string; detail: string | undefined }[];
+  analyses: string[];
   // 记录面板真正收到的**完整** `PanelSymbol`：`subtitle` / `kind` 是「链接参数透传到
   // 面板副标题」这条链路的唯一观测点，只记四个字段会看不到它们。
   opened: { name: string; relPath: string; line: number; symbolId: string; subtitle?: string; kind?: string }[];
@@ -175,6 +175,7 @@ async function makeHarness(): Promise<Harness> {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
 
   const statuses: Harness['statuses'] = [];
+  const analyses: string[] = [];
   const opened: Harness['opened'] = [];
 
   // 用模块桩里的真实 `registerCommands` 走一遍注册流程，处理器从桩的 __handlers 取。
@@ -190,6 +191,7 @@ async function makeHarness(): Promise<Harness> {
     },
     secrets: {} as never,
     output: {} as never,
+    analyzeCode: async (kind: string) => { analyses.push(kind); },
     openPanel: async (symbol: Harness['opened'][number]) => {
       opened.push({
         name: symbol.name,
@@ -216,6 +218,7 @@ async function makeHarness(): Promise<Harness> {
 
   return {
     statuses,
+    analyses,
     opened,
     stub: { __handlers: handlers, window: stubModule.window },
     async invoke(command, args) {
@@ -225,6 +228,7 @@ async function makeHarness(): Promise<Harness> {
     },
     reset() {
       statuses.length = 0;
+      analyses.length = 0;
       opened.length = 0;
       // 改的是桩模块真正导出的 `window`——命令体读的就是它（见上方注释）。
       stubModule.window.activeTextEditor = undefined;
@@ -405,21 +409,20 @@ test('一张卡：镜像里没有 signature / definition 时不凭空多出键',
   assert.equal('definition' in vm, false);
 });
 
-test('命令层：链接参数里的 kind 透传到 PanelSymbol（副标题变成「方法 · …」）', async () => {
+test('命令层：忽略旧链接的 kind/signature，只分析当前选区一次', async () => {
   const harness = await makeHarness();
   harness.reset();
   await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY_WITH_FACTS]);
-  assert.equal(harness.opened.length, 1);
-  assert.equal(harness.opened[0]?.subtitle, '方法 · render_service/core/rs_main_thread.cpp:268');
-  assert.equal(harness.opened[0]?.kind, 'method');
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, [], '旧符号元数据不能打开独立讲解');
 });
 
-test('命令层：无 kind 的老链接 → 副标题仍是中性的「符号 · …」', async () => {
+test('命令层：无 kind 的老链接同样转入当前选区', async () => {
   const harness = await makeHarness();
   harness.reset();
   await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
-  assert.equal(harness.opened[0]?.subtitle, '符号 · render_service/core/rs_main_thread.cpp:268');
-  assert.equal(harness.opened[0]?.kind, undefined);
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
 test('空 args：配置连接链接的 URI 不带 `?`', async () => {
@@ -436,58 +439,66 @@ test('空 args：配置连接链接的 URI 不带 `?`', async () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 3. 命令层：有参数用参数，无参数退回读光标                            */
+/* 3. 命令层：参数和光标符号均不能绕过当前选区                          */
 /* ------------------------------------------------------------------ */
 
-test('点击参数：光标不在任何符号上，openPanel 仍打开卡片里的符号（缺陷 1）', async () => {
+test('旧链接点击：没有光标符号时也只委托选区分析', async () => {
   const harness = await makeHarness();
   harness.reset(); // activeTextEditor = undefined，模拟「光标不在符号上」
 
   // 卡片链接在 VS Code 里传回来的实参：JSON 数组的元素逐个传入。
   await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
 
-  // 这里只断言「打开的是卡片里那个符号」这件事（缺陷 1 的定义），不比 `subtitle`/`kind`
-  // 全等——那两项是另一条链路（§67.7 的 kind 透传），已有专门用例覆盖。
-  assert.equal(harness.opened.length, 1);
-  const opened = harness.opened[0];
-  assert.equal(opened?.name, 'ConsumeFrozenSurfaceBuffers');
-  assert.equal(opened?.relPath, 'render_service/core/rs_main_thread.cpp');
-  assert.equal(opened?.line, 268);
-  assert.equal(opened?.symbolId, 'render_service/core/rs_main_thread.cpp||ConsumeFrozenSurfaceBuffers');
-  assert.deepEqual(harness.statuses, [], '有卡片符号时不应弹「没有可展示的符号」');
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
+  assert.deepEqual(harness.statuses, [], '选择有效性的反馈由统一选区入口负责');
 });
 
-test('点击参数：光标已移到别的符号上，仍打开卡片里的符号而不是光标符号（缺陷 2）', async () => {
+test('旧链接点击：光标移到其它符号也不能消费旧符号参数', async () => {
   const harness = await makeHarness();
   harness.reset();
   harness.stub.window.activeTextEditor = fakeEditorAt('cursorOnlySymbol', 5);
 
   await harness.invoke('hoverAi.openPanel', [CARD_IDENTITY]);
 
-  assert.equal(harness.opened.length, 1);
-  assert.equal(harness.opened[0]?.name, 'ConsumeFrozenSurfaceBuffers', '必须用卡片身份，不能读光标');
-  assert.equal(harness.opened[0]?.relPath, 'render_service/core/rs_main_thread.cpp');
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, [], '既不能打开卡片符号，也不能恢复光标符号面板');
 });
 
-test('无参数（命令面板）：退回读光标，打开光标处符号', async () => {
+test('无参数（命令面板）：只触发一次当前选区分析', async () => {
   const harness = await makeHarness();
   harness.reset();
   harness.stub.window.activeTextEditor = fakeEditorAt('cursorOnlySymbol', 5);
 
   await harness.invoke('hoverAi.openPanel', []);
 
-  assert.equal(harness.opened.length, 1);
-  assert.equal(harness.opened[0]?.name, 'cursorOnlySymbol');
-  assert.equal(harness.opened[0]?.relPath, 'src/foo.cpp');
-  assert.equal(harness.opened[0]?.line, 5);
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
-test('无参数且没有编辑器：仍给出原来的状态栏提示', async () => {
+test('无参数且没有编辑器：委托统一选区入口处理提示', async () => {
   const harness = await makeHarness();
   harness.reset(); // activeTextEditor = undefined
 
   await harness.invoke('hoverAi.openPanel', []);
 
   assert.deepEqual(harness.opened, []);
-  assert.deepEqual(harness.statuses, [{ status: 'offline', detail: '当前没有打开的编辑器' }]);
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.statuses, []);
 });
+
+for (const command of ['openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout']) {
+  test(`兼容命令 ${command}：旧metadata不可读时仍只调用一次选区分析`, async () => {
+    const harness = await makeHarness();
+    harness.reset();
+    const oldMetadata = {
+      get relPath(): never { return assert.fail('兼容入口不能读取旧符号路径'); },
+      get line(): never { return assert.fail('兼容入口不能读取旧符号行号'); },
+      get name(): never { return assert.fail('兼容入口不能读取旧符号名'); },
+    };
+    await harness.invoke(`hoverAi.${command}`, [oldMetadata]);
+    assert.deepEqual(harness.analyses, ['selection']);
+    assert.deepEqual(harness.opened, []);
+    assert.deepEqual(harness.statuses, []);
+  });
+}

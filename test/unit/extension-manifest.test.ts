@@ -109,7 +109,7 @@ interface Manifest {
   activationEvents?: string[];
   contributes?: {
     commands?: CommandContribution[];
-    keybindings?: { command?: string; key?: string; mac?: string }[];
+    keybindings?: { command?: string; key?: string; mac?: string; when?: string }[];
     menus?: Record<string, MenuItemContribution[] | undefined>;
     viewsContainers?: Record<string, ViewContainerDescriptor[] | undefined>;
     views?: Record<string, ViewDescriptor[] | undefined>;
@@ -340,14 +340,15 @@ test('清单：activationEvents 不为空，且含 cpp/c/onStartupFinished', () 
 /* 4. keybindings                                                       */
 /* ------------------------------------------------------------------ */
 
-test('清单：explainSymbol 的键位是 ctrl+alt+h（mac 为 cmd+alt+h），且只有这一条', () => {
+test('清单：只有解释选区使用 Ctrl+Alt+H，且必须已有选区', () => {
   const keybindings = readManifest().contributes?.keybindings;
   assert.ok(Array.isArray(keybindings), 'package.json 缺少 contributes.keybindings');
   // 05 §2.2 只规定了 Ctrl+Alt+H 一个键位；03 §3.4 明确 retryThis / showLog 不绑默认键。
   assert.equal(keybindings.length, 1, `keybindings 只应有 explainSymbol 一条，实际 ${keybindings.length} 条`);
 
   const entry = keybindings[0];
-  assert.equal(entry?.command, 'hoverAi.explainSymbol');
+  assert.equal(entry?.command, 'hoverAi.explainSelection');
+  assert.match(entry?.when ?? '', /editorHasSelection/);
   assert.equal(entry?.key, 'ctrl+alt+h');
   assert.equal(entry?.mac, 'cmd+alt+h');
 });
@@ -513,13 +514,13 @@ test('清单：extensionKind 恰好是 ["workspace"]（Remote 场景下必须装
   assert.deepEqual(kind, ['workspace'], `extensionKind 必须恰为 ["workspace"]，实际 ${JSON.stringify(kind)}`);
 });
 
-test('清单：version 属于 M3（0.3.x，05 §2.3 的 0.M.0 规则 + §3.5 同里程碑 patch 重打包）', () => {
+test('清单：版本为有效的零主版本语义版本号', () => {
   // 05 §2.3 规定里程碑号进次版本位（M3 = 0.3.0）；§3.5 允许同一里程碑内用 patch 重打包
   // （0.3.0 → 0.3.1）。package.sh 第 5 步默认就是 patch，所以这里不能钉死 patch 位，
   // 否则每次重打包都会让这条断言失败。守住「主/次版本 = 0.3」这个里程碑口径即可。
   const version = readManifest().version;
   assert.ok(version !== undefined, 'package.json 缺少 version 字段');
-  assert.match(version, /^0\.3\.\d+(?:\+\d{8}\.\d+)?$/, `version 必须属于 M3（0.3.x），实际 ${JSON.stringify(version)}`);
+  assert.match(version, /^0\.\d+\.\d+(?:\+\d{8}\.\d+)?$/, `version 必须使用零主版本的语义版本号，实际 ${JSON.stringify(version)}`);
 });
 
 /**
@@ -596,37 +597,14 @@ test('自检：命令和配置清单没有重复项', () => {
 /* 8. 右键菜单：阅读入口与「解释选中代码」放在一起                         */
 /* ------------------------------------------------------------------ */
 
-test('清单：右键菜单把「跳到相关定义」和「解释选中代码」放在同一组', () => {
+test('清单：右键只保留代码讲解入口，跳转收进唯一面板', () => {
   const contextMenu = readManifest().contributes?.menus?.['editor/context'] ?? [];
-  const byCommand = new Map(contextMenu.map((item) => [item.command, item]));
-
-  const goto = byCommand.get('hoverAi.gotoFuzzy');
-  const explain = byCommand.get('hoverAi.explainSelection');
-  assert.ok(goto !== undefined, '右键菜单里缺少 hoverAi.gotoFuzzy：跳转只能从命令面板进，\n' +
-    '这与「选中代码 → 右键 → 解释」的既有手势不一致。');
-  assert.ok(explain !== undefined, '右键菜单里缺少 hoverAi.explainSelection');
-
-  // 两条必须在同一个分组前缀下，否则 VS Code 会在它们之间插入别的扩展的菜单项。
-  const groupOf = (item: MenuItemContribution): string => (item.group ?? '').split('@')[0] ?? '';
-  assert.equal(
-    groupOf(goto),
-    groupOf(explain),
-    `两条右键菜单项必须同组（实际 goto=${goto.group}，explain=${explain.group}）`,
-  );
-
-  // 跳转不需要选区：`queryTextFrom` 在空选区时取光标下的词，所以当条件里不能有
-  // `editorHasSelection`——否则「只在词上右键」时菜单项会消失，而那是更常见的用法。
-  assert.ok(
-    !/editorHasSelection/.test(goto.when ?? ''),
-    `gotoFuzzy 的 when 不应要求 editorHasSelection（实际 ${JSON.stringify(goto.when)}）：` +
-      '空选区时光标下的词就是查询文本，要求选区会让常见用法看不到菜单项。',
-  );
-  assert.ok(
-    /config\.hoverAi\.enabled/.test(goto.when ?? ''),
-    `gotoFuzzy 的 when 必须跟随 hoverAi.enabled（实际 ${JSON.stringify(goto.when)}）`,
-  );
-  assert.ok(
-    /\^\(cpp\|c\)\$/.test(goto.when ?? ''),
-    `gotoFuzzy 的 when 必须限制在 cpp/c（实际 ${JSON.stringify(goto.when)}）`,
-  );
+  assert.deepEqual(contextMenu.map((item) => item.command), ['hoverAi.explainSelection']);
+  const explain = contextMenu[0];
+  assert.ok(explain);
+  assert.match(explain.when ?? '', /editorHasSelection/);
+  assert.match(explain.when ?? '', /config\.hoverAi\.enabled/);
+  const palette = readManifest().contributes?.menus?.['commandPalette'] ?? [];
+  const visible = palette.filter((item) => item.when !== 'false');
+  assert.deepEqual(visible.map((item) => item.command), ['hoverAi.explainSelection']);
 });

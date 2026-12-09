@@ -22,7 +22,8 @@ import { createPrevLayersStore } from '../core/deep-format.ts';
 import { runFollowup } from '../core/followup.ts';
 import type { FollowupSymbolInput } from '../core/followup.ts';
 import type { AgentTooling } from '../core/agent/types.ts';
-import { createAgentTools } from './agent-tools.ts';
+import { isDiffEditor } from './code-analysis.ts';
+import { createReadingTools, hasSensitiveReadingMaterial } from './reading-tools.ts';
 // `FollowupTurn` 的定义在 prompt 层（`core/followup.ts` 只是 import 未转出），
 // 这里直接认它的唯一来源，不从执行器绕一层。
 import type { FollowupTrailStep, FollowupTurn } from '../core/prompt/followup.ts';
@@ -1266,6 +1267,9 @@ function languageIdOf(relPath: string): string {
 
 /** 追问请求器的依赖。每一项都是窄接口，测试可以整组替换（不启动 VS Code）。 */
 export interface FollowupRequesterDeps {
+  /** For a trusted, already-open anchor only; never resolve a model-provided path. */
+  readingTools?: (symbol: PanelSymbol, enabled: () => boolean) => AgentTooling | undefined;
+
   createClient?: CreateLlmClient;
   /** 取源码；返回 null 表示读不到（不在工作区 / 文件被删）。 */
   source(ref: SymbolRef): Promise<string | null>;
@@ -1323,6 +1327,18 @@ export interface FollowupRequesterDeps {
  * 弹错误条。这里在 abort 时改抛 `AbortError`，面板的 `failureMessage` 会把它归一
  * 成 `'aborted'` 且不显示错误（用户主动点「停止」，不该看到红色提示）。
  */
+function symbolReadingTools(symbol: PanelSymbol, enabled: () => boolean): AgentTooling | undefined {
+  if (!enabled() || !symbol.documentUri || symbol.character === undefined || symbol.documentVersion === undefined) return;
+  const document = findOpenDocument(symbol);
+  if (!document || document.uri.scheme !== 'file' || document.version !== symbol.documentVersion) return;
+  const line = symbol.line - 1;
+  if (line < 0 || line >= document.lineCount) return;
+  const pos = new vscode.Position(line, symbol.character);
+  const range = document.getWordRangeAtPosition(pos);
+  if (!range || document.getText(range) !== symbol.name.split('::').at(-1)) return;
+  return createReadingTools({ document, version: document.version, range, enabled });
+}
+
 export function createFollowupRequester(
   deps: FollowupRequesterDeps,
 ): (symbol: PanelSymbol, question: string, history: readonly ChatTurn[], signal: AbortSignal) => Promise<string> {
@@ -1404,11 +1420,16 @@ export function createFollowupRequester(
     // `BudgetExhaustedError` 就收口，中文消息（点名配置项与重置时间）原样给用户。
     // 此时入口这一行必须跳过，否则第一轮会被记两次。判定用与建造 toolkit 同一个
     // `followupTools` 快照值，两处不会漂移。
-    const followupTools = snapshot.followupTools;
+    if (hasSensitiveReadingMaterial(ref.relPath, [ctx.signature, ctx.codeBody].join('\n')))
+      throw new Error('为保护隐私，含敏感文件名或疑似凭据的代码不会发送给 AI。');
+    const enabled = () => deps.getConfig().followupTools && vscode.workspace.isTrusted === true
+      && !(symbol.documentUri && !symbol.documentUri.startsWith('file:'))
+      && !isDiffEditor();
+    const anchored = snapshot.followupTools && enabled() ? (deps.readingTools ?? symbolReadingTools)(symbol, enabled) : undefined;
 
-    const agent: AgentTooling | undefined = followupTools
+    const agent: AgentTooling | undefined = anchored
       ? {
-        ...createAgentTools({ syntax: deps.syntax }),
+        ...anchored,
         ...(deps.budget !== undefined
           ? {
             beforeCall: () => {

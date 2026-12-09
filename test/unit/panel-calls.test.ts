@@ -90,12 +90,14 @@ interface FakeView {
   readonly view: unknown;
   readonly posted: { type: string; payload?: unknown }[];
   send(raw: unknown): void;
+  disconnect(): void;
   latestState(): Record<string, unknown> | undefined;
 }
 
 function makeView(): FakeView {
   const posted: { type: string; payload?: unknown }[] = [];
   let onMessage: ((raw: unknown) => void) | undefined;
+  let onDispose: (() => void) | undefined;
   const view = {
     visible: true,
     webview: {
@@ -104,13 +106,14 @@ function makeView(): FakeView {
       postMessage: async (message: { type: string; payload?: unknown }) => { posted.push(message); return true; },
       onDidReceiveMessage: (fn: (raw: unknown) => void) => { onMessage = fn; return { dispose: () => {} }; },
     },
-    onDidDispose: () => ({ dispose: () => {} }),
+    onDidDispose: (fn: () => void) => { onDispose = fn; return { dispose: () => {} }; },
     onDidChangeVisibility: () => ({ dispose: () => {} }),
     show: () => {},
   };
   return {
     view,
     posted,
+    disconnect: () => onDispose?.(),
     send: (raw) => {
       assert.ok(onMessage !== undefined, '视图尚未注册 onDidReceiveMessage');
       onMessage(raw);
@@ -194,7 +197,7 @@ interface Harness {
   logs: { event: string; data?: Record<string, unknown> }[];
 }
 
-async function setup(findCalls: (symbol: PanelSymbol, signal: AbortSignal) => Promise<CallRelationships>): Promise<Harness> {
+async function setup(findCalls: (symbol: PanelSymbol, signal: AbortSignal) => Promise<CallRelationships>, extra: Partial<import('../../src/vscode/panel.ts').PanelDeps> = {}): Promise<Harness> {
   const { PanelController } = await panelPromise;
   const calls: { symbolId: string; signal: AbortSignal }[] = [];
   const logs: { event: string; data?: Record<string, unknown> }[] = [];
@@ -208,6 +211,7 @@ async function setup(findCalls: (symbol: PanelSymbol, signal: AbortSignal) => Pr
       calls.push({ symbolId: symbol.symbolId, signal });
       return findCalls(symbol, signal);
     },
+    ...extra,
     panelTimeoutMs: 2000,
     extensionUri: { fsPath: '/ext', path: '/ext', scheme: 'file', toString: () => 'file:///ext' } as never,
   });
@@ -379,4 +383,56 @@ test('问题3：同 symbolId 仅文档版本变化时，旧的在途请求必须
   const root = finalGraph?.nodes.find((node) => node.id === finalGraph?.root);
   assert.equal(root?.line, 42, '落地的是新版本的结果');
   assert.ok(!finalGraph?.edges.some((edge) => edge.evidence?.path === 'src/old.cpp'), '旧版本的证据不得混进来');
+});
+
+test('explicit AI related-links ranking annotates issued targets, restores locally and discards stale completion', async () => {
+  let ranks = 0, jumped = '', staleSignal: AbortSignal | undefined;
+  const late = deferred<import('../../src/core/search-filter.ts').SearchFilterResult>();
+  const h = await setup(async symbol => relationships(
+    { id: symbol.symbolId, name: symbol.name, relPath: 'src/subject.cpp', line: 42 },
+    [{ id: 'alpha', relPath: 'src/first.cpp', line: 3 }, { id: 'beta', relPath: 'src/second.cpp', line: 9 }]), {
+    filterProposals: async (_query, items, signal) => {
+      ranks++;
+      assert.deepEqual(items.map(row => row.targetId), ['alpha', 'beta']);
+      if (ranks === 2) { staleSignal = signal; return late.promise; }
+      return { status: 'filtered', items: [items[1]!], reasons: { beta: 'AI 推荐：入口调用' } };
+    },
+    revealCall: async loc => { jumped = loc.uri.path + ':' + loc.range.start.line + ':' + loc.range.start.character; },
+  });
+  try {
+    await h.controller.showSymbol(sym('A'), { preserveFocus: true, showCallRelationships: true });
+    assert.equal(ranks, 0);
+    h.view.send({ type: 'filter-related' }); await flush(3);
+    const ranking = h.view.latestState()?.['relatedRanking'] as { links: {id:string; reason:string}[] };
+    assert.deepEqual(ranking.links.map(l => [l.id, l.reason]), [['beta', 'AI 推荐：入口调用'], ['alpha', '本地候选 · 未获 AI 推荐']]);
+    h.view.send({ type: 'jump-to-call', id: ranking.links[0]!.id }); await flush(2);
+    assert.equal(jumped, '/ws/src/second.cpp:8:4');
+    h.view.send({ type: 'restore-related' }); await flush(1);
+    assert.equal(h.view.latestState()?.['relatedRanking'], undefined);
+    assert.equal(ranks, 1);
+    h.view.send({ type: 'filter-related' }); await flush(1);
+    await h.controller.showSymbol(sym('B'), { preserveFocus: true });
+    assert.equal(staleSignal?.aborted, true);
+    late.resolve({status:'filtered', items: []}); await flush(2);
+    assert.equal(h.view.latestState()?.['relatedRanking'], undefined);
+  } finally { h.controller.dispose(); }
+});
+
+test('stop or last webview disconnect cancels the related-rank generation even if the API resolves late', async () => {
+  for (const close of [false, true]) {
+    const late = deferred<import('../../src/core/search-filter.ts').SearchFilterResult>();
+    let signal: AbortSignal | undefined;
+    const h = await setup(async s => relationships({id:s.symbolId, name:s.name, relPath:'one.cpp', line:4},
+      [{id:'selected', relPath:'two.cpp', line:3}]), {filterProposals: async (_q, _r, sig) => {signal=sig; return late.promise;}});
+    try {
+      await h.controller.showSymbol(sym('A'), {preserveFocus:true, showCallRelationships:true});
+      h.view.send({type:'filter-related'}); await flush(1);
+      assert.equal(signal?.aborted, false);
+      if (close) h.view.disconnect(); else h.view.send({type:'stop'});
+      assert.equal(signal?.aborted, true);
+      const count = h.view.posted.length;
+      late.resolve({status:'filtered',items:[]}); await flush(2);
+      assert.equal(h.view.posted.length, count);
+    } finally {h.controller.dispose();}
+  }
 });

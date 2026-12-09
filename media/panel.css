@@ -239,6 +239,280 @@ body {
   font-family: var(--vscode-editor-font-family, monospace);
 }
 
+/* 阅读正文优先，相关跳转和笔记以自然高度紧接当前选区。 */
+.panel-related,
+.panel-notes {
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+  margin-top: 12px;
+  padding-top: 10px;
+}
+
+.panel-related[hidden],
+.panel-notes[hidden],
+.panel-note-editor[hidden],
+.panel-note-status[hidden] {
+  display: none;
+}
+
+.panel-related > .panel-section-title {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 600;
+}
+
+.panel-empty-selection {
+  margin: 12px 0;
+  color: var(--vscode-descriptionForeground);
+  overflow-wrap: anywhere;
+}
+
+.panel-empty-selection[hidden] {
+  display: none;
+}
+
+.panel-connection {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  border-color: transparent;
+  padding: 0 4px;
+  font-size: 1.1em;
+}
+
+.panel-pin {
+  background: transparent;
+  border-color: transparent;
+  padding: 0 4px;
+}
+
+.panel-pin.is-active {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border-color: var(--vscode-focusBorder);
+}
+
+.panel-related-actions,
+.panel-notes-head,
+.panel-note-editor-actions,
+.panel-note-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.panel-related-actions {
+  padding-top: 8px;
+}
+
+/* 常驻「按名字找定义」：空面板时也可见，所以样式独立于 `.panel-related`。 */
+.panel-find {
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
+}
+
+.panel-find > .panel-section-title {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 600;
+}
+
+.panel-find-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.panel-find-input {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 2px;
+}
+
+.panel-find-input:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.panel-find-go {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 相关跳转里的「按名字搜」：输入即列候选，跳转不离开面板。 */
+.panel-proposals {
+  padding-top: 6px;
+}
+
+.panel-proposal-status {
+  padding-top: 4px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+}
+
+.panel-proposal-list {
+  max-height: 320px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.panel-proposal {
+  margin: 0;
+  padding: 0;
+}
+
+.panel-proposal-open {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--vscode-foreground);
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.panel-proposal-open:hover,
+.panel-proposal-open:focus {
+  background: var(--vscode-list-hoverBackground);
+  border-color: var(--vscode-list-hoverBorder, transparent);
+  outline: none;
+}
+
+.panel-proposal-name {
+  font-family: var(--vscode-editor-font-family, monospace);
+  overflow-wrap: anywhere;
+}
+
+.panel-proposal-path {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.panel-proposal-sig {
+  color: var(--vscode-descriptionForeground);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.88em;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+/* 调用点（不是定义）用弱化样式：用户搜函数名时先看定义。 */
+.panel-proposal.is-usage .panel-proposal-name {
+  font-weight: 400;
+}
+
+.panel-proposal-tag {
+  align-self: flex-start;
+  padding: 0 4px;
+  color: var(--vscode-badge-foreground);
+  font-size: 0.8em;
+  background: var(--vscode-badge-background);
+  border-radius: 2px;
+}
+
+.panel-notes-head {
+  justify-content: space-between;
+}
+
+.panel-notes-head .panel-section-title {
+  margin: 0;
+}
+
+.panel-note-status,
+.panel-note-empty,
+.panel-note-meta,
+.panel-note-draft-status {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+}
+
+.panel-note-empty,
+.panel-note-status {
+  margin: 8px 0;
+}
+
+.panel-note {
+  border-left: 2px solid var(--vscode-textBlockQuote-border, var(--vscode-panel-border));
+  margin-top: 10px;
+  padding: 0 0 0 10px;
+}
+
+.panel-note-text {
+  margin: 0 0 5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.panel-note-action {
+  padding: 0 3px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+}
+
+.panel-note-editor {
+  margin-top: 12px;
+}
+
+.panel-note-editor-label {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.panel-note-input {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 90px;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-widget-border));
+  border-radius: 3px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+  line-height: 1.5;
+}
+
+.panel-note-input::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+
+.panel-note-input:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.panel-note-editor-actions {
+  margin-top: 6px;
+}
+
+.panel-note-save {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.panel-note-save:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
 .panel-history-reference {
   display: inline-block;
   margin-inline-start: 9px;
@@ -389,6 +663,37 @@ body {
 
 .panel-call-site:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
+}
+
+.panel-call-site-item {
+  margin-top: 8px;
+}
+
+.panel-call-preview {
+  margin: 5px 0;
+  padding: 7px 9px;
+  border-radius: 3px;
+  background: var(--vscode-textCodeBlock-background, var(--vscode-editor-background));
+  color: var(--vscode-editor-foreground, var(--vscode-foreground));
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.92em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.panel-call-preview code {
+  font: inherit;
+}
+
+.panel-call-explanation {
+  margin: 5px 0 10px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.panel-usage-failed {
+  color: var(--vscode-descriptionForeground);
 }
 
 .panel-section-title {

@@ -60,6 +60,17 @@ export const SHORT_QUERY_MAX_CHARS = 64;
 /** 查询文本的硬上限。超长选区只取前若干字符，避免 prompt / 扫描被拖垮。 */
 export const MAX_QUERY_CHARS = 400;
 
+/**
+ * 规整一条用户查询：去掉首尾空白，并按 `MAX_QUERY_CHARS` 截断。
+ *
+ * 两个来源共用这一条口径——编辑器选区（`queryTextFrom`）与面板常驻输入框
+ * （`panel-model.ts` 的 `find-definition` 协议校验）。`Array.from` 按码点切分，
+ * 超长时不会把代理对截成半个字符。空输入（含纯空白）返回空串，由调用方提示。
+ */
+export function normalizeQuery(raw: string): string {
+  return Array.from(raw.trim()).slice(0, MAX_QUERY_CHARS).join('');
+}
+
 /** 候选签名在 prompt 里的字符上限（一行）。 */
 export const PROMPT_SIGNATURE_CHARS = 120;
 
@@ -67,6 +78,9 @@ export const PROMPT_SIGNATURE_CHARS = 120;
 export const CANDIDATE_EXTENSIONS: readonly string[] = Object.freeze([
   'cpp', 'h', 'hpp', 'c', 'hh', 'cc', 'cxx',
   'ts', 'tsx', 'js', 'jsx', 'py', 'go',
+  // ArkTS：应用侧实现常在 `.ets`。`UIAbility` 这类 API 的权威声明在 `.d.ts`，
+  // 它按扩展名算 `ts`，早已在列表里。
+  'ets',
 ]);
 
 /**
@@ -87,6 +101,12 @@ const EXCLUDED_SEGMENTS: readonly string[] = Object.freeze([
  * `fsPath` 是给 vscode 层跳转用的绝对路径；core 只当它是不透明字符串，不解析。
  */
 export interface FuzzyCandidate {
+  /** Live search snapshot of the complete trimmed line, never sent to the webview. */
+  sourceDigest?: string;
+  /** Extra lines needed to prove the complete declaration, including split return types. */
+  declaratorSnapshot?: { before: number; after: number; digest: string };
+  /** Host-only root URI identity. Never accept a root supplied by the webview. */
+  searchRoot?: string;
   id: string;
   name: string;
   /** 符号种类（function / method / class / struct / enum / macro / …）。 */
@@ -108,8 +128,19 @@ export interface FuzzyCandidate {
   workspacePath?: string;
   /** 绝对文件路径（仅 vscode 层跳转用，core 不依赖它）。 */
   fsPath?: string;
+  /** Original VS Code URI (including a remote workspace authority). */
+  targetUri?: string;
+  /** Exact identifier reported by a language provider, which may resolve an alias. */
+  selectedText?: string;
   /** tags 的行号可能滞后于源码，且没有符号列号。 */
   fromTagIndex?: boolean;
+  /**
+   * tags 索引里的外层作用域（`class:` / `namespace:` 的值，不含自身）。
+   *
+   * 只用于限定名查询的打分：索引里方法登记裸名 + 作用域，用户输入的却是
+   * `UIAbility::OnBackground` 这种限定名。见 `scopedNameScore`。
+   */
+  scope?: string | null;
   /**
    * 权威候选：来自语言服务对**当前光标位置**的定义解析，不是名字匹配猜出来的。
    *
@@ -120,6 +151,11 @@ export interface FuzzyCandidate {
    * 排序时 `pinned` 永远在非 `pinned` 之前，见 `rankCandidates`。
    */
   pinned?: boolean;
+  /**
+   * 是否是使用点（调用/引用）而非定义。只有按名字全仓搜（`core/live-search.ts`）
+   * 会产生这类候选：它的结果来自逐行命中，天然混着定义和调用。缺省/`false` 表示定义。
+   */
+  usage?: boolean;
 }
 
 /** 一次按名字查询 tags 索引最多取几条候选（同名定义通常 1–5 条，67 条是极端）。 */
@@ -179,6 +215,18 @@ const SCORE_FUZZY_SPAN = 0.18;
 const BONUS_SAME_FILE = 0.03;
 const BONUS_PATH_MATCH = 0.02;
 
+/**
+ * 限定名（`UIAbility::OnBackground`）的 scope 匹配档位。
+ *
+ * 只用于 tags 索引的候选：索引里方法登记的是**裸名**（`OnBackground`）+ `scope:`
+ * （`OHOS::AbilityRuntime::UIAbility`），用户输入的却是限定名。仅靠「方法名相等」
+ * 会让 `OnBackground` 全仓几十条同名定义挤在同一个分数上；按末段类名相等
+ * （`UIAbility`）再分档，用户要找的那一条会稳定排在前面。
+ */
+const SCORE_SCOPED_EXACT = 0.9;
+const SCORE_SCOPED_OWNER = 0.86;
+const SCORE_SCOPED_BARE = 0.64;
+
 /** 长句里的标识符 token 匹配折扣：句子里的词只是线索，不能和整名匹配同权。 */
 const TOKEN_MATCH_DISCOUNT = 0.85;
 
@@ -208,7 +256,7 @@ function isSubsequence(query: string, text: string): boolean {
 /**
  * 把名字切成「词」：`ReadConfig` → `read` `config`，`read_config` → `read` `config`，
  * `HTTPResponse` → `http` `response`。用于驼峰/下划线缩写命中（例如 `rc` 命中
- * `ReadConfig`）。
+ * `ReadConfig`）。`::` 也按分隔符处理，`UIAbility` 仍是整词（没有大写转折点）。
  */
 function nameParts(name: string): string[] {
   return name
@@ -256,6 +304,36 @@ function scoreName(name: string, query: string): number {
 export function qualifiedNameSuffixes(name: string): string[] {
   const parts = name.split('::').map((part) => part.trim()).filter(Boolean);
   return parts.slice(1).map((_, i) => parts.slice(i + 1).join('::'));
+}
+
+/**
+ * ctags 条目在 `scope::name` 这层名字上的匹配强度（0 表示不命中）。
+ *
+ * 为什么不能只比 `name`：索引里方法登记的是**裸名**（`OnBackground`）加 `scope:`
+ * （`OHOS::AbilityRuntime::UIAbility`），而用户输入的是限定名
+ * `UIAbility::OnBackground`。裸名与整串当然不逐字相等，但方法名相等、且末段类名
+ * 相等——这正是用户在找一个特定类的方法的定义。
+ *
+ * 三档（从强到弱，见 `SCORE_SCOPED_*`）：
+ * - 作用域以查询给出的完整类路径结尾（`NS::UIAbility` 对 `UIAbility::On`
+ *   `NS::UIAbility` 也成立，因为单段路径就是末段）；
+ * - 只有末段类名相等（查询带了命名空间、而索引里的作用域不在同一命名空间下）；
+ * - 只有方法名相等（同名定义遍布全仓时排在更精确的条目之后）。
+ *
+ * `scope === ''` 时返回 0：没有作用域的条目（函数、宏）交给 `scoreName` 的常规
+ * 分档，不要因为恰好同名就把它们抬到限定名匹配的分数上。
+ */
+export function scopedNameScore(scope: string, name: string, query: string): number {
+  const parts = query.split('::').map((part) => part.trim()).filter(Boolean);
+  if (parts.length < 2 || scope === '') return 0;
+  const method = parts[parts.length - 1] ?? '';
+  const owner = parts[parts.length - 2] ?? '';
+  if (name !== method) return 0;
+  const ownerPath = parts.slice(0, -1).join('::');
+  if (scope === ownerPath || scope.endsWith('::' + ownerPath)) return SCORE_SCOPED_EXACT;
+  const scopeParts = scope.split('::');
+  if (scopeParts.at(-1) === owner) return SCORE_SCOPED_OWNER;
+  return SCORE_SCOPED_BARE;
 }
 
 /**
@@ -311,7 +389,13 @@ export function scoreCandidate(candidate: FuzzyCandidate, query: string): number
   const trimmed = query.trim();
   if (trimmed === '') return 0;
 
-  let best = scoreName(candidate.name, trimmed);
+  // 限定名查询（`UIAbility::OnBackground`）先看 tags 的作用域：
+  // 索引里的裸名 + `class:OHOS::AbilityRuntime::UIAbility` 只有在这一档才能被
+  // 「末段类名相等」精确命中，否则会与全仓几十条同名方法并列。
+  let best = candidate.scope == null
+    ? 0
+    : scopedNameScore(candidate.scope, candidate.name, trimmed);
+  if (best === 0) best = scoreName(candidate.name, trimmed);
   if (best === 0) {
     for (const token of identifierTokens(trimmed)) {
       const scored = scoreName(candidate.name, token) * TOKEN_MATCH_DISCOUNT;
@@ -383,7 +467,7 @@ export function rankCandidates(
   const seen = new Set<string>();
   const out: FuzzyCandidate[] = [];
   for (const { candidate } of scored) {
-    const key = `${candidate.workspacePath ?? candidate.path}:${candidate.line}`;
+    const key = `${candidate.targetUri ?? candidate.workspacePath ?? candidate.path}:${candidate.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(candidate);

@@ -105,6 +105,8 @@ export interface CompletionResult {
 }
 
 export interface CompleteOptions {
+  /** Host-only consent/freshness guard, invoked before every transport attempt including retries. */
+  assertMaySend?: () => void;
   messages: ChatMessage[];
   /**
    * 当前层。给了就按层取 max_tokens（再被 config.maxOutputTokens 封顶）；
@@ -307,6 +309,7 @@ export class LlmClient {
     let truncationRetried = false;
 
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt += 1) {
+      options.assertMaySend?.();
       try {
         const result = await this.completeOnce(attemptOptions);
         if (!options.signal?.aborted) this.onCompleted?.();

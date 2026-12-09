@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 
 import { toReadingGraph } from '../../src/core/project/graph.ts';
 import type { GraphCallSite } from '../../src/core/project/graph.ts';
-import { MAX_GRAPH_EDGES } from '../../src/core/project/types.ts';
+import { MAX_GRAPH_EDGES, MAX_GRAPH_NODES } from '../../src/core/project/types.ts';
 import type { CallGroup, CallSectionState } from '../../src/core/panel-model.ts';
 
 const SUBJECT = { symbolId: 's', name: 'Dispatch', relPath: 'src/dispatch.cpp', line: 40 };
@@ -58,7 +58,8 @@ test('toReadingGraph：入边方向是「调用者 → 当前符号」，带证�
   assert.equal(graph.evidence, 'static');
   const edge = graph.edges[0];
   assert.equal(edge?.label, '调用');
-  assert.deepEqual(edge?.evidence, { path: 'src/main.cpp', line: 88 });
+  assert.equal(edge?.navigationId, 'i1');
+  assert.deepEqual(edge?.evidence, { id: 'i1', path: 'src/main.cpp', line: 88 });
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   assert.equal(byId.get(edge!.from)?.name, 'Loop');
   assert.equal(byId.get(edge!.to)?.name, 'Dispatch');
@@ -83,7 +84,8 @@ test('toReadingGraph：出边方向是「当前符号 → 被调用者」，优�
   assert.equal(target?.name, 'Consume');
   // 节点落在定义位置，边仍指回调用点。
   assert.equal(target?.path, 'src/consume.cpp');
-  assert.deepEqual(edge?.evidence, { path: 'src/dispatch.cpp', line: 52 });
+  assert.equal(edge?.navigationId, 'd1');
+  assert.deepEqual(edge?.evidence, { id: 'o1', path: 'src/dispatch.cpp', line: 52 });
 });
 
 test('toReadingGraph：部分边有证据时等级为 partial', () => {
@@ -128,7 +130,9 @@ test('toReadingGraph：超过边上限时截断，节点数不超过边用到的
   }
   const graph = toReadingGraph({ subject: SUBJECT, incoming: ready(groups), site: sites(table) });
   assert.ok(graph !== null);
-  assert.equal(graph.edges.length, MAX_GRAPH_EDGES);
+  assert.equal(graph.edges.length, Math.min(MAX_GRAPH_EDGES, MAX_GRAPH_NODES - 1));
+  const ids = new Set(graph.nodes.map((node) => node.id));
+  assert.ok(graph.edges.every((edge) => ids.has(edge.from) && ids.has(edge.to)));
   // 每个节点都被至少一条留下的边引用。
   const referenced = new Set(graph.edges.flatMap((edge) => [edge.from, edge.to]));
   for (const node of graph.nodes) assert.ok(referenced.has(node.id), `节点 ${node.id} 没有边`);

@@ -1,6 +1,5 @@
 /**
- * 面板符号的「代码已变更」事实链：`bodyHash` 从命令层算起，到 `panel-model.ts` 的
- * 判定为止。
+ * 兼容面板符号的「代码已变更」纯模型，以及旧命令转入当前选区的行为。
  *
  * 要防的缺陷（都已核实存在过）：
  * 1. `panelSymbolOfRef` 里 `bodyHash` 硬编码成 `null`，于是 `toRenderTree` 的
@@ -14,9 +13,8 @@
  * 本文件**不修改** `test/unit/panel-model.test.ts` 的既有断言：那份文件正被并行改动，
  * 新增用例集中放在这里，避免与别人的 kind/副标题用例互相踩。
  *
- * 命令层（`src/vscode/commands.ts`）用 `module.register` 把 `'vscode'` 换成最小桩后
- * 真的走 `registerCommands`，验证它确实把光标/链接处的近似函数体算成了 bodyHash，
- * 而不是停留在「模型能接收」这一层。
+ * 命令层用最小 vscode 桩真实执行 registerCommands。单面板版本不再从旧符号参数或
+ * 光标构造符号讲解；这些入口只能委托当前选区分析，不能带回旧符号状态。
  */
 
 import test from 'node:test';
@@ -79,7 +77,6 @@ interface VscodeStub {
 
 /** 延迟导入 core（core 不依赖 vscode，但仍保持与命令层测试同一加载顺序）。 */
 const modelPromise = import('../../src/core/panel-model.ts');
-const keyPromise = import('../../src/core/cache/key.ts');
 
 test('panelSymbolOfRef：传入非空 bodyHash 原样写入', async () => {
   const { panelSymbolOfRef } = await modelPromise;
@@ -192,7 +189,7 @@ test('layerStateForUnsupported：拿不到 languageId（null / 空串）→ null
 });
 
 /* ------------------------------------------------------------------ */
-/* 4. 命令层：真的把近似函数体算成 bodyHash 并传给 PanelSymbol          */
+/* 4. 命令层：旧符号事实不得绕过统一选区入口                            */
 /* ------------------------------------------------------------------ */
 
 interface FakeDocOptions {
@@ -226,6 +223,7 @@ function fakeDocument(opts: FakeDocOptions): Record<string, unknown> {
 
 interface Harness {
   stub: VscodeStub;
+  analyses: string[];
   opened: { symbolId: string; bodyHash: string | null; languageId?: string; relPath: string }[];
   relations: { symbolId: string; bodyHash: string | null }[];
   statuses: { status: string; detail: string | undefined }[];
@@ -238,6 +236,7 @@ async function makeHarness(): Promise<Harness> {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const opened: Harness['opened'] = [];
   const relations: Harness['relations'] = [];
+  const analyses: string[] = [];
   const statuses: Harness['statuses'] = [];
 
   const stubModule = (await import('vscode')) as unknown as VscodeStub;
@@ -253,6 +252,7 @@ async function makeHarness(): Promise<Harness> {
     },
     secrets: {} as never,
     output: {} as never,
+    analyzeCode: async (kind: string) => { analyses.push(kind); },
     openPanel: (symbol: { symbolId: string; bodyHash: string | null; languageId?: string; relPath: string }) => {
       opened.push({
         symbolId: symbol.symbolId,
@@ -272,6 +272,7 @@ async function makeHarness(): Promise<Harness> {
 
   return {
     stub: stubModule,
+    analyses,
     opened,
     relations,
     statuses,
@@ -288,69 +289,52 @@ async function makeHarness(): Promise<Harness> {
 
 const BODY_LINES = ['void Foo() {', '  int x = 1;', '}', '', 'int other;'];
 
-test('命令层（光标路径）：openPanel 带完整源码指纹和 URI 符号身份', async () => {
+test('命令层（光标路径）：openPanel 不读取旧符号事实，只委托选区一次', async () => {
   const harness = await makeHarness();
   const doc = fakeDocument({ lines: BODY_LINES, languageId: 'cpp', word: 'Foo', line0: 0 });
+  doc.getWordRangeAtPosition = () => assert.fail('兼容命令不能再解析光标符号');
   harness.setEditor({ document: doc, selection: { active: { line: 0, character: 2 } } });
 
   await harness.invoke('hoverAi.openPanel', []);
 
-  assert.equal(harness.opened.length, 1);
-  const { createHash } = await import('node:crypto');
-  const expected = createHash('sha256').update(BODY_LINES.join('\n')).digest('hex');
-  assert.equal(harness.opened[0]?.bodyHash, expected);
-  assert.equal(harness.opened[0]?.symbolId, JSON.stringify(['file:///src/foo.cpp', 1, 0, 'Foo']));
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
-test('命令层：函数体改一个 token → bodyHash 变，但 symbolId 不变（主键稳定）', async () => {
-
-  const harnessA = await makeHarness();
-  harnessA.setEditor({
-    document: fakeDocument({ lines: BODY_LINES, languageId: 'cpp', word: 'Foo', line0: 0 }),
-    selection: { active: { line: 0, character: 2 } },
-  });
-  await harnessA.invoke('hoverAi.openPanel', []);
-
-  const editedLines = ['void Foo() {', '  int x = 2;', '}', '', 'int other;'];
-  const harnessB = await makeHarness();
-  harnessB.setEditor({
-    document: fakeDocument({ lines: editedLines, languageId: 'cpp', word: 'Foo', line0: 0 }),
-    selection: { active: { line: 0, character: 2 } },
-  });
-  await harnessB.invoke('hoverAi.openPanel', []);
-
-  const before = harnessA.opened[0];
-  const after = harnessB.opened[0];
-  assert.ok(before !== undefined && after !== undefined);
-  assert.notEqual(before.bodyHash, after.bodyHash, '改 token 必须改变哈希');
-  assert.equal(before.symbolId, after.symbolId, '哈希变化不得改变身份');
-  // 有一侧显式为 null 就说明没真的算出来，上面的 notEqual 会「假通过」。
-  assert.notEqual(before.bodyHash, null);
-  assert.notEqual(after.bodyHash, null);
+test('命令层：旧链接的符号与源码指纹不会参与选区目标选择', async () => {
+  const harness = await makeHarness();
+  const staleFacts = {
+    get relPath(): never { return assert.fail('不能读取旧路径'); },
+    get name(): never { return assert.fail('不能读取旧名称'); },
+    get bodyHash(): never { return assert.fail('不能读取旧源码指纹'); },
+  };
+  await harness.invoke('hoverAi.openPanel', [staleFacts]);
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
-test('命令层（链接路径）：文件已打开时按链接定义行算 bodyHash', async () => {
+test('命令层（链接路径）：文件已打开也不会恢复旧符号讲解', async () => {
   const harness = await makeHarness();
   const doc = fakeDocument({ lines: BODY_LINES, languageId: 'cpp', word: 'Foo', line0: 0 });
-  // 链接路径不读光标，而是到已打开文档里按 relPath 找。
+  doc.lineAt = () => assert.fail('兼容命令不能读取旧链接文件来计算源码指纹');
   harness.stub.workspace.textDocuments.length = 0;
   harness.stub.workspace.textDocuments.push(doc);
 
   await harness.invoke('hoverAi.openPanel', [{ relPath: 'src/foo.cpp', line: 1, name: 'Foo' }]);
 
-  const { bodyHash } = await keyPromise;
-  assert.equal(harness.opened[0]?.bodyHash, bodyHash('', 'void Foo() {\n  int x = 1;\n}'));
-  assert.equal(harness.opened[0]?.symbolId, 'src/foo.cpp||Foo');
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
-test('命令层（链接路径）：文件未打开 → bodyHash 为 null，不编造', async () => {
+test('命令层（链接路径）：文件未打开也只委托当前选区', async () => {
   const harness = await makeHarness();
   harness.stub.workspace.textDocuments.length = 0;
   await harness.invoke('hoverAi.openPanel', [{ relPath: 'src/foo.cpp', line: 1, name: 'Foo' }]);
-  assert.equal(harness.opened[0]?.bodyHash, null);
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.opened, []);
 });
 
-test('命令层：showRelations 在 ArkTS 的 L3 上被拦住，不调钩子（01 §6.5）', async () => {
+test('命令层：旧 showRelations 的语言判定由统一选区入口负责', async () => {
   const harness = await makeHarness();
   harness.setEditor({
     document: fakeDocument({
@@ -365,13 +349,12 @@ test('命令层：showRelations 在 ArkTS 的 L3 上被拦住，不调钩子（0
 
   await harness.invoke('hoverAi.showRelations', []);
 
-  assert.equal(harness.relations.length, 0, 'ArkTS 的 L3 不应发起请求');
-  const last = harness.statuses.at(-1);
-  assert.equal(last?.status, 'offline');
-  assert.equal(last?.detail, '当前语言暂不支持调用关系');
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.relations, [], '不能恢复旧的独立L3讲解');
+  assert.deepEqual(harness.statuses, []);
 });
 
-test('命令层：showRelations 在 C++ 上照常调钩子（L3 支持的不能误置灰）', async () => {
+test('命令层：C++ 的旧 showRelations 也只触发当前选区分析一次', async () => {
   const harness = await makeHarness();
   harness.setEditor({
     document: fakeDocument({ lines: BODY_LINES, languageId: 'cpp', word: 'Foo', line0: 0 }),
@@ -380,6 +363,6 @@ test('命令层：showRelations 在 C++ 上照常调钩子（L3 支持的不能�
 
   await harness.invoke('hoverAi.showRelations', []);
 
-  assert.equal(harness.relations.length, 1, 'C++ 的 L3 必须正常进入请求');
-  assert.equal(harness.relations[0]?.symbolId, JSON.stringify(['file:///src/foo.cpp', 1, 0, 'Foo']));
+  assert.deepEqual(harness.analyses, ['selection']);
+  assert.deepEqual(harness.relations, []);
 });

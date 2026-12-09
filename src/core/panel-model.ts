@@ -17,8 +17,10 @@
 
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
+import { normalizeQuery } from './fuzzy.ts';
 import type { CodeAnalysisKind, CodeAnalysisResult } from './code-analysis.ts';
 import type { ReadingGraph } from './project/types.ts';
+import type { SelectionNote, SelectionNoteAnchor } from './selection-notes.ts';
 
 /* ------------------------------------------------------------------ */
 /* 一、数据结构（03 §4.2 / §4.3 / §4.4）                                */
@@ -241,6 +243,8 @@ export interface CallSite {
   id: string;
   label: string;
   column: number;
+  preview?: string;
+  explanation?: string;
 }
 
 export interface CallGroup {
@@ -252,13 +256,13 @@ export interface CallGroup {
 export type CallSectionState =
   | { kind: 'loading' }
   | { kind: 'message'; message: string }
-  | { kind: 'ready'; groups: CallGroup[] };
+  | { kind: 'ready'; groups: CallGroup[]; explanationStatus?: 'loading' | 'ready' | 'failed'; explanationMessage?: string };
 
 /**
  * 小图在面板上的三种形态。
  *
  * `graph` 里的节点 id 与 `CallSite.id` 无关（那是调用点，这是符号位置），所以点节点
- * 走的是另一条消息 `jump-to-graph-node`，由控制器把 `path:line` 翻成真位置。
+ * 与调用列表一样用宿主签发的调用位置 ID；显示路径不用于重建 URI。
  */
 export type CallGraphState =
   | { kind: 'loading' }
@@ -274,11 +278,25 @@ export type PanelCodeAnalysis = { id: number; kind: CodeAnalysisKind; subtitle: 
 );
 
 export interface PanelState {
+  /** Keep the current selection until the user explicitly resumes following the editor. */
+  pinned: boolean;
+  /** Notes are local and tied to the selected source, independently of AI availability. */
+  notes?: {
+    anchor: SelectionNoteAnchor;
+    items: SelectionNote[];
+    status: 'loading' | 'ready' | 'saving' | 'error';
+    error?: string;
+  };
   symbol: PanelSymbol | null;
   needsRefresh?: boolean;
   codeAnalysis?: PanelCodeAnalysis;
   incomingCalls?: CallSectionState;
   outgoingCalls?: CallSectionState;
+  relatedRanking?: {
+    status: 'running' | 'ready' | 'fallback';
+    links?: readonly { id: string; label: string; reason: string }[];
+    note?: string;
+  };
   /**
    * 调用关系的小图（`core/project/graph.ts`）。只在**有证据的边**存在时出现——
    * `null` / 缺省即「这张图不值得画」，webview 不显示图区。
@@ -415,6 +433,7 @@ function skeletonLayers(): Record<PanelLayer, LayerState> {
 
 export function initialState(): PanelState {
   return {
+    pinned: false,
     symbol: null,
     layers: skeletonLayers(),
     turns: [],
@@ -465,6 +484,7 @@ export function switchSymbol(state: PanelState, next: PanelSymbol): PanelState {
 
   return {
     symbol: next,
+    pinned: state.pinned,
     // 新符号的层内容一律重来：旧符号的 L2 文本挂到新符号上是错误内容。
     layers: skeletonLayers(),
     turns: restored !== undefined && restored.symbol.symbolId === next.symbolId ? restored.turns : [],
@@ -678,21 +698,40 @@ export function needsStaleBadge(turn: ChatTurn, currentBodyHash: string | null):
 
 /** webview 消息的类型（扩展 ↔ webview 双向）。 */
 export type PanelInboundMessage =
+  | { type: 'toggle-pin' }
+  | { type: 'configure-connection' }
+  | { type: 'save-note'; anchorKey: string; text: string; id?: string }
+  | { type: 'delete-note'; anchorKey: string; id: string }
+  | { type: 'find-related-definition' | 'rank-related-definition' }
+  /**
+   * 面板常驻输入框：按用户**手输的查询**查找定义并跳转。
+   *
+   * 与 `find-related-definition` 的区别是查询来源：那条依赖编辑器里已有的选区/光标
+   * （扩展侧 `hoverAi.gotoFuzzy` 读 `activeTextEditor`），而这条不要求任何选区——
+   * 面板里输入 `UIAbility::OnBackground` 就能直接查。
+   */
+  | { type: 'find-definition'; query: string }
+  /**
+   * 相关跳转里的输入框：边输入边搜，返回**候选列表**而不是直接跳转。
+   *
+   * 与 `find-definition` 的区别是交互形态：那条是「按一次 → 扩展侧弹 QuickPick」，
+   * 这条是「每敲一个字 → 扩展侧把命中推回面板」，候选留在面板里由用户点选。
+   * 面板是阅读时的主要窗口，跳转候选留在面板里比弹一个系统 QuickPick 更不打断。
+   *
+   * `query === ''` 是合法的：用户在清空输入，扩展侧据此取消在跑的搜索并把列表清空。
+   * 其余口径与 `find-definition` 一致（去首尾空白、按 `MAX_QUERY_CHARS` 截断）。
+   */
+  | { type: 'find-proposals'; query: string }
+  | { type: 'filter-proposals' | 'restore-proposals'; query: string }
+  | { type: 'filter-related' | 'restore-related' }
+  /** 只接受宿主签发的候选 ID；显示用的路径与行号不参与跳转。 */
+  | { type: 'open-proposal'; targetId: string }
   | { type: 'ready' }
   | { type: 'ask'; question: string }
   | { type: 'retry'; layer: PanelLayer }
   | { type: 'locate' }
   | { type: 'refresh-calls' }
   | { type: 'jump-to-call'; id: string }
-  /**
-   * 点了小图上的节点：`path` 是相对工作区根的路径，`line` 是 1-based 行号。
-   *
-   * 为什么不复用 `jump-to-call`：那里传的是扩展侧发出去时才知道的 site id，
-   * 而小图的节点来自 `ReadingGraph`（已翻译成相对路径），webview 手上没有 id，
-   * 只有它正在显示的那份位置。让 webview 把位置原样传回来，扩展侧再校验路径
-   * 是否真在工作区里——不信任 webview 给的字符串直接拼 `Uri`。
-   */
-  | { type: 'jump-to-graph-node'; path: string; line: number }
   | { type: 'copy' }
   | { type: 'clear-chat' }
   | { type: 'close-code-analysis' }
@@ -714,7 +753,56 @@ export type PanelOutboundMessage =
   | { type: 'state'; payload: PanelState }
   | { type: 'append'; layer: PanelLayer; payload: LayerState }
   | { type: 'focus-input'; presets: string[] }
+  /**
+   * 按名字搜的候选列表（对应入站 `find-proposals`）。
+   *
+   * - `query` 回传产生这批候选的查询：webview 用它丢弃迟到的旧结果（用户已经改了
+   *   输入，旧列表不该盖掉新的）。空串表示「已清空搜索」。
+   * - `items` 是排好序的候选（先定义、后调用），webview 原样按序渲染。
+   * - `status` 区分「搜完了」与「还在搜」：`loading` 时列表可以保留上一次的结果，
+   *   只把状态行改成「搜索中…」，避免列表在相邻两次搜索之间闪空白。
+   * - `no-scope` 是「算不出搜索根」（没打开工作区也没打开文件），与 `failed`
+   *   （ripgrep 起不来）**不能混用**：一个该提示「先打开工作区」，另一个该提示
+   *   「没有可用的搜索工具」。
+   */
+  | {
+    type: 'find-proposals';
+    query: string;
+    status: 'loading' | 'ready' | 'failed' | 'no-scope';
+    items: readonly ProposalItem[];
+    filter?: 'running' | 'applied';
+    filterNote?: string;
+    filterReasons?: Readonly<Record<string, string>>;
+  }
   | { type: 'error'; message: string };
+
+/**
+ * 候选项在协议里的形状。
+ *
+ * 与 `core/fuzzy.ts` 的 `FuzzyCandidate` 的区别：这里**不带** `fsPath`，只给相对
+ * 工作区根的 `path`。webview 点击时只回传候选 ID，少传
+ * 一份宿主路径信息也少一个信任面。`column` 带上是因为标签页定位比只给行号准。
+ */
+export interface ProposalItem {
+  /** Session-local opaque root identity; never an absolute path. */
+  scopeId?: string;
+  /** 只在签发此结果的面板与查询中有效。 */
+  targetId: string;
+  /** 符号的完整名字（含 `::` 限定）。 */
+  name: string;
+  /** 相对工作区根的 POSIX 路径。 */
+  path: string;
+  /** 1-based 行号。 */
+  line: number;
+  /** 1-based 列号；缺省按 1 处理。 */
+  column?: number;
+  /** 一行签名，给用户判断用。 */
+  signature: string;
+  /** 符号种类（function / method / class / …）。 */
+  kind: string;
+  /** 是否是使用点（调用/引用）而非定义。 */
+  usage: boolean;
+}
 
 /** `typeof value === 'object' && value !== null` 且不是数组的收窄谓词。 */
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -748,22 +836,6 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 /**
- * 小图节点回传的路径：只接受**工作区内的相对路径**。
- *
- * 拒绝绝对路径、反斜杠、盘符/协议里的冒号与 `..` 段——这几类拼进
- * `vscode.Uri.joinPath` 就能指到工作区之外。webview 是不可信输入，校验放在这里，
- * 与 `workspaceDocumentUri` 对命令链接的口径一致。
- */
-function graphNodePath(value: unknown): string | null {
-  const path = nonEmptyString(value);
-  if (path === null) return null;
-  if (path.startsWith('/') || /[\\:]/.test(path)) return null;
-  const segments = path.split('/');
-  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
-  return path;
-}
-
-/**
  * 解析来自 webview 的消息。非法消息返回 null（**不抛错**，webview 是不可信输入）。
  *
  * 来源与依据：
@@ -784,9 +856,28 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
   if (typeof type !== 'string') return null;
 
   switch (type) {
+    case 'save-note': {
+      const anchorKey = nonEmptyString(raw['anchorKey']);
+      const text = raw['text'];
+      const id = raw['id'];
+      if (anchorKey === null || typeof text !== 'string' || text.trim() === '' || text.length > 20_000
+        || (id !== undefined && (typeof id !== 'string' || id.trim() === ''))) return null;
+      return { type, anchorKey, text, ...(typeof id === 'string' ? { id } : {}) };
+    }
+    case 'delete-note': {
+      const anchorKey = nonEmptyString(raw['anchorKey']);
+      const id = nonEmptyString(raw['id']);
+      return anchorKey === null || id === null ? null : { type, anchorKey, id };
+    }
     case 'ready':
+    case 'toggle-pin':
+    case 'configure-connection':
+    case 'find-related-definition':
+    case 'rank-related-definition':
     case 'locate':
     case 'refresh-calls':
+    case 'filter-related':
+    case 'restore-related':
     case 'copy':
     case 'clear-chat':
     case 'close-code-analysis':
@@ -797,6 +888,32 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'ask': {
       const question = nonEmptyString(raw['question']);
       return question === null ? null : { type: 'ask', question };
+    }
+
+    case 'find-definition': {
+      // 与 `ask` 同一口径：去首尾空白、纯空白视为空。查询有硬上限（`normalizeQuery`
+      // 的 `MAX_QUERY_CHARS`），超长输入在这里先截断，不把整个粘贴内容送进索引/扫描。
+      const query = nonEmptyString(raw['query']);
+      return query === null ? null : { type: 'find-definition', query: normalizeQuery(query) };
+    }
+
+    case 'find-proposals': {
+      // 与 `find-definition` 唯一的差别：**空串合法**（用户在清空输入、要撤掉列表）。
+      // 其余走同一套截断口径；非字符串仍然拒绝——那是 webview 的 bug，不该静默当成空。
+      const value = raw['query'];
+      if (typeof value !== 'string') return null;
+      return { type: 'find-proposals', query: normalizeQuery(value) };
+    }
+
+    case 'filter-proposals':
+    case 'restore-proposals': {
+      const query = nonEmptyString(raw['query']);
+      return query === null ? null : { type, query: normalizeQuery(query) };
+    }
+
+    case 'open-proposal': {
+      const targetId = nonEmptyString(raw['targetId']);
+      return targetId === null || targetId.length > 128 ? null : { type: 'open-proposal', targetId };
     }
 
     case 'retry': {
@@ -812,12 +929,6 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
     case 'jump-to-call': {
       const id = nonEmptyString(raw['id']);
       return id === null ? null : { type, id };
-    }
-    case 'jump-to-graph-node': {
-      const path = graphNodePath(raw['path']);
-      const line = raw['line'];
-      if (path === null || typeof line !== 'number' || !Number.isInteger(line) || line <= 0) return null;
-      return { type, path, line };
     }
     case 'jump-to-selection-line': {
       const line = raw['line'];

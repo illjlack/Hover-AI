@@ -52,6 +52,7 @@ export type CommandHandler = (...args: unknown[]) => void | Promise<void>;
  * 状态栏提示，不抛错、不假装成功。
  */
 export interface CommandDeps {
+  openConnectionConfig?: () => Promise<void>;
   /**
    * 当前配置快照。用 getter 而不是值：命令执行时才是最新配置，
    * 用户在设置里改了值再点命令，不会拿到激活那一刻的旧快照。
@@ -59,7 +60,7 @@ export interface CommandDeps {
   getConfig(): HoverAiConfigSnapshot;
   selectConnection(provider: ConnectionProvider): Promise<void>;
   selectOpenAiModel(selection: OpenAiModelSelection, validatedKey: string): Promise<void>;
-  analyzeCode(kind: CodeAnalysisKind): Promise<void>;
+  analyzeCode(kind: CodeAnalysisKind, explicitRelations?: boolean): Promise<void>;
   logger: Logger;
   /**
    * 状态栏。03 §3.4 要求「命令面板入口必须给反馈」（例如 `retryThis` 在没有可重试
@@ -449,6 +450,7 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
   'hoverAi.explainSelection': (deps) => () => deps.analyzeCode('selection'),
   'hoverAi.explainSelectionHistory': (deps) => () => deps.analyzeCode('history'),
   'hoverAi.configureConnection': (deps) => {
+    if (deps.openConnectionConfig !== undefined) return () => deps.openConnectionConfig!();
     let configuring = false;
     return async () => {
       if (configuring) return;
@@ -537,6 +539,7 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
     };
   },
   'hoverAi.selectOpenAiModel': (deps) => {
+    if (deps.openConnectionConfig !== undefined) return () => deps.openConnectionConfig!();
     let choosing = false;
     return async () => {
       if (choosing) return;
@@ -613,66 +616,7 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
    * 注入 `deps.explainSymbol` 时先问它：`true` = 已处理（不再重复触发），`false` = 退回
    * 通用路径。钩子抛错时同样退回通用路径，并对错误记 warn（不让命令整体失败）。
    */
-  'hoverAi.explainSymbol': (deps) => async () => {
-    const editor = vscode.window.activeTextEditor;
-    if (editor?.selection.isEmpty === false && isCpp(editor.document)) {
-      await deps.analyzeCode('selection');
-      return;
-    }
-    /**
-     * 把状态栏从 `querying` 临时态恢复成真实状态。
-     * 注入时交给 `extension.ts`（它知道网关结论与 clamp 提示）；未注入时兜底成 `ready`。
-     * **每一个出口都要走它**：否则「查询中」会永久挂在状态栏上（M3 的真实缺陷）。
-     */
-    const settle = (): void => {
-      if (deps.settleStatus !== undefined) deps.settleStatus();
-      else deps.statusBar.set('ready');
-    };
-
-    const resolved = cursorAnchor();
-    if (resolved.kind !== 'ok') {
-      // 先 settle 再写这条明确提示：settle 会把状态栏重绘成「上一次的真实状态」，
-      // 它代表的是「命令结束后回到什么」，而这里的提示是本次命令的结论，必须后写才不被覆盖。
-      settle();
-      deps.statusBar.set(
-        'offline',
-        resolved.kind === 'no-editor'
-          ? '当前没有打开的编辑器，无法解释符号'
-          : '光标处没有可解释的符号',
-      );
-      return;
-    }
-
-    const { relPath, line, word } = resolved.anchor;
-    deps.logger.info('command.explainSymbol', { relPath, line, word });
-
-    // 只做「我已收到指令」的即时反馈；最终状态归 `extension.ts` 的探测流程。
-    deps.statusBar.set('querying', describeAnchor(relPath, line, word));
-
-    if (deps.explainSymbol !== undefined) {
-      let handled = false;
-      try {
-        handled = await deps.explainSymbol();
-      } catch (err) {
-        deps.logger.warn('command.explainSymbol.hook-failed', {
-          error: err instanceof Error ? err.message : 'unknown',
-        });
-      }
-      if (handled) {
-        settle();
-        return;
-      }
-    }
-
-    try {
-      await vscode.commands.executeCommand('editor.action.showHover');
-    } finally {
-      // `showHover` 在没有编辑器焦点时可能 reject（见 `extension.ts` 的已知限制说明）；
-      // 用 finally 保证抛错也不会把状态栏留在「查询中」。
-      settle();
-    }
-  },
-
+  'hoverAi.explainSymbol': (deps) => async () => { await deps.analyzeCode('selection'); },
   /**
    * 设置网关令牌（`03` §6.1 的引导流程）。
    *
@@ -681,6 +625,7 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
    * 令牌本体不出现在日志、输出通道或任何错误消息里（`code` 只记事件名与空字段）。
    */
   'hoverAi.setToken': (deps) => async () => {
+    if (deps.openConnectionConfig !== undefined) { await deps.openConnectionConfig(); return; }
     const input = await promptGatewayToken();
 
     // 两段判定缺一不可：第一段让 TS 把类型收窄成 string，第二段挡住纯空白输入。
@@ -755,51 +700,8 @@ const M3_HANDLERS: Readonly<Record<M3CommandId, (deps: CommandDeps) => CommandHa
    * `showHover`，由 provider 重新走一遍 core 的路径。找不到锚点时**不动作**并在状态栏
    * 说明原因（悬停内的链接仍静默，因为卡片本身就是上下文）。
    */
-  'hoverAi.retryThis': (deps) => async () => {
-    // 与 `explainSymbol` 同一套「出口必须收尾」的约定：任何 return 之前都要把
-    // `querying` 恢复掉，否则状态栏会永久转圈。
-    const settle = (): void => {
-      if (deps.settleStatus !== undefined) deps.settleStatus();
-      else deps.statusBar.set('ready');
-    };
+  'hoverAi.retryThis': (deps) => async () => { await deps.analyzeCode('selection'); },
 
-    // 两种「没有」在这里合并成同一句提示：命令面板入口只需要告诉用户
-    // 「现在没得重试」，区分原因对用户没有额外行动价值（03 §3.4）。
-    const resolved = cursorAnchor();
-    if (resolved.kind !== 'ok') {
-      // 顺序与 `explainSymbol` 一致：先 settle 回到「命令结束后该是什么状态」，
-      // 再写本次命令的结论，避免收尾把提示覆盖掉。
-      settle();
-      deps.statusBar.set('offline', '光标不在可重试的符号上');
-      return;
-    }
-
-    const { relPath, line, word } = resolved.anchor;
-    deps.logger.info('command.retryThis', { relPath, line, word });
-
-    deps.statusBar.set('querying', describeAnchor(relPath, line, word));
-
-    if (deps.retryThis !== undefined) {
-      let handled = false;
-      try {
-        handled = await deps.retryThis();
-      } catch (err) {
-        deps.logger.warn('command.retryThis.hook-failed', {
-          error: err instanceof Error ? err.message : 'unknown',
-        });
-      }
-      if (handled) {
-        settle();
-        return;
-      }
-    }
-
-    try {
-      await vscode.commands.executeCommand('editor.action.showHover');
-    } finally {
-      settle();
-    }
-  },
 };
 
 /**
@@ -942,11 +844,11 @@ function m5Handler(
 }
 
 const M5_HANDLERS: Readonly<Record<M5CommandId, (deps: CommandDeps) => CommandHandler>> = {
-  'hoverAi.openPanel': (deps) => m5Handler(deps, 'openPanel', '光标处没有可展示的符号'),
-  'hoverAi.openEditorPanel': (deps) => m5Handler(deps, 'openEditorPanel', '光标处没有可展示的符号'),
-  'hoverAi.explainDeeper': (deps) => m5Handler(deps, 'explainDeeper', '光标处没有可深入解释的符号'),
-  'hoverAi.showRelations': (deps) => m5Handler(deps, 'showRelations', '光标处没有可查看关系的符号'),
-  'hoverAi.askAbout': (deps) => m5Handler(deps, 'askAbout', '光标处没有可提问的符号'),
+  'hoverAi.openPanel': (deps) => async () => { await deps.analyzeCode('selection'); },
+  'hoverAi.openEditorPanel': (deps) => async () => { await deps.analyzeCode('selection'); },
+  'hoverAi.explainDeeper': (deps) => async () => { await deps.analyzeCode('selection'); },
+  'hoverAi.showRelations': (deps) => async () => { await deps.analyzeCode('selection', true); },
+  'hoverAi.askAbout': (deps) => async () => { await deps.analyzeCode('selection'); },
 
   /**
    * 清空当前符号的对话。**不需要光标符号**：`PanelController.clearChat()` 删的是

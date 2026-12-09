@@ -168,7 +168,7 @@ test('调用者卡片：按调用点显示，点击只发送当前调用点的 I
     ] }] },
   });
   const calls = h.byId('callers');
-  assert.match(calls.textContent, /谁调用了它/);
+  assert.match(calls.textContent, /相关用法 · 谁调用它/);
   assert.match(calls.textContent, /main/);
   assert.deepEqual(buttonLabels(calls), ['刷新', '04/main.cpp:337:17', '04/main.cpp:338:12']);
   calls.querySelector('.panel-call-site')?.click();
@@ -184,7 +184,7 @@ test('被调函数的调用点与定义分别发送不同的定位 ID', async ()
     ] }] },
   });
   const section = h.byId('callees');
-  assert.match(section.textContent, /它调用谁/);
+  assert.match(section.textContent, /它用到的函数/);
   assert.deepEqual(buttonLabels(section), ['跳到定义', '04/main.cpp:337:17']);
   section.querySelector('.panel-definition-link')?.click();
   assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition' });
@@ -233,11 +233,14 @@ test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async 
   assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8, analysisId: 3 });
   assert.doesNotMatch(reading.textContent, /为什么改过|原始提交说明/);
   assert.equal(h.byId('composer').hidden, false);
-  h.byId('tools').children[1]?.click();
+  assert.equal(h.byId('related').tagName, 'SECTION', '相关跳转在正文后常驻，不设折叠入口');
+  assert.equal(h.byId('related').hidden, false);
+  assert.equal(h.byId('tools').children[0]?.textContent, '×', '关闭选区不再返回符号讲解');
+  h.byId('related-actions').children[1]?.click();
   assert.deepEqual(h.env.posted.at(-1), { type: 'refresh-calls', analysisId: 3 });
 });
 
-test('启动：默认状态（与 initialState 同形）下四个分区都在、标题正确、全部是骨架', async () => {
+test('启动：无选区时只提示选择代码并提供连接配置入口', async () => {
   const h = await startPanel();
 
   // 先钉死脚手架喂的状态与真实模型同形：否则「默认状态」用例可能在喂一份模型里
@@ -250,20 +253,47 @@ test('启动：默认状态（与 initialState 同形）下四个分区都在、
 
   await h.pushState();
 
-  const layers = ['L0', 'L1', 'L2', 'L3'];
-  const titles = ['一句话概括', '详细解释', '深入解释', '相关调用'];
-  layers.forEach((layer, index) => {
-    const host = sectionOf(h, layer);
-    assert.equal(host.querySelector('.panel-section-title')?.textContent, titles[index]);
-  });
-
-  // 无符号时头部标题回落到「讲解」，副标题为空。
-  assert.equal(h.byId('title').textContent, '讲解');
+  assert.equal(h.byId('sections').hidden, true);
+  assert.equal(h.byId('sections').children.length, 0, '无选区时不渲染无人请求的骨架');
+  assert.equal(h.byId('levels').hidden, true);
+  assert.equal(h.byId('composer').hidden, true);
+  assert.equal(h.byId('related').hidden, true);
+  assert.equal(h.byId('notes').hidden, true);
+  assert.equal(h.byId('empty-selection').hidden, false);
+  assert.match(h.byId('empty-selection').textContent, /选择一段代码/);
+  assert.equal(h.byId('title').textContent, '解释选中代码');
   assert.equal(h.byId('subtitle').textContent, '');
+  assert.deepEqual(buttonLabels(h.byId('tools')), ['⚙']);
+  h.byId('tools').children[0]?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'configure-connection' });
+});
 
-  // 头部工具行三个按钮（与 panel-model 的 PANEL_TOOLS 同口径）。工具行由
-  // `renderHeader` 在第一次 state 推送时建，启动时还是空的，所以放在这里断言。
-  assert.deepEqual(buttonLabels(h.byId('tools')), ['定位', '复制']);
+test('同一选区的独立进度更新：解释未完成即可查询调用关系，固定按钮双向切换', async () => {
+  const h = await startPanel();
+  const loading = { id: 9, kind: 'selection', subtitle: 'run.cpp:7–10', sourceLine: 7, status: 'loading' } as const;
+  await h.pushState({ codeAnalysis: loading });
+  assert.doesNotMatch(h.byId('related-actions').textContent, /查看调用关系/);
+  assert.match(h.byId('code-analysis').textContent, /正在解释/);
+  const pin = h.byId('tools').querySelector('.panel-pin');
+  assert.ok(pin);
+  assert.equal(pin.getAttribute('aria-pressed'), 'false');
+  pin.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'toggle-pin', analysisId: 9 });
+
+  await h.pushState({ pinned: true, codeAnalysis: { ...loading, canShowCalls: true } });
+  assert.match(h.byId('code-analysis').textContent, /正在解释/, '独立进度不应将AI结果误标为完成');
+  const calls = h.byId('related-actions').children.find((child) => child.textContent === '查看调用关系');
+  assert.ok(calls, '同一分析id/status的进度更新必须立即呈现调用查询入口');
+  calls.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'refresh-calls', analysisId: 9 });
+  const pinned = h.byId('tools').querySelector('.panel-pin');
+  assert.ok(pinned);
+  assert.equal(pinned.getAttribute('aria-pressed'), 'true');
+  assert.equal(pinned.classList.contains('is-active'), true);
+  pinned.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'toggle-pin', analysisId: 9 });
+  await h.pushState({ pinned: false, codeAnalysis: { ...loading, canShowCalls: true } });
+  assert.equal(h.byId('tools').querySelector('.panel-pin')?.getAttribute('aria-pressed'), 'false');
 });
 
 /* ------------------------------------------------------------------ */
@@ -667,7 +697,7 @@ test('窄视图（<320px）：分区变成 <details>，L3 默认折叠、L0–L2
 /* 十、协议一致性：webview 发出的每一种消息都能被扩展侧解析              */
 /* ------------------------------------------------------------------ */
 
-test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-node', async () => {
+test('小图：渲染调用者与端点，点函数名和证据分别发送宿主 ID', async () => {
   const h = await startPanel();
   await h.pushState({
     symbol: sym(),
@@ -680,8 +710,8 @@ test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-no
         { id: 'src/loop.cpp:12:Loop::Run', name: 'Loop::Run', path: 'src/loop.cpp', line: 12, kind: 'function' },
       ],
       edges: [
-        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', evidence: { path: 'src/main.cpp', line: 44 } },
-        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', evidence: { path: 'src/rs_main_thread.cpp', line: 300 } },
+        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', navigationId: 'call-1', evidence: { id: 'call-1', path: 'src/main.cpp', line: 44 } },
+        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', navigationId: 'definition-2', evidence: { id: 'call-2', path: 'src/rs_main_thread.cpp', line: 300 } },
       ],
       evidence: 'static',
     } },
@@ -694,13 +724,227 @@ test('小图：渲染调用者与端点，点证据按钮发送 jump-to-graph-no
 
   // 证据按钮：点击把「支撑这条关系的代码位置」传回扩展侧。
   graph.querySelector('.panel-graph-evidence')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-graph-node', path: 'src/main.cpp', line: 44 });
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'call-1' });
+  graph.querySelectorAll('.panel-graph-edge')[1]?.querySelector('.panel-graph-name')?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition-2' });
 });
 
 test('小图：没有可画的关系时整块 hidden，不占空间', async () => {
   const h = await startPanel();
   await h.pushState({ symbol: sym() });
   assert.equal(h.byId('graph').hidden, true, '没有 callGraph 时不应显示图区');
+});
+
+/* ------------------------------------------------------------------ */
+/* 相关跳转里的按名字实时搜索                                          */
+/* ------------------------------------------------------------------ */
+
+/** 等防抖窗口过去（`media/panel.js` 的 `PROPOSE_DEBOUNCE_MS` 是 200ms，留余量）。 */
+function waitDebounce(ms = 260): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 一份候选，字段与 `core/panel-model.ts` 的 `ProposalItem` 同形。 */
+function proposal(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    name: 'ConsumeFrozenSurfaceBuffers',
+    targetId: 'proposal-1',
+    path: 'core/pipeline/main_thread/rs_main_thread.cpp',
+    line: 270,
+    signature: 'bool ConsumeFrozenSurfaceBuffers(RSSurfaceHandler& surfaceHandler)',
+    kind: 'function',
+    usage: false,
+    ...overrides,
+  };
+}
+
+test('按名字实时搜：敲字后防抖发一条 find-proposals，Enter 立刻发、Escape 清空', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const requests = () => h.env.posted.filter((m) => m.type === 'find-proposals');
+  const input = h.byId('propose-input');
+
+  input.value = 'Consume';
+  input.dispatchEvent({ type: 'input' });
+  assert.equal(requests().length, 0, '防抖窗口内不该发消息');
+  await waitDebounce();
+  assert.deepEqual(requests().at(-1), { type: 'find-proposals', query: 'Consume' });
+
+  // Enter 跳过防抖：用户已经决定要搜这个名字，不必再等 200ms。
+  input.value = 'ConsumeFrozen';
+  input.dispatchEvent({ type: 'input' });
+  input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, preventDefault() {} });
+  assert.deepEqual(requests().at(-1), { type: 'find-proposals', query: 'ConsumeFrozen' });
+  const afterEnter = requests().length;
+  await waitDebounce();
+  assert.equal(requests().length, afterEnter, 'Enter 之后挂起的防抖定时器必须被清掉，不能再发一次');
+
+  // 组字中的 Enter 不发（输入法确认候选词）。
+  input.value = 'ConsumeFrozenBuffers';
+  input.dispatchEvent({ type: 'input' });
+  input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true, preventDefault() {} });
+  assert.equal(requests().length, afterEnter, '组字中的 Enter 不该发起搜索');
+
+  // Escape 清空输入并撤掉候选。
+  input.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, preventDefault() {} });
+  assert.equal(input.value, '');
+  assert.deepEqual(requests().at(-1), { type: 'find-proposals', query: '' });
+  assert.equal(h.byId('propose-list').hidden, true);
+});
+
+test('按名字实时搜：候选带 `路径:行号`，点一条只回传宿主 ID', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = 'ConsumeFrozenSurfaceBuffers';
+  input.dispatchEvent({ type: 'input' });
+  await waitDebounce();
+
+  await h.panel.post({
+    type: 'find-proposals',
+    query: 'ConsumeFrozenSurfaceBuffers',
+    status: 'ready',
+    items: [
+      proposal(),
+      proposal({ line: 1630, usage: true, signature: 'comsumeResult = ConsumeFrozenSurfaceBuffers(*surfaceHandler)' }),
+    ],
+  });
+
+  const list = h.byId('propose-list');
+  assert.equal(list.hidden, false, '有候选时列表可见');
+  // 用户反馈过「没有文件路径」：路径与行号必须逐字出现，否则同名定义无法区分。
+  assert.match(list.textContent, /core\/pipeline\/main_thread\/rs_main_thread\.cpp:270/);
+  assert.match(list.textContent, /core\/pipeline\/main_thread\/rs_main_thread\.cpp:1630/);
+  const rows = list.querySelectorAll('.panel-proposal');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1]?.querySelector('.panel-proposal-tag')?.textContent, '引用', '使用点要标「引用」');
+  assert.equal(rows[0]?.querySelector('.panel-proposal-tag'), null, '定义不标');
+
+  rows[0]?.querySelector('.panel-proposal-open')?.click();
+  assert.deepEqual(h.env.posted.at(-1), {
+    type: 'open-proposal',
+    targetId: 'proposal-1',
+  });
+});
+
+test('按名字实时搜：迟到的旧结果被丢弃，不会盖掉新输入', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = 'Read';
+  input.dispatchEvent({ type: 'input' });
+  await waitDebounce();
+  input.value = 'ReadConfig';
+  input.dispatchEvent({ type: 'input' });
+
+  await h.panel.post({ type: 'find-proposals', query: 'Read', status: 'ready', items: [proposal({ name: 'Read' })] });
+  assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 0,
+    '旧查询的结果不该渲染到当前输入下');
+
+  await waitDebounce(); // The host cannot answer until the newer debounced request is sent.
+  await h.panel.post({ type: 'find-proposals', query: 'ReadConfig', status: 'ready', items: [proposal({ name: 'ReadConfig' })] });
+  assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 1);
+});
+
+test('实时搜索：中文组字不搜半成品；超长查询与宿主回包一致', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = '渲';
+  input.dispatchEvent({ type: 'input', isComposing: true });
+  await waitDebounce();
+  assert.equal(h.env.posted.some((message) => message.type === 'find-proposals'), false);
+  input.value = '渲染'.repeat(205);
+  input.dispatchEvent({ type: 'compositionend' });
+  await waitDebounce();
+  const query = '渲染'.repeat(200);
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-proposals', query });
+  await h.panel.post({ type: 'find-proposals', query, status: 'ready',
+    items: [proposal({ kind: 'text', usage: true })] });
+  assert.equal(h.byId('propose-list').querySelector('.panel-proposal-tag')?.textContent, '文本');
+});
+
+test('按名字实时搜：候选出现后整页重画不会把列表连同区块一起藏起来', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = 'Consume';
+  input.dispatchEvent({ type: 'input' });
+  await waitDebounce();
+  await h.panel.post({ type: 'find-proposals', query: 'Consume', status: 'ready', items: [proposal()] });
+  assert.equal(h.byId('related').hidden, false, '前提：候选到达后区块展开');
+
+  // 讲解被关掉、面板回到空态：`#related-actions` 里不再有按钮，也没有调用关系与图。
+  // 按旧公式 `#related` 会被重新藏起来，刚搜出来的候选跟着消失，用户看到列表闪一下。
+  await h.pushState();
+  assert.equal(h.byId('related').hidden, false, '重画后区块必须仍然可见');
+  assert.equal(h.byId('propose-list').hidden, false, '重画后候选列表必须仍然可见');
+  assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 1);
+});
+
+test('按名字实时搜：三种空结果的状态文案互不混用', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = 'Nope';
+  input.dispatchEvent({ type: 'input' });
+  await waitDebounce();
+
+  const status = h.byId('propose-status');
+  await h.panel.post({ type: 'find-proposals', query: 'Nope', status: 'ready', items: [] });
+  assert.match(status.textContent, /没有匹配的符号/);
+
+  await h.panel.post({ type: 'find-proposals', query: 'Nope', status: 'failed', items: [] });
+  assert.match(status.textContent, /没有可用的搜索工具/);
+
+  // 「没打开工作区」不能报成「工具坏了」——两者的下一步动作完全不同。
+  await h.panel.post({ type: 'find-proposals', query: 'Nope', status: 'no-scope', items: [] });
+  assert.match(status.textContent, /打开一个文件或工作区/);
+  assert.doesNotMatch(status.textContent, /搜索工具/);
+});
+
+test('常驻「按名字找定义」：空面板也可见，Enter/按钮发出 find-definition，空输入不发', async () => {
+  const h = await startPanel();
+  // 骨架建好、还没收到任何 state 时，常驻输入区就在：它不依赖面板状态。
+  assert.equal(h.byId('find').hidden, false, '收到 state 前常驻输入区就应可见');
+  // 空态：`#empty-selection` 显示、底部追问框隐藏，常驻输入区仍然可见——这正是它与
+  // 底部追问框分开的理由。
+  await h.pushState();
+  assert.equal(h.byId('empty-selection').hidden, false, '前提：空态提示应可见');
+  assert.equal(h.byId('composer').hidden, true, '前提：底部追问框在空态是隐藏的');
+  assert.equal(h.byId('find').hidden, false, '按名字找定义不依赖 state，空态也必须可见');
+
+  const input = h.byId('find-input');
+  const go = h.byId('find-go');
+  const found = () => h.env.posted.filter((m) => m.type === 'find-definition');
+  const pressEnter = (extra: Record<string, unknown> = {}) =>
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, preventDefault() {}, ...extra });
+
+  assert.equal(go.disabled, true, '空输入时按钮禁用');
+
+  input.value = '   ';
+  input.dispatchEvent({ type: 'input' });
+  pressEnter();
+  go.click();
+  assert.equal(found().length, 0, '纯空白不发消息');
+
+  input.value = ' UIAbility::OnBackground ';
+  input.dispatchEvent({ type: 'input' });
+  assert.equal(go.disabled, false, '输入非空后按钮可用');
+  pressEnter();
+  assert.deepEqual(found().at(-1), { type: 'find-definition', query: 'UIAbility::OnBackground' });
+  assert.equal(input.value, ' UIAbility::OnBackground ', '查询保留在输入框里，方便改一个字符再查');
+
+  // 组字中的 Enter（确认候选词）不发；按钮点击任何时候都能发。
+  pressEnter({ isComposing: true });
+  assert.equal(found().length, 1, '组字中的 Enter 不该发消息');
+  go.click();
+  assert.equal(found().length, 2, '按钮点击应发出查询');
+  assert.equal(found().at(-1)?.query, 'UIAbility::OnBackground');
+
+  // 空态收到的 state 推送也不该把它藏起来。
+  await h.pushState({ symbol: sym() });
+  assert.equal(h.byId('find').hidden, false, '有符号时同样常驻');
 });
 
 test('协议：面板发出的全部消息都能被 parseInboundMessage 接受', async () => {
@@ -710,6 +954,8 @@ test('协议：面板发出的全部消息都能被 parseInboundMessage 接受',
   h.byId('tools').children.find((b) => b.getAttribute('data-tool') === 'locate')?.click();
   h.byId('stop').click();
   sectionOf(h, 'L0').querySelector('.panel-retry')?.click();
+  h.byId('find-input').value = 'UIAbility::OnBackground';
+  h.byId('find-go').click();
 
   for (const [index, message] of h.env.posted.entries()) {
     assert.ok(
@@ -717,4 +963,25 @@ test('协议：面板发出的全部消息都能被 parseInboundMessage 接受',
       `第 ${index} 条出站消息 ${JSON.stringify(message)} 不被扩展侧协议接受`,
     );
   }
+});
+
+test('AI 推荐注释随相关链接渲染并仅使用宿主 ID；未点击筛选不发送请求', async () => {
+  const h = await startPanel();
+  const patch: Partial<PanelState> = { symbol: sym(), outgoingCalls: { kind: 'ready', groups: [
+    { name: 'Draw', definitionId: 'definition-01', sites: [{ id: 'site-02', label: 'main.cpp:13', column: 7 }] },
+  ] } };
+  await h.pushState(patch);
+  assert.equal(h.env.posted.some(m => m.type === 'filter-related' || m.type === 'rank-related-definition'), false);
+  const actions = h.byId('related-actions');
+  actions.querySelectorAll('button').find(x => x.textContent === 'AI 筛选相关跳转')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type: 'filter-related'});
+  await h.pushState({ ...patch, relatedRanking: { status: 'ready', links: [
+    { id:'site-02', label:'Draw · main.cpp:13:7', reason:'AI 推荐：查看入口调用' },
+    { id:'definition-01', label:'Draw · 定义', reason:'本地候选 · 未获 AI 推荐' },
+  ] } });
+  assert.match(actions.querySelector('.panel-related-recommendations')!.textContent, /main.cpp:13:7.*查看入口调用.*定义.*未获 AI 推荐/);
+  actions.querySelector('.panel-related-recommendations')!.querySelector('button')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type:'jump-to-call', id:'site-02'});
+  actions.querySelectorAll('button').find(x => x.textContent === '恢复本地相关跳转')!.click();
+  assert.deepEqual(h.env.posted.at(-1), {type: 'restore-related'});
 });

@@ -526,6 +526,11 @@ export function createWebviewEnv(html: string): WebviewEnv {
   const globals: Record<string, unknown> = {
     document,
     window,
+    // 真实 webview 有 `setTimeout` / `clearTimeout`，面板的防抖（`PROPOSE_DEBOUNCE_MS`）
+    // 依赖它们。这里给 Node 的真实现，而不是假的时钟：防抖窗口只有 200ms，测试直接
+    // 等窗口过去比维护一套假时钟更贴近真实行为，也不会掩盖「定时器没清掉」这类泄漏。
+    setTimeout,
+    clearTimeout,
     // 真实宿主里 `acquireVsCodeApi` 是 window 上的全局函数，且只允许调用一次。
     acquireVsCodeApi: () => {
       acquired += 1;
@@ -560,6 +565,7 @@ export function createWebviewEnv(html: string): WebviewEnv {
  */
 export function emptyPanelState(): Record<string, unknown> {
   return {
+    pinned: false,
     symbol: null,
     layers: {
       L0: { kind: 'skeleton' },
@@ -593,10 +599,11 @@ export interface ExecutedPanel {
 /**
  * 在 `node:vm` 沙箱里执行面板脚本。
  *
- * 沙箱只给 `document` / `window` / `acquireVsCodeApi`（外加 `console` 便于排错），
- * 这与 webview 的区别在于：真实 webview 还给了完整的浏览器 API，而本测试刻意让
- * 脚本在**只拥有它实际用到的 API** 的沙箱里跑——一旦脚本开始依赖沙箱没有的东西，
- * 测试会立刻炸出来（这也是保真度边界的一部分：它抓「脚本用了不存在的东西」比抓
+ * 沙箱只给 `document` / `window` / `acquireVsCodeApi` / `setTimeout` / `clearTimeout`
+ * （外加 `console` 便于排错），这与 webview 的区别在于：真实 webview 还给了完整的
+ * 浏览器 API，而本测试刻意让脚本在**只拥有它实际用到的 API** 的沙箱里跑——一旦脚本
+ * 开始依赖沙箱没有的东西，测试会立刻炸出来（这也是保真度边界的一部分：它抓「脚本
+ * 用了不存在的东西」比抓
  * 「浏览器行为细节」更准）。
  */
 export function executePanel(script: string, env: WebviewEnv): ExecutedPanel {

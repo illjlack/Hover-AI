@@ -1,8 +1,8 @@
 {
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
-  "description": "为 C/C++ 提供悬停讲解、侧栏追问和调用关系，支持 OpenAI 与内网网关",
-  "version": "0.3.59",
+  "description": "在同一面板解释选中代码、查看相关跳转、记录代码笔记并追问",
+  "version": "0.5.9",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -10,10 +10,23 @@
     "vscode": "^1.104.0",
     "node": ">=22"
   },
-  "categories": ["Programming Languages", "Education", "Other"],
-  "keywords": ["hover", "explain", "code", "cpp", "openharmony", "llm"],
+  "categories": [
+    "Programming Languages",
+    "Education",
+    "Other"
+  ],
+  "keywords": [
+    "hover",
+    "explain",
+    "code",
+    "cpp",
+    "openharmony",
+    "llm"
+  ],
   "main": "./dist/extension.js",
-  "extensionKind": ["workspace"],
+  "extensionKind": [
+    "workspace"
+  ],
   "activationEvents": [
     "onLanguage:cpp",
     "onLanguage:c",
@@ -23,79 +36,249 @@
   ],
   "contributes": {
     "commands": [
-      { "command": "hoverAi.explainSymbol", "title": "解释当前代码", "category": "Hover AI" },
-      { "command": "hoverAi.explainSelection", "title": "解释选中代码", "category": "Hover AI" },
-      { "command": "hoverAi.explainSelectionHistory", "title": "解释这次提交的改动", "category": "Hover AI" },
-      { "command": "hoverAi.openPanel", "title": "打开讲解面板", "category": "Hover AI" },
-      { "command": "hoverAi.openEditorPanel", "title": "在编辑器区打开讲解", "category": "Hover AI" },
-      { "command": "hoverAi.setToken", "title": "设置网关令牌", "category": "Hover AI" },
-      { "command": "hoverAi.configureConnection", "title": "配置 AI 连接", "category": "Hover AI" },
-      { "command": "hoverAi.selectOpenAiModel", "title": "选择 OpenAI 模型", "category": "Hover AI" },
-      { "command": "hoverAi.clearCache", "title": "清空缓存", "category": "Hover AI" },
-      { "command": "hoverAi.cacheStats", "title": "缓存统计", "category": "Hover AI" },
-      { "command": "hoverAi.showLog", "title": "显示日志", "category": "Hover AI" },
-      { "command": "hoverAi.diagnose", "title": "诊断环境与网关", "category": "Hover AI" },
-      { "command": "hoverAi.warmFile", "title": "预热当前文件", "category": "Hover AI" },
-      { "command": "hoverAi.warmFolder", "title": "预热目录…", "category": "Hover AI" },
-      { "command": "hoverAi.rebuildIndex", "title": "重建符号索引", "category": "Hover AI" },
-      { "command": "hoverAi.explainDeeper", "title": "深入解释", "category": "Hover AI" },
-      { "command": "hoverAi.showRelations", "title": "查看调用关系", "category": "Hover AI" },
-      { "command": "hoverAi.askAbout", "title": "问一个问题", "category": "Hover AI" },
-      { "command": "hoverAi.clearChat", "title": "清空本次对话", "category": "Hover AI" },
-      { "command": "hoverAi.retryThis", "title": "重试上一次解释", "category": "Hover AI" },
-      { "command": "hoverAi.editNote", "title": "编辑笔记", "category": "Hover AI" },
-      { "command": "hoverAi.searchNotes", "title": "搜索笔记", "category": "Hover AI" },
-      { "command": "hoverAi.exportNotes", "title": "导出笔记", "category": "Hover AI" },
-      { "command": "hoverAi.gotoFuzzy", "title": "跳到相关定义…", "category": "Hover AI" },
-      { "command": "hoverAi.askProject", "title": "问项目：从哪开始读", "category": "Hover AI" }
+      {
+        "command": "hoverAi.explainSymbol",
+        "title": "解释当前代码",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.explainSelection",
+        "title": "解释选中代码",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.explainSelectionHistory",
+        "title": "解释这次提交的改动",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.openPanel",
+        "title": "打开讲解面板",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.openEditorPanel",
+        "title": "在编辑器区打开讲解",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.setToken",
+        "title": "设置网关令牌",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.configureConnection",
+        "title": "配置 AI 连接",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.selectOpenAiModel",
+        "title": "选择 OpenAI 模型",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.clearCache",
+        "title": "清空缓存",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.cacheStats",
+        "title": "缓存统计",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.showLog",
+        "title": "显示日志",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.diagnose",
+        "title": "诊断环境与网关",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.warmFile",
+        "title": "预热当前文件",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.warmFolder",
+        "title": "预热目录…",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.rebuildIndex",
+        "title": "重建符号索引",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.explainDeeper",
+        "title": "深入解释",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.showRelations",
+        "title": "查看调用关系",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.askAbout",
+        "title": "问一个问题",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.clearChat",
+        "title": "清空本次对话",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.retryThis",
+        "title": "重试上一次解释",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.editNote",
+        "title": "编辑笔记",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.searchNotes",
+        "title": "搜索笔记",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.exportNotes",
+        "title": "导出笔记",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.gotoFuzzy",
+        "title": "跳到相关定义…",
+        "category": "Hover AI"
+      },
+      {
+        "command": "hoverAi.askProject",
+        "title": "问项目：从哪开始读",
+        "category": "Hover AI"
+      }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "hoverAi.explainSelection", "when": "false" },
-        { "command": "hoverAi.explainSelectionHistory", "when": "false" },
-        { "command": "hoverAi.setToken", "when": "false" },
-        { "command": "hoverAi.selectOpenAiModel", "when": "false" },
-        { "command": "hoverAi.clearCache", "when": "false" },
-        { "command": "hoverAi.cacheStats", "when": "false" },
-        { "command": "hoverAi.showLog", "when": "false" },
-        { "command": "hoverAi.diagnose", "when": "false" },
-        { "command": "hoverAi.warmFile", "when": "false" },
-        { "command": "hoverAi.warmFolder", "when": "false" },
-        { "command": "hoverAi.rebuildIndex", "when": "false" },
-        { "command": "hoverAi.openEditorPanel", "when": "false" },
-        { "command": "hoverAi.explainDeeper", "when": "false" },
-        { "command": "hoverAi.showRelations", "when": "false" },
-        { "command": "hoverAi.askAbout", "when": "false" },
-        { "command": "hoverAi.clearChat", "when": "false" },
-        { "command": "hoverAi.retryThis", "when": "false" },
-        { "command": "hoverAi.editNote", "when": "false" },
-        { "command": "hoverAi.searchNotes", "when": "false" },
-        { "command": "hoverAi.exportNotes", "when": "false" }
-      ],
-      "editor/context": [
+        {
+          "command": "hoverAi.explainSymbol",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.explainSelection",
+          "when": "config.hoverAi.enabled"
+        },
+        {
+          "command": "hoverAi.explainSelectionHistory",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.openPanel",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.openEditorPanel",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.setToken",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.configureConnection",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.selectOpenAiModel",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.clearCache",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.cacheStats",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.showLog",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.diagnose",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.warmFile",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.warmFolder",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.rebuildIndex",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.explainDeeper",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.showRelations",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.askAbout",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.clearChat",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.retryThis",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.editNote",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.searchNotes",
+          "when": "false"
+        },
+        {
+          "command": "hoverAi.exportNotes",
+          "when": "false"
+        },
         {
           "command": "hoverAi.gotoFuzzy",
-          "when": "config.hoverAi.enabled && editorLangId =~ /^(cpp|c)$/",
-          "group": "hoverAi@0"
+          "when": "false"
         },
+        {
+          "command": "hoverAi.askProject",
+          "when": "false"
+        }
+      ],
+      "editor/context": [
         {
           "command": "hoverAi.explainSelection",
           "when": "config.hoverAi.enabled && editorHasSelection && editorLangId =~ /^(cpp|c)$/",
           "group": "hoverAi@1"
-        },
-        {
-          "command": "hoverAi.explainSelectionHistory",
-          "when": "config.hoverAi.enabled && editorHasSelection && resourceScheme == git && hoverAi.historicalEditor",
-          "group": "hoverAi@2"
         }
       ]
     },
     "keybindings": [
       {
-        "command": "hoverAi.explainSymbol",
+        "command": "hoverAi.explainSelection",
         "key": "ctrl+alt+h",
         "mac": "cmd+alt+h",
-        "when": "editorTextFocus && editorLangId =~ /^(cpp|c|arkts|typescript)$/"
+        "when": "config.hoverAi.enabled && editorTextFocus && editorHasSelection && editorLangId =~ /^(cpp|c)$/"
       }
     ],
     "viewsContainers": {
@@ -123,7 +306,10 @@
       "properties": {
         "hoverAi.projectProfile": {
           "type": "string",
-          "enum": ["general", "openharmony"],
+          "enum": [
+            "general",
+            "openharmony"
+          ],
           "default": "general",
           "scope": "resource",
           "description": "当前工作区文件夹的讲解背景。通用适合普通 C/C++ 项目；OpenHarmony 适合 graphic_2d，启用 Rosen 背景、术语和原有索引约定。"
@@ -131,17 +317,17 @@
         "hoverAi.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "启用悬停 AI 解释。关闭后完全不注册悬停 provider，悬停行为与未安装本扩展时一致（03 §1.3 的 C-7）；重新勾上时无需重载窗口，扩展会补一次真注册。"
+          "description": "启用 Hover AI 代码讲解面板。选中代码后在同一面板查看讲解、相关跳转和笔记；编辑器悬停由原生语言服务提供。"
         },
         "hoverAi.autoExplainSelection": {
           "type": "boolean",
           "default": true,
-          "description": "在普通 C/C++ 编辑器中选中代码时，自动将选区和相关源码片段发送给当前配置的 AI 服务，并在 Hover AI 侧栏显示讲解。"
+          "description": "选中普通 C/C++ 代码时，自动在同一讲解面板解释选区，并显示关联笔记。"
         },
         "hoverAi.followupTools": {
           "type": "boolean",
-          "default": true,
-          "description": "追问时允许 AI 主动查资料（读文件、查定义、查调用者、列符号），一轮追问可能产生多次网关请求。关闭后回到单轮追问：只依据已经提供的材料作答，不再读取工作区内的其它代码。"
+          "default": false,
+          "description": "选区讲解和追问可按需查当前项目的附近源码、定义和调用点，并把有限摘录发给配置的 AI 服务。可能产生额外 API 请求；关闭后不主动查找额外源码。"
         },
         "hoverAi.enabledLanguages": {
           "type": "array",
@@ -152,31 +338,38 @@
             "cpp",
             "c"
           ],
-          "description": "启用悬停解释的语言 ID 列表。M3 只支持 cpp 与 c；M5 起可加 arkts、typescript。把自己不用的语言删掉，可避免在这些文件上多做一次解析与网关请求。"
+          "description": "兼容旧版的悬停语言设置。0.4 起不再注册 AI 悬停；选区讲解目前支持 C/C++，原生语言服务悬停不受影响。"
         },
         "hoverAi.provider": {
           "type": "string",
-          "enum": ["gateway", "openai"],
+          "enum": [
+            "gateway",
+            "openai"
+          ],
           "default": "gateway",
           "scope": "application",
-          "description": "旧版 AI 连接设置。新版用命令「Hover AI: 配置 AI 连接」选择 OpenAI 官方或内网网关。"
+          "description": "旧版 AI 连接设置。新版用命令「Hover AI: 配置 AI 连接」选择 OpenAI 官方或内网网关。",
+          "deprecationMessage": "连接配置统一由 ~/.config/hover-ai/config.json 维护。点击讲解面板右上角的连接设置打开文件。"
         },
         "hoverAi.openAiModel": {
           "type": "string",
           "default": "gpt-4.1-mini",
           "scope": "application",
-          "description": "OpenAI 官方连接使用的模型。可运行「Hover AI: 选择 OpenAI 模型」从 API 列表选取，也可在此手动填写模型 ID。修改此设置会覆盖之前的列表选择。"
+          "description": "OpenAI 官方连接使用的模型。可运行「Hover AI: 选择 OpenAI 模型」从 API 列表选取，也可在此手动填写模型 ID。修改此设置会覆盖之前的列表选择。",
+          "deprecationMessage": "连接配置统一由 ~/.config/hover-ai/config.json 维护。点击讲解面板右上角的连接设置打开文件。"
         },
         "hoverAi.baseUrl": {
           "type": "string",
           "scope": "application",
           "default": "http://gateway.example.invalid",
-          "description": "OpenAI 兼容网关地址（不带 /v1）。改错会导致所有解释变成「网关不可达」，此时只走本地缓存与离线提示，不会阻塞编辑器。**限定为 application 作用域**：.vscode/settings.json 之类的仓库内配置改不动它。原因见下一条。"
+          "description": "OpenAI 兼容网关地址（不带 /v1）。改错会导致所有解释变成「网关不可达」，此时只走本地缓存与离线提示，不会阻塞编辑器。**限定为 application 作用域**：.vscode/settings.json 之类的仓库内配置改不动它。原因见下一条。",
+          "deprecationMessage": "连接配置统一由 ~/.config/hover-ai/config.json 维护。点击讲解面板右上角的连接设置打开文件。"
         },
         "hoverAi.model": {
           "type": "string",
           "default": "deepseek-v4.1-flash",
-          "description": "模型别名。换成别的模型不会作废内容缓存（内容键不含 model），也不会改变进程内镜像键——镜像键是 `relPath#符号名`（core/hover-state.ts 的 memoryKeyOf），与 model 无关。切换前请先跑评估集。"
+          "description": "模型别名。换成别的模型不会作废内容缓存（内容键不含 model），也不会改变进程内镜像键——镜像键是 `relPath#符号名`（core/hover-state.ts 的 memoryKeyOf），与 model 无关。切换前请先跑评估集。",
+          "deprecationMessage": "连接配置统一由 ~/.config/hover-ai/config.json 维护。点击讲解面板右上角的连接设置打开文件。"
         },
         "hoverAi.authMode": {
           "type": "string",
@@ -187,7 +380,8 @@
           ],
           "scope": "application",
           "default": "secretStorage",
-          "description": "令牌来源：secretStorage / configFile / env。扩展宿主默认不继承 shell 环境变量，改成 env 在本机多半会读不到令牌；拿不到令牌时状态栏会显示离线，并提示运行「设置网关令牌」。**限定为 application 作用域**，与 baseUrl 同理。"
+          "description": "令牌来源：secretStorage / configFile / env。扩展宿主默认不继承 shell 环境变量，改成 env 在本机多半会读不到令牌；拿不到令牌时状态栏会显示离线，并提示运行「设置网关令牌」。**限定为 application 作用域**，与 baseUrl 同理。",
+          "deprecationMessage": "连接配置统一由 ~/.config/hover-ai/config.json 维护。点击讲解面板右上角的连接设置打开文件。"
         },
         "hoverAi.maxOutputTokens": {
           "type": "number",
@@ -219,33 +413,33 @@
           "default": 0,
           "minimum": 0,
           "maximum": 3000,
-          "description": "【暂未生效，预留项】计划中：插件层在 provideHover 里额外等待多久才发起计算（ms）。当前版本没有任何延迟逻辑实现——src/vscode/hover.ts 里没有 setTimeout，改这个值不会改变行为。触发时机目前完全由编辑器的 editor.hover.delay 控制。见 docs/notes/commander-open-issues.md §50。"
+          "description": "兼容旧版的 AI 悬停延迟设置。0.4 起讲解统一放在侧栏，本设置不再生效；原生悬停延迟由编辑器控制。"
         },
         "hoverAi.hardTimeoutMs": {
           "type": "number",
           "default": 2500,
           "minimum": 1000,
           "maximum": 10000,
-          "description": "单次「一句话概括」请求的硬超时（ms）。到点后卡片显示「正在生成（可能较慢）」短块并带重试链接，而不是一直空白；调大意味着用户要盯着空白等更久，调得过小则几乎每次都只能看到重试短块。"
+          "description": "兼容旧版 AI 悬停的请求时限。0.4 起没有 AI 悬停请求；选区讲解与面板追问各自使用独立时限。"
         },
         "hoverAi.hoverMaxLines": {
           "type": "number",
           "default": 0,
           "minimum": 0,
           "maximum": 30,
-          "description": "悬停卡片最大行数。0 表示按编辑器字号自动计算（03 §7.2 的公式，14px 约 10 行 / 18px 约 8 行）；正数表示显式上限，改小会提前砍掉 why 等字段、把更多内容推到侧边栏。仅在关闭「极简悬停」时生效。"
+          "description": "兼容旧版 AI 悬停卡片的行数设置。0.4 起讲解统一放在侧栏，本设置不再影响面板或原生悬停。"
         },
         "hoverAi.hoverCompact": {
           "type": "boolean",
           "default": true,
-          "description": "悬停卡片使用极简形态（默认）：一张卡最多 5 行，依次是符号名与种类、一句话概括、clangd 的声明原文（放得下时才显示）、可点击的「定义」位置，底部一行是「详细解释」与「相关调用」两个入口。关闭后回到完整版（「详细解释」的做什么/为什么、术语脚注、多条命令链接），并重新受「悬停卡片最大行数」约束。"
+          "description": "兼容旧版 AI 悬停卡片的简洁模式。0.4 起不再显示 AI 浮卡；讲解、相关跳转和笔记均在同一侧栏中。"
         },
         "hoverAi.prefetchDelayMs": {
           "type": "number",
           "default": 500,
           "minimum": 0,
           "maximum": 5000,
-          "description": "【暂未生效，预留项】计划中：光标静止多久后预取「一句话概括」（ms），0 表示关闭预取。当前版本没有预取——src/core/prefetch.ts 的 Prefetcher 类在生产路径上没有任何构造点（全仓只有定义与单测），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+          "description": "兼容旧版的悬停预取设置，目前不生效。0.4 起没有 AI 悬停或自动悬停预取，选区讲解使用自己的防抖。"
         },
         "hoverAi.dailyCallLimit": {
           "type": "number",
@@ -306,19 +500,19 @@
           "default": 800,
           "minimum": 200,
           "maximum": 10000,
-          "description": "【暂未生效，预留项】计划中：笔记自动保存的防抖时长（ms）。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 读取这几个值的代码，没有任何消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+          "description": "预留的笔记自动保存设置，目前不生效。代码笔记需在面板点击保存，未保存草稿会在切换选区时保留。"
         },
         "hoverAi.noteMaxChars": {
           "type": "number",
           "default": 20000,
           "minimum": 1000,
           "maximum": 200000,
-          "description": "【暂未生效，预留项】计划中：单条笔记的字符上限，超出时拒绝保存而不截断。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 读取这个值，没有消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+          "description": "兼容旧版预留的笔记上限设置，目前不生效。当前单条代码笔记固定最多 20000 字符，超出时拒绝保存而不截断。"
         },
         "hoverAi.noteExportDir": {
           "type": "string",
           "default": "",
-          "description": "【暂未生效，预留项】计划中：全库导出的默认目录，空字符串表示每次弹保存对话框。当前版本没有笔记功能——src/ 下不存在笔记模块（只有 src/vscode/config.ts 的 readExportDir 读取，没有消费者），改这个值不会改变行为。见 docs/notes/commander-open-issues.md §50。"
+          "description": "预留的全库笔记导出目录，目前不生效。当前版本可在面板保存、编辑和删除选区关联笔记，尚未提供全库导出。"
         }
       }
     }
