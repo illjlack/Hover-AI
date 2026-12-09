@@ -179,6 +179,7 @@ const EXPECTED_PROPERTY_KEYS: readonly string[] = [
   'hoverAi.projectProfile',
   'hoverAi.enabled',
   'hoverAi.autoExplainSelection',
+  'hoverAi.searchAutoRecommend',
   'hoverAi.followupTools',
   'hoverAi.enabledLanguages',
   'hoverAi.provider',
@@ -549,11 +550,11 @@ test('清单：版本为有效的零主版本语义版本号', () => {
  *
  * 服务选择和 OpenAI 模型也只能由用户设置指定。
  */
-test('清单：连接相关配置必须是 application 作用域', () => {
+test('清单：连接与自动发送搜索推荐的设置必须是 application 作用域', () => {
   const properties: Record<string, ConfigurationProperty> | undefined =
     readManifest().contributes?.configuration?.properties;
   assert.ok(properties !== undefined, 'package.json 缺少 contributes.configuration.properties');
-  const APP_SETTINGS = ['hoverAi.baseUrl', 'hoverAi.authMode', 'hoverAi.provider', 'hoverAi.openAiModel'];
+  const APP_SETTINGS = ['hoverAi.baseUrl', 'hoverAi.authMode', 'hoverAi.provider', 'hoverAi.openAiModel', 'hoverAi.searchAutoRecommend'];
 
   for (const key of APP_SETTINGS) {
     const prop: ConfigurationProperty | undefined = properties[key];

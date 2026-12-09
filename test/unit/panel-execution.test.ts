@@ -818,13 +818,40 @@ test('按名字实时搜：候选带 `路径:行号`，点一条只回传宿主 
   const rows = list.querySelectorAll('.panel-proposal');
   assert.equal(rows.length, 2);
   assert.equal(rows[1]?.querySelector('.panel-proposal-tag')?.textContent, '引用', '使用点要标「引用」');
-  assert.equal(rows[0]?.querySelector('.panel-proposal-tag'), null, '定义不标');
+  assert.equal(rows[0]?.querySelector('.panel-proposal-tag')?.textContent, '定义');
+  assert.match(rows[0]?.querySelector('.panel-proposal-desc')?.textContent ?? '', /函数定义位置/);
 
   rows[0]?.querySelector('.panel-proposal-open')?.click();
   assert.deepEqual(h.env.posted.at(-1), {
     type: 'open-proposal',
     targetId: 'proposal-1',
   });
+});
+
+test('双击候选补全并加空格锁定，取消单击跳转；保留中文说明', async () => {
+  const h = await startPanel();
+  await h.pushState({ symbol: sym() });
+  const input = h.byId('propose-input');
+  input.value = 'CFS';
+  input.dispatchEvent({ type: 'input' });
+  await waitDebounce();
+  await h.panel.post({type:'find-proposals', query:'CFS',status:'ready',filter:'applied',
+    items:[proposal()], filterReasons:{'proposal-1':'AI 推荐：处理冻结的表面缓冲区'}});
+  const button = h.byId('propose-list').querySelector('.panel-proposal-open')!;
+  assert.match(button.textContent, /处理冻结的表面缓冲区/);
+  button.dispatchEvent({type:'click', detail:1});
+  button.dispatchEvent({type:'click', detail:2});
+  button.dispatchEvent({type:'dblclick',detail:2});
+  const query = 'ConsumeFrozenSurfaceBuffers ';
+  assert.equal(input.value, query);
+  assert.deepEqual(h.env.posted.at(-1), {type:'find-proposals',query});
+  assert.deepEqual(parseInboundMessage(h.env.posted.at(-1)), {type:'find-proposals',query});
+  await waitDebounce(450);
+  assert.ok(!h.env.posted.some(m => m.type === 'open-proposal'));
+  await h.panel.post({type:'find-proposals',query,status:'ready',items:[proposal()]});
+  h.byId('propose-list').querySelector('.panel-proposal-open')!.dispatchEvent({type:'click',detail:1});
+  await waitDebounce(450);
+  assert.deepEqual(h.env.posted.at(-1), {type:'open-proposal',targetId:'proposal-1'});
 });
 
 test('按名字实时搜：迟到的旧结果被丢弃，不会盖掉新输入', async () => {
@@ -872,12 +899,12 @@ test('按名字实时搜：候选出现后整页重画不会把列表连同区�
   input.dispatchEvent({ type: 'input' });
   await waitDebounce();
   await h.panel.post({ type: 'find-proposals', query: 'Consume', status: 'ready', items: [proposal()] });
-  assert.equal(h.byId('related').hidden, false, '前提：候选到达后区块展开');
+  assert.equal(h.byId('propose-list').hidden, false, '候选无需等待选区即可显示');
 
   // 讲解被关掉、面板回到空态：`#related-actions` 里不再有按钮，也没有调用关系与图。
   // 按旧公式 `#related` 会被重新藏起来，刚搜出来的候选跟着消失，用户看到列表闪一下。
   await h.pushState();
-  assert.equal(h.byId('related').hidden, false, '重画后区块必须仍然可见');
+  assert.equal(h.byId('related').hidden, true, '无上下文跳转时不必展开独立区块');
   assert.equal(h.byId('propose-list').hidden, false, '重画后候选列表必须仍然可见');
   assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 1);
 });

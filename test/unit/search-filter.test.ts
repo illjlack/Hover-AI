@@ -121,3 +121,14 @@ test('preserve member cv/ref qualifiers, ignore unambiguous simple parameter nam
   assert.deepEqual(kept.items.map(row=>row.targetId), ambiguous.map(row=>row.targetId));
   assert.match(kept.reasons!['host-correct']!, /本地顺序/);
 });
+
+test('automatic live search shares only bounded name metadata and preserves Chinese annotations', async () => {
+  const result=await filter('lib::find ',rows,async options=>{
+    const raw=options.messages[1]!.content;
+    assert.doesNotMatch(raw,/str|readPrivateBody|private\/source|parameters|column|"line"/);
+    assert.equal(JSON.parse(raw).query,'lib::find');
+    return {text:JSON.stringify({ids:['c1','c4'],reasons:{c1:'查找匹配项的实现',c4:'An English guess'}})};
+  },{describeAll:true});
+  assert.equal(result.reasons?.['host-impl'],'AI 推荐：查找匹配项的实现');
+  assert.equal(result.reasons?.['host-use'],'AI 推荐（未附理由）');
+});

@@ -116,6 +116,17 @@
       '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
       '  <p class="panel-empty-selection" id="empty-selection" hidden>选择一段代码，即可在这里查看解释、相关跳转和笔记。</p>' +
+      '  <section class="panel-proposals" aria-labelledby="propose-title">' +
+      '    <h2 class="panel-section-title" id="propose-title">智能搜索与跳转</h2>' +
+      '      <div class="panel-find-row">' +
+      '        <input class="panel-find-input" id="propose-input" type="text" autocomplete="off" spellcheck="false"' +
+      ' aria-label="模糊搜索，完整符号名加空格精确匹配" placeholder="模糊搜符号，末尾空格精确匹配">' +
+      '      </div>' +
+      '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
+      '      <div class="panel-find-row"><button type="button" class="panel-button" id="propose-filter" hidden title="向你配置的 AI 服务发送符号名、候选类型和文件名">AI 推荐</button>' +
+      '<button type="button" class="panel-button" id="propose-restore" hidden>恢复本地排序</button></div>' +
+      '      <ul class="panel-proposal-list" id="propose-list" hidden aria-label="跳转候选"></ul>' +
+      '  </section>' +
       // 按名字找定义：不依赖编辑器选区，也不依赖面板里已经有符号。放在正文最前面、
       // 且不在 `render()` 里参与 hidden 切换，所以空面板时也常驻可见。
       '  <section class="panel-find" id="find" aria-labelledby="find-title">' +
@@ -131,19 +142,6 @@
       '  <section class="panel-related" id="related" hidden aria-labelledby="related-title">' +
       '    <h2 class="panel-section-title" id="related-title">相关跳转</h2>' +
       '    <div class="panel-related-actions" id="related-actions"></div>' +
-      // 相关跳转里的按名字搜：输入即列出候选，点一条直接跳。这块是骨架常驻的，
-      // 不参与 render() 重建——用户在输入时如果列表被整页重画清掉，输入框会失焦、
-      // 候选会闪没。`#related` 的显示由 renderNavigation() 统一裁决。
-      '    <div class="panel-proposals">' +
-      '      <div class="panel-find-row">' +
-      '        <input class="panel-find-input" id="propose-input" type="text" autocomplete="off" spellcheck="false"' +
-      ' aria-label="输入符号名或源码文本，候选随输入刷新" placeholder="输入符号名或源码文本">' +
-      '      </div>' +
-      '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
-      '      <div class="panel-find-row"><button type="button" class="panel-button" id="propose-filter" hidden title="向你配置的 AI 服务发送查询和少量候选信息">AI 筛选</button>' +
-      '<button type="button" class="panel-button" id="propose-restore" hidden>恢复本地排序</button></div>' +
-      '      <ul class="panel-proposal-list" id="propose-list" hidden aria-label="跳转候选"></ul>' +
-      '    </div>' +
       '    <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
       '    <section class="panel-callers" id="callers" hidden aria-label="相关用法 · 谁调用它"></section>' +
       '    <section class="panel-callers" id="callees" hidden aria-label="它用到的函数"></section>' +
@@ -368,17 +366,8 @@
     renderCallSection(dom.callees, next.outgoingCalls, '它用到的函数', false);
     renderCallGraph(next.callGraph);
     renderNavigation(next);
-    // 显隐与加候选输入框之前一致：没有按钮、没有调用关系、没有图时整块收起。
-    // 用户在空面板里按名字找函数走顶部那个常驻入口；候选输入框只在「相关跳转」
-    // 有内容（正在看某段代码）时出现——那才是它要解决的问题：不离开面板就跳到
-    // 相关定义。
-    //
-    // 候选列表也算「有内容」：`renderProposals` 会先展开这一块，但之后任何一次
-    // 真正重画（切符号、`append` 消息、窗口变宽变窄）都会走到这里；若这里只看
-    // 按钮/调用/图，刚搜出来的候选会被重新藏起来，用户看到列表闪一下就没了。
-    // 所以要连候选列表与状态行一起算进去。
-    var hasProposals = !dom.proposeList.hidden || !dom.proposeStatus.hidden;
-    dom.related.hidden = !dom.relatedActions.childNodes.length && !hasProposals
+    // The permanent live search is separate; only contextual links use this section.
+    dom.related.hidden = !dom.relatedActions.childNodes.length
       && dom.callers.hidden && dom.callees.hidden && dom.graph.hidden;
     dom.sections.hidden = analyzing || idle;
     dom.chat.hidden = idle || (analyzing && !next.codeAnalysis.chat);
@@ -1530,14 +1519,28 @@
   /** 产生当前列表的查询：用来丢弃迟到的旧结果。 */
   var proposeQuery = '';
   var proposeTimer = null;
+  var proposalClick = null;
 
   function currentProposalQuery() {
-    // 与 core/normalizeQuery 一致，超长输入也能收到对应的结果。
-    return Array.from(dom.proposeInput.value.trim()).slice(0, 400).join('');
+    // Match the host protocol; preserve a single trailing space only for a whole symbol.
+    var raw = dom.proposeInput.value;
+    var trimmed = raw.trim();
+    var query = Array.from(trimmed).slice(0, 400).join('');
+    return query === trimmed && / $/.test(raw) && isProposalName(query) ? query + ' ' : query;
+  }
+
+  function isProposalName(name) {
+    return /^(?:~?[A-Za-z_]\w*)(?:(?:::|\.)~?[A-Za-z_]\w*)*$/.test(name);
+  }
+
+  function cancelProposalClick() {
+    if (proposalClick !== null) clearTimeout(proposalClick.timer);
+    proposalClick = null;
   }
 
   /** 清空候选列表与状态行。 */
   function clearProposals() {
+    cancelProposalClick();
     dom.proposeFilter.hidden = true;
     dom.proposeRestore.hidden = true;
     dom.proposeList.textContent = '';
@@ -1561,9 +1564,6 @@
   function renderProposals(payload) {
     if (!payload || typeof payload !== 'object') return;
     if (proposeTimer !== null || payload.query !== proposeQuery || payload.query !== currentProposalQuery()) return;
-    // 空面板时 `#related` 整块隐藏；候选回来了却看不见等于白搜。自动展开这一块，
-    // 让用户敲完就见到结果（输入框本身在顶部「按名字找定义」对面，不必再点开）。
-    if (dom.related.hidden) dom.related.hidden = false;
 
     var status = payload.status;
     var items = Array.isArray(payload.items) ? payload.items : [];
@@ -1592,7 +1592,7 @@
     }
     if (!items.length) {
       clearProposals();
-      dom.proposeStatus.textContent = proposeQuery === '' ? '' : '没有匹配的符号，换个更短的前缀试试。';
+      dom.proposeStatus.textContent = proposeQuery === '' ? '' : (/ $/.test(proposeQuery) ? '没有完全匹配的符号；移除末尾空格可重新模糊匹配。' : '没有匹配的符号，试试缩短名称或输入首字母。');
       dom.proposeStatus.hidden = dom.proposeStatus.textContent === '';
       return;
     }
@@ -1602,8 +1602,9 @@
     dom.proposeFilter.hidden = filtered;
     dom.proposeFilter.disabled = running;
     dom.proposeRestore.hidden = !filtered && !running;
-    dom.proposeStatus.textContent = running ? 'AI 筛选中，本地结果仍可使用…'
-      : (payload.filterNote || ((filtered ? 'AI 筛选 · ' : '') + items.length + ' 条结果'));
+    var mode = / $/.test(proposeQuery) ? '精确符号名 · ' : '';
+    dom.proposeStatus.textContent = mode + (running ? 'AI 推荐中，本地结果仍可使用…'
+      : (payload.filterNote || ((filtered ? 'AI 推荐 · ' : '') + items.length + ' 条结果 · 单击跳转，双击补全')));
     dom.proposeStatus.hidden = false;
     for (var i = 0; i < items.length; i++) {
       dom.proposeList.appendChild(proposalRow(items[i], payload.filterReasons && payload.filterReasons[items[i].targetId]));
@@ -1625,13 +1626,49 @@
     open.setAttribute('aria-label', '跳到 ' + item.name + ' 的 ' + item.path + ':' + item.line);
     open.appendChild(el('span', 'panel-proposal-name', item.name));
     open.appendChild(el('span', 'panel-proposal-path', item.path + ':' + item.line));
-    if (item.usage === true || item.kind === 'declaration')
-      open.appendChild(el('span', 'panel-proposal-tag', item.kind === 'declaration' ? '声明' : item.kind === 'text' ? '文本' : '引用'));
-    if (reason) open.appendChild(el('span', 'panel-proposal-tag', reason));
+    var role = item.kind === 'declaration' ? '声明' : item.kind === 'text' ? '文本' : item.usage === true ? '引用' : '定义';
+    var label = item.kind === 'function' ? '函数' : item.kind === 'method' ? '方法' :
+      item.kind === 'class' ? '类' : item.kind === 'enum' ? '枚举' : item.kind === 'macro' ? '宏' : '';
+    open.appendChild(el('span', 'panel-proposal-tag', role));
+    var localDescription = role === '文本' ? '源码中的文字匹配' : item.name + ' 的' + (role === '定义' ? label : '') + role + '位置';
+    var description = /^AI 推荐：/.test(reason || '') ? reason : localDescription;
+    open.appendChild(el('span', 'panel-proposal-desc', description));
     if (item.signature) open.appendChild(el('span', 'panel-proposal-sig', item.signature));
-    open.addEventListener('click', function () {
-      if (typeof item.targetId !== 'string' || proposeTimer !== null || currentProposalQuery() !== renderedQuery) return;
-      postAction({ type: 'open-proposal', targetId: item.targetId });
+    open.title = '单击跳转；双击补全符号';
+    function current() {
+      return typeof item.targetId === 'string' && proposeTimer === null && currentProposalQuery() === renderedQuery;
+    }
+    function complete() {
+      if (!current() || !isProposalName(item.name) || item.kind === 'text') return;
+      cancelProposalClick();
+      dom.proposeInput.value = item.name + ' ';
+      dom.proposeInput.focus();
+      requestProposalsNow();
+    }
+    open.addEventListener('click', function (event) {
+      if (!current()) return;
+      // Keyboard activation is immediate. Pair pointer clicks even if a late AI
+      // annotation re-renders this row between the two clicks.
+      if (!event.detail || item.kind === 'text' || !isProposalName(item.name)) {
+        postAction({ type: 'open-proposal', targetId: item.targetId });
+        return;
+      }
+      if (proposalClick !== null && proposalClick.id === item.targetId && proposalClick.query === renderedQuery) {
+        complete();
+        return;
+      }
+      cancelProposalClick();
+      proposalClick = {
+        id: item.targetId, query: renderedQuery,
+        timer: setTimeout(function () {
+          proposalClick = null;
+          if (current()) postAction({ type: 'open-proposal', targetId: item.targetId });
+        }, 420)
+      };
+    });
+    open.addEventListener('dblclick', function (event) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      complete();
     });
     row.appendChild(open);
     return row;
@@ -1639,6 +1676,7 @@
 
   /** 输入变化：防抖后发 `find-proposals`。空输入立刻发（把列表撤掉）。 */
   function requestProposals() {
+    cancelProposalClick();
     var query = currentProposalQuery();
     proposeQuery = query;
     if (proposeTimer !== null) {

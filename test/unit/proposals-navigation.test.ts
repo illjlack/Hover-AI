@@ -203,3 +203,40 @@ test('重绑同一坐标的另一个签名，令等待打开文件中的旧 ID �
   await assert.rejects(opening,/候选已更新/);
   assert.equal(state.opened.length,0);
 });
+
+test('真实 ripgrep：缩写匹配、定义优先，末尾空格只留完整符号及其引用', {skip:!hasRg}, async t => {
+  const root=await mkdtemp(path.join(os.tmpdir(),'hover-510-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'sample.cpp');
+  await writeFile(file, [
+    'void report_system_error(int n) { (void)n; }',
+    'void report_system_error_extra(int n) { (void)n; }',
+    'void report_system_error(int n);',
+    'void callIt() { report_system_error(1); report_system_error_extra(2); }',
+    '// report_system_error',
+  ].join('\n'));
+  const state=stateFor([uri(root)], f=>readFile(f,'utf8'));
+  const {ProposalTargets,searchProposals}=await library;
+  const targets=new ProposalTargets();
+  const scope={rootUri:uri(root),cwd:root,localTarget:'.'};
+  async function run(query:string) {
+    let items:readonly ProposalItem[]=[];
+    let final=0;
+    await searchProposals(query,{scope,targets,logger:{warn(){}},emit:p=>{
+      if(p.status==='ready') items=p.items;
+      if(p.final) final++;
+    }}).done;
+    assert.equal(final,1);
+    return items;
+  }
+  const fuzzy=await run('rse');
+  const def=fuzzy.find(x=>x.name==='report_system_error'&&x.kind==='function');
+  assert.ok(def,'缩写要打到完整函数名而不是拼凑假目标');
+  assert.equal(fuzzy[0]?.usage,false);
+  await targets.open(def.targetId);
+  assert.deepEqual(state.opened[0]?.range.start,{line:0,character:5});
+  const exact=await run('report_system_error ');
+  assert.deepEqual(exact.map(x=>[x.name,x.kind,x.line]),[
+    ['report_system_error','function',1],['report_system_error','declaration',3],['report_system_error','usage',4],
+  ]);
+});

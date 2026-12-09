@@ -42,6 +42,7 @@
 import { createHash } from 'node:crypto';
 import { CANDIDATE_EXTENSIONS, identifierTokens, scanDefinitions, scoreCandidate } from './fuzzy.ts';
 import type { FuzzyCandidate } from './fuzzy.ts';
+import { exactProposalName } from './proposal-query.ts';
 
 /** 查询的字符上限：超长只取前若干字符，防止把正则和命令行拖垮。 */
 export const LIVE_QUERY_MAX_CHARS = 120;
@@ -103,6 +104,11 @@ export function liveSearchPattern(query: string): string {
   const trimmed = Array.from(query.trim()).slice(0, LIVE_QUERY_MAX_CHARS).join('');
   if (trimmed === '') return '';
   const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const exact = exactProposalName(query);
+  if (exact !== undefined && exact.length <= LIVE_QUERY_MAX_CHARS) {
+    const left = exact.startsWith('~') ? '' : '\\b';
+    return left + escape(exact) + '\\b';
+  }
   // Pasting a call still searches the symbol, not the exact argument list.
   const call = /^((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*\([^()]*\)\s*;?$/.exec(trimmed);
   if (call?.[1]) return liveSearchPattern(call[1]);
@@ -117,6 +123,15 @@ export function liveSearchPattern(query: string): string {
   return `\\b(?:${tokens.join('|')})[A-Za-z0-9_]*`;
 }
 
+/** Supplemental search over whole identifier tokens: case-insensitive ordered
+ * characters (prefix, infix and camel/underscore abbreviations). Bounded gaps
+ * and length keep broad workspace queries under the normal ripgrep budgets. */
+export function fuzzyLiveSearchPattern(query: string): string | undefined {
+  const needle = query.trim();
+  if (exactProposalName(query) !== undefined || !/^[A-Za-z_][A-Za-z0-9_]{2,23}$/u.test(needle)) return;
+  return '\\b(?i:(?:[A-Za-z_]\\w{0,40}?)?' + needle.split('').join('\\w{0,24}?') + '\\w*)\\b';
+}
+
 /**
  * 构造 ripgrep 参数。`target` 是相对 `cwd` 的搜索目标（`.` 表示整个工作区）。
  *
@@ -125,8 +140,7 @@ export function liveSearchPattern(query: string): string {
  * `--no-config`：不读用户/仓库里的 ripgreprc，保证行为可复现；
  * `--max-count`：单文件条数上限。
  */
-export function buildLiveSearchArgs(query: string, target = '.', perFile = LIVE_PER_FILE_MATCHES): string[] {
-  const pattern = liveSearchPattern(query);
+export function buildLiveSearchArgs(query: string, target = '.', perFile = LIVE_PER_FILE_MATCHES, pattern = liveSearchPattern(query)): string[] {
   return [
     '--json', '--before-context', String(LIVE_CONTEXT_BEFORE), '--after-context', String(LIVE_CONTEXT_AFTER),
     '--no-messages',
@@ -503,7 +517,12 @@ export function rankLiveCandidates(
 ): FuzzyCandidate[] {
   if (!Number.isFinite(limit) || limit <= 0) return [];
   const cap = Math.min(Math.floor(limit), LIVE_MAX_RESULTS);
-  const scored = candidates.map((candidate, index) => ({
+  const exact = exactProposalName(query);
+  const matches = exact === undefined ? candidates : candidates.filter(candidate => candidate.kind !== 'text' &&
+    (!exact.startsWith('~') && !exact.includes('::') && !exact.includes('.')
+      ? candidate.name.split('::').at(-1) === exact
+      : candidate.name === exact));
+  const scored = matches.map((candidate, index) => ({
     candidate,
     score: scoreCandidate(candidate, query),
     index,

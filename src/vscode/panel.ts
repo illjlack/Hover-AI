@@ -28,6 +28,7 @@ import type { CallLocation, CallQuerySource, CallRelationships } from './call-hi
 import { toReadingGraph } from '../core/project/graph.ts';
 import type { GraphCallSite } from '../core/project/graph.ts';
 import type { CallGraphState, CallSectionState } from '../core/panel-model.ts';
+import { mayAutoRecommendProposal } from '../core/proposal-query.ts';
 import { relativePathOf } from './adapters.ts';
 
 import {
@@ -191,7 +192,8 @@ export interface PanelDeps {
   findProposals?: (query: string) => { abort(): void };
   /** 点了候选列表里的一条：打开该文件并定位。可选，不传时提示未接入。 */
   openProposal?: (targetId: string) => Promise<void>;
-  filterProposals?: (query: string, items: readonly ProposalItem[], signal: AbortSignal) => Promise<SearchFilterResult>;
+  filterProposals?: (query: string, items: readonly ProposalItem[], signal: AbortSignal, searchMetadataOnly?: boolean) => Promise<SearchFilterResult>;
+  autoRecommendProposals?: () => boolean;
   /** 深层解释 / 相关调用 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
   requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup: (
@@ -285,6 +287,17 @@ function displayRanking(rows: readonly ProposalItem[], result: SearchFilterResul
   return { items: [...chosen, ...rows.filter(row => !chosen.has(row))], annotations };
 }
 
+/** Reorder within roles; AI cannot move an occurrence ahead of a definition. */
+function displayProposalRanking(rows: readonly ProposalItem[], result: SearchFilterResult, query: string) {
+  const { items, annotations } = displayRanking(rows, result);
+  const tier = (row: ProposalItem) => row.kind === 'text' ? 3 : row.kind === 'declaration' ? 1 : row.usage ? 2 : 0;
+  const name = query.trim();
+  const isExactName = (row: ProposalItem) => row.name === name || row.name.split('::').at(-1) === name;
+  items.sort((a, b) => tier(a) - tier(b) || Number(isExactName(b)) - Number(isExactName(a)));
+  for (const row of rows) if (!result.reasons?.[row.targetId]) delete annotations[row.targetId];
+  return {items, annotations};
+}
+
 export class PanelController {
   private noteSnapshot: SelectionNoteSnapshot | (() => SelectionNoteSnapshot | undefined) | undefined;
   private notesGeneration = 0;
@@ -331,6 +344,7 @@ export class PanelController {
   private proposalFilter?: AbortController;
   private definitionSearch?: AbortController;
   private proposalSnapshot?: { query: string; items: readonly ProposalItem[] };
+  private suppressProposalAuto = false;
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
   private readonly views = new Map<PanelViewType, AttachedPanelView>();
@@ -1707,6 +1721,7 @@ export class PanelController {
    * （`searchProposals` 会立刻 emit 一个空列表）。
    */
   private findProposals(query: string): void {
+    this.suppressProposalAuto = false;
     this.proposalFilter?.abort();
     this.proposalSnapshot = undefined;
     this.proposalSearch?.abort();
@@ -1785,13 +1800,13 @@ export class PanelController {
     this.post({ type: 'find-proposals', ...snapshot, status: 'ready', filter: 'running' });
     const stillCurrent = () => !controller.signal.aborted && this.proposalSnapshot === snapshot;
     try {
-      const result = await action(query, snapshot.items, controller.signal);
+      const result = await action(query, snapshot.items, controller.signal, true);
       if (!stillCurrent() || result.status === 'cancelled') return;
       if (result.status === 'fallback' || !result.items.length) {
         this.post({ type: 'find-proposals', ...snapshot, status: 'ready',
           filterNote: result.status === 'fallback' ? 'AI 排序不可用，已保留本地结果。' : 'AI 未推荐候选，已保留本地结果。' });
       } else {
-        const { items, annotations } = displayRanking(snapshot.items, result);
+        const { items, annotations } = displayProposalRanking(snapshot.items, result, query);
         this.post({ type: 'find-proposals', query, status: 'ready', filter: 'applied', items, filterReasons: annotations });
       }
     } catch (err) {
@@ -1804,6 +1819,7 @@ export class PanelController {
   private restoreProposalSnapshot(query: string): void {
     const snapshot = this.proposalSnapshot;
     if (!snapshot || snapshot.query !== query) return;
+    this.suppressProposalAuto = true;
     this.proposalFilter?.abort();
     this.post({ type: 'find-proposals', ...snapshot, status: 'ready' });
   }
@@ -1865,10 +1881,13 @@ export class PanelController {
     query: string;
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
+    final?: true;
   }): void {
     this.proposalFilter?.abort();
     this.proposalSnapshot = payload.status === 'ready' ? { query: payload.query, items: payload.items } : undefined;
-    this.post({ type: 'find-proposals', ...payload });
+    this.post({ type: 'find-proposals', query: payload.query, status: payload.status, items: payload.items });
+    if (payload.final && !this.suppressProposalAuto && mayAutoRecommendProposal(payload.query)
+      && this.deps.autoRecommendProposals?.()) void this.filterProposalSnapshot(payload.query);
   }
 
   /**

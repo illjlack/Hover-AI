@@ -18,6 +18,7 @@
 // 副标题的中文名词表**只复用** `presets.ts` 那一份（见 `panelSubtitleOf` 的说明）。
 import { KIND_NOUNS } from './prompt/presets.ts';
 import { normalizeQuery } from './fuzzy.ts';
+import { normalizeProposalQuery } from './proposal-query.ts';
 import type { CodeAnalysisKind, CodeAnalysisResult } from './code-analysis.ts';
 import type { ReadingGraph } from './project/types.ts';
 import type { SelectionNote, SelectionNoteAnchor } from './selection-notes.ts';
@@ -902,13 +903,13 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       // 其余走同一套截断口径；非字符串仍然拒绝——那是 webview 的 bug，不该静默当成空。
       const value = raw['query'];
       if (typeof value !== 'string') return null;
-      return { type: 'find-proposals', query: normalizeQuery(value) };
+      return { type: 'find-proposals', query: normalizeProposalQuery(value) };
     }
 
     case 'filter-proposals':
     case 'restore-proposals': {
-      const query = nonEmptyString(raw['query']);
-      return query === null ? null : { type, query: normalizeQuery(query) };
+      const query = raw['query'];
+      return typeof query !== 'string' || !query.trim() ? null : { type, query: normalizeProposalQuery(query) };
     }
 
     case 'open-proposal': {

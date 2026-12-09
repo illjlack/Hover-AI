@@ -404,6 +404,12 @@ body {
   overflow-wrap: anywhere;
 }
 
+.panel-proposal-desc {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
 .panel-proposal-sig {
   color: var(--vscode-descriptionForeground);
   font-family: var(--vscode-editor-font-family, monospace);

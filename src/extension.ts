@@ -486,7 +486,8 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
       return { abort: search.abort };
     },
     openProposal: (id: string) => proposalTargets.open(id),
-    filterProposals: async (query, items, signal) => {
+    autoRecommendProposals: () => vscode.workspace.isTrusted && vscode.workspace.getConfiguration('hoverAi').get<boolean>('searchAutoRecommend', true),
+    filterProposals: async (query, items, signal, searchMetadataOnly) => {
       if (!vscode.workspace.isTrusted) throw new Error('工作区未受信任，已保留本地结果。');
       const snapshot = stateRef.config;
       if (!snapshot.enabled) return { status: 'fallback', items: [...items] };
@@ -502,7 +503,7 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
         if (stateRef.config !== snapshot || !vscode.workspace.isTrusted) throw new Error('搜索设置已变化。');
         budget.record('interactive');
         return client.complete(options);
-      }, { signal, timeoutMs: 7500 });
+      }, { signal, timeoutMs: 7500, describeAll: searchMetadataOnly });
       if (stateRef.config !== snapshot || !vscode.workspace.isTrusted) return { status: 'fallback', items: [...items] };
       return result;
     },

@@ -222,14 +222,15 @@ test('常驻找定义：样式走 VS Code 主题变量，不写死颜色', () =>
 /* 相关跳转里的按名字实时搜索：结构、样式与协议成套                     */
 /* ------------------------------------------------------------------ */
 
-test('按名字实时搜：骨架里有输入框、状态行与列表，且挂在「相关跳转」里', () => {
+test('按名字实时搜：骨架里有常驻输入框、状态行与列表', () => {
   for (const id of ['propose-input', 'propose-status', 'propose-list']) {
     assert.match(PANEL_JS_SOURCE, new RegExp(`id="${id}"`), `骨架里没有 #${id}。${EXTRACT_HINT}`);
   }
-  // 位置必须是「相关跳转」这一块：用户是在那里找跳转的，挪进别处等于把入口藏起来。
-  const relatedBlock = /id="related"[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
-  assert.ok(relatedBlock.length > 0, '找不到「相关跳转」区块的骨架');
-  assert.ok(relatedBlock.includes('id="propose-input"'), '候选输入框必须挂在「相关跳转」区块里');
+  // The search is accessible without a selection, above the contextual links.
+  const search = /<section class="panel-proposals"[^>]*>[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
+  assert.ok(search.includes('id="propose-input"'), '常驻智能搜索区必须有输入框');
+  assert.doesNotMatch(search.split('>')[0]!, /\bhidden\b/);
+  assert.ok(PANEL_JS_SOURCE.indexOf('id="propose-input"') < PANEL_JS_SOURCE.indexOf('id="related"'));
 });
 
 test('按名字实时搜：候选行同时渲染名字与 `path:line`，不许只给名字', () => {

@@ -190,6 +190,7 @@ interface Harness {
   controller: {
     resolveWebviewView(view: unknown, ctx: unknown, token: unknown): void;
     showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; showCallRelationships?: boolean }): Promise<void>;
+    postProposals: import('../../src/vscode/panel.ts').PanelController['postProposals'];
     dispose(): void;
   };
   view: FakeView;
@@ -435,4 +436,49 @@ test('stop or last webview disconnect cancels the related-rank generation even i
       assert.equal(h.view.posted.length, count);
     } finally {h.controller.dispose();}
   }
+});
+
+test('智能搜索只在最终本地快照发起一次自动推荐；定义优先，换查询取消旧排序', async () => {
+  const options = (targetId:string, name:string, kind:string) => ({
+    targetId,name,kind,path:'src/a.cpp',line:10,signature:'',usage:kind==='usage',
+  });
+  const rows=[options('impl','ReadConfig','function'),options('decl','ReadConfig','declaration'),
+    options('use','ReadConfig','usage'),options('other','ReadConfigExtra','function')];
+  const calls:{query:string; signal:AbortSignal; metadata?:boolean}[]=[];
+  const late=deferred<import('../../src/core/search-filter.ts').SearchFilterResult>();
+  const panel = await setup(async s => relationships({id:s.symbolId,name:s.name,relPath:'src/a.cpp',line:1},[]),{
+    findProposals:()=>({abort(){}}),
+    autoRecommendProposals:()=>true,
+    filterProposals:async(query,_items,signal,metadata)=>{
+      calls.push({query,signal,metadata});
+      if(query==='Slow') return late.promise;
+      return {status:'filtered',items:[rows[2]!,rows[3]!],reasons:{other:'AI 推荐：读取附加配置',use:'AI 推荐：调用配置读取函数'}};
+    },
+  });
+  try {
+    panel.view.send({type:'find-proposals',query:'ReadConfig'});
+    panel.controller.postProposals({query:'ReadConfig',status:'ready',items:rows});
+    assert.equal(calls.length,0,'中间候选不占用 API');
+    panel.controller.postProposals({query:'ReadConfig',status:'ready',items:rows,final:true});
+    await flush(3);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0]?.metadata,true);
+    const applied=panel.view.posted.filter(m=>m.type==='find-proposals').at(-1) as unknown as {
+      filter:string;items:typeof rows;filterReasons:Record<string,string>;
+    };
+    assert.equal(applied.filter,'applied');
+    assert.deepEqual(applied.items.map(r=>r.targetId),['impl','other','decl','use']);
+    assert.equal(applied.filterReasons.other,'AI 推荐：读取附加配置');
+    panel.view.send({type:'restore-proposals',query:'ReadConfig'});
+    assert.equal(calls.length,1,'恢复本地不是再次调用模型');
+    panel.view.send({type:'find-proposals',query:'Slow'});
+    panel.controller.postProposals({query:'Slow',status:'ready',items:rows,final:true});
+    assert.equal(calls[1]?.signal.aborted,false);
+    panel.view.send({type:'find-proposals',query:'New'});
+    assert.equal(calls[1]?.signal.aborted,true);
+    const count=panel.view.posted.length;
+    late.resolve({status:'filtered',items:[rows[0]!]});
+    await flush(3);
+    assert.equal(panel.view.posted.length,count);
+  } finally { panel.controller.dispose(); }
 });

@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "在同一面板解释选中代码、查看相关跳转、记录代码笔记并追问",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -323,6 +323,12 @@
           "type": "boolean",
           "default": true,
           "description": "选中普通 C/C++ 代码时，自动在同一讲解面板解释选区，并显示关联笔记。"
+        },
+        "hoverAi.searchAutoRecommend": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "配置 AI 后，自动推荐相关跳转并添加中文说明。仅向配置的服务发送符号查询、候选名称、类型和文件名，不发送源码、绝对路径或跳转坐标。关闭后仍可手动请求 AI 推荐。"
         },
         "hoverAi.followupTools": {
           "type": "boolean",

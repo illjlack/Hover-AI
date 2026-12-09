@@ -31,9 +31,9 @@ import * as vscode from 'vscode';
 
 import {
   LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, liveLineDigest, liveWitnessDigest, rankLiveCandidates,
+  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern,
 } from '../core/live-search.ts';
-import { normalizeQuery } from '../core/fuzzy.ts';
+import { normalizeProposalQuery } from '../core/proposal-query.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
 import type { Logger } from '../core/log.ts';
 import type { ProposalItem } from '../core/panel-model.ts';
@@ -197,6 +197,7 @@ export type ProposalEmit = (payload: {
   query: string;
   status: ProposalStatus;
   items: readonly ProposalItem[];
+  final?: true;
 }) => void;
 
 /**
@@ -217,7 +218,7 @@ export function searchProposals(
     budgets?: { phase1?: number; phase2?: number };
   },
 ): ProposalSearch {
-  const query = normalizeQuery(rawQuery);
+  const query = normalizeProposalQuery(rawQuery);
   const controller = new AbortController();
   const bound = options.targets.begin(options.scope);
   const abort = () => { controller.abort(); bound.clear(); };
@@ -239,19 +240,19 @@ export function searchProposals(
   const phase2Budget = options.budgets?.phase2 ?? LIVE_PHASE2_BUDGET_MS;
   const signal = controller.signal;
 
-  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri): Promise<LiveSearchResult> => {
+  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri, pattern?: string): Promise<LiveSearchResult> => {
     const result = await runLiveSearch(
     binary,
-    buildLiveSearchArgs(query, target, perFile),
+    buildLiveSearchArgs(query, target, perFile, pattern),
     { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal },
     options.logger,
     );
     return {...result, candidates: result.candidates.map(c => ({...c, searchRoot: root.toString(), id: JSON.stringify([root.toString(),c.id])}))};
   };
 
-  const emitIfLive = (status: ProposalStatus, candidates: readonly FuzzyCandidate[]): void => {
+  const emitIfLive = (status: ProposalStatus, candidates: readonly FuzzyCandidate[], final = false): void => {
     if (signal.aborted) return;
-    options.emit({ query, status, items: bound.bind(candidates.slice(0, LIVE_MAX_RESULTS)) });
+    options.emit({ query, status, items: bound.bind(candidates.slice(0, LIVE_MAX_RESULTS)), ...(final ? { final: true } : {}) });
   };
 
   const done = (async (): Promise<void> => {
@@ -266,17 +267,17 @@ export function searchProposals(
       return;
     }
 
-    const localOnly = query.length < LIVE_MIN_WORKSPACE_CHARS;
-    // 第一阶段的结果先给出去：邻近目录常常几十毫秒就够。
-    emitIfLive('ready', phase1.candidates);
+    const localOnly = query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
+    const fuzzyPattern = fuzzyLiveSearchPattern(query);
     const definitions = phase1.candidates.filter(c => !c.usage && c.kind !== 'declaration').length;
     // rg's per-file max can hide a definition after six calls, even at the workspace root.
     const counts = new Map<string, number>();
     for (const c of phase1.candidates) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
     const saturated = [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
-    if (localOnly) return;
     const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
-    const roots = [...(expand ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
+    const roots = localOnly ? [] : [...(expand || fuzzyPattern ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
+    // Literal matches are shown before the broader, bounded fuzzy pass.
+    emitIfLive('ready', phase1.candidates, roots.length === 0);
     if (!roots.length) return;
     const deadline = Date.now() + phase2Budget;
     const merged = new Map(phase1.candidates.map(c => [c.id,c]));
@@ -286,14 +287,22 @@ export function searchProposals(
       while (!signal.aborted && cursor < roots.length) {
         const root = roots[cursor++]!, remaining = deadline - Date.now();
         if (remaining <= 0) return;
-        const batch = await run('.', Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length))), LIVE_PER_FILE_MATCHES * 8, root);
-        if (batch.failed) { options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length}); continue; }
-        for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
+        const budget = Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length)));
+        const extra = fuzzyPattern ? Math.min(1200, Math.floor(budget / 3)) : 0;
+        if (expand || root !== scope.rootUri) {
+          const batch = await run('.', Math.max(1, budget - extra), LIVE_PER_FILE_MATCHES * 8, root);
+          if (batch.failed) options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length});
+          else for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
+        }
+        if (fuzzyPattern && extra > 0 && !signal.aborted && Date.now() < deadline) {
+          const batch = await run('.', Math.max(1, Math.min(extra, deadline - Date.now())), LIVE_PER_FILE_MATCHES, root, fuzzyPattern);
+          if (!batch.failed) for (const candidate of batch.candidates) if (!merged.has(candidate.id)) merged.set(candidate.id,candidate);
+        }
       }
     };
     await Promise.all([scan(),scan()]);
     if (signal.aborted) return;
-    emitIfLive('ready', rankLiveCandidates([...merged.values()], query));
+    emitIfLive('ready', rankLiveCandidates([...merged.values()], query), true);
   })().catch((err: unknown) => {
     options.logger.warn('panel.proposals.failed', {
       error: err instanceof Error ? err.message : 'unknown',
