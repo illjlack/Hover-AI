@@ -41,7 +41,8 @@ import * as vscode from 'vscode';
 import {
   MAX_CANDIDATES, MAX_FILE_BYTES, MAX_INDEX_CANDIDATES_PER_NAME, MAX_QUERY_CHARS,
   MAX_SCANNED_FILES, PROMPT_CANDIDATE_LIMIT, SHORT_QUERY_MAX_CHARS, ctagsKindName,
-  identifierTokens, isCandidatePath, qualifiedNameSuffixes, rankCandidates, scanDefinitions, scoreCandidate,
+  identifierTokens, isCandidatePath, normalizeQuery, qualifiedNameSuffixes, rankCandidates,
+  scanDefinitions, scoreCandidate, scopedNameScore,
 } from '../core/fuzzy.ts';
 import type { FuzzyCandidate, ScannedDefinition } from '../core/fuzzy.ts';
 import { parsePicks } from '../core/fuzzy.ts';
@@ -98,7 +99,7 @@ function canonicalPathOf(fsPath: string): string | undefined {
 }
 
 /** 候选文件 glob（与 `core/fuzzy.ts` 的 `CANDIDATE_EXTENSIONS` 保持一致）。 */
-const INCLUDE_GLOB = '**/*.{cpp,h,hpp,c,hh,cc,cxx,ts,tsx,js,jsx,py,go}';
+const INCLUDE_GLOB = '**/*.{cpp,h,hpp,c,hh,cc,cxx,ts,tsx,js,jsx,py,go,ets}';
 /** 扫描排除的目录。与 `core/fuzzy.ts` 的二次兜底同向。 */
 const EXCLUDE_GLOB = '**/{node_modules,build,out,.git,dist,release,target,.cache}/**';
 
@@ -107,6 +108,11 @@ const FUZZY_MAX_OUTPUT_TOKENS = 200;
 
 /** 模型挑选的时限（含客户端自身重试）。超时降级到本地排序。 */
 const FUZZY_MODEL_TIMEOUT_MS = 12_000;
+
+/** Collection is bounded even when a VS Code provider ignores cancellation. */
+export const FUZZY_COLLECT_TIMEOUT_MS = 2500;
+const DEFINITION_SIGNATURE_TIMEOUT_MS = 150;
+const collectionResults = new WeakMap<FuzzyCandidate[], { timedOut: boolean; stage: string }>();
 
 /** 扫描文件时的并发度：太高会同时打开很多文件句柄，太低又慢。 */
 const FILE_SCAN_CONCURRENCY = 8;
@@ -156,6 +162,11 @@ function symbolKindName(kind: number): string | undefined {
 export interface FuzzyDeps {
   logger: Pick<Logger, 'info' | 'warn' | 'error'>;
   statusBar: Pick<StatusBar, 'set'>;
+  /**
+   * 可选的通知出口。不传时退回 `statusBar` + 信息框（命令行入口的老口径）；
+   * 面板常驻输入框传入 `notify` 会让提示只出现在面板里，不再额外弹一条 toast。
+   */
+  notify?: (message: string) => void;
   /** 配额护栏；缺省不做额度判定（只在注入时检查并记账）。 */
   budget?: BudgetGuard;
   /**
@@ -213,7 +224,7 @@ type CandidateFile = Pick<FuzzyCandidate, 'path' | 'workspacePath'> & {
 };
 type DescribeFile = (uri: vscode.Uri, location: WorkspaceLocation) => CandidateFile;
 
-function describeFilesFrom(activeUri: vscode.Uri, active: WorkspaceLocation): DescribeFile {
+function describeFilesFrom(activeUri: vscode.Uri | undefined, active: WorkspaceLocation): DescribeFile {
   const directories = active?.relative.split('/').slice(0, -1) ?? [];
   const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
   return (uri, location) => {
@@ -232,7 +243,9 @@ function describeFilesFrom(activeUri: vscode.Uri, active: WorkspaceLocation): De
       path: relative,
       fsPath: uri.fsPath,
       workspacePath,
-      sameFile: uri.fsPath === activeUri.fsPath || (sameRoot && relative === active?.relative),
+      // 没有活动文档时（面板里手输查询）所有候选一视同仁，不虚标「同文件」。
+      sameFile: activeUri !== undefined
+        && (uri.fsPath === activeUri.fsPath || (sameRoot && relative === active?.relative)),
       sharedDirectoryDepth: depth,
     };
   };
@@ -408,34 +421,49 @@ async function pushDefinitionResults(
       added = true;
       continue;
     }
-    // 目标行的原文就是最好的签名；读不到就退回符号名，绝不为了签名丢掉这条候选。
-    let signature = word;
+    // Keep the authoritative location before any optional document read can stall.
+    const candidate: FuzzyCandidate = {
+      ...file, id: `${key}:${column}`, name: word, kind: 'symbol', line, column,
+      endColumn: target.end?.line === target.start.line ? target.end.character + 1 : undefined,
+      signature: word, pinned: true,
+    };
+    pool.set(key, { candidate, sameFile: file.sameFile });
+    let signatureTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const targetDocument = await vscode.workspace.openTextDocument(uri);
-      if (line - 1 < targetDocument.lineCount) {
-        const text = targetDocument.lineAt(line - 1).text.trim();
-        if (text !== '') signature = text.slice(0, 200);
-      }
+      const signature = await Promise.race([
+        Promise.resolve(vscode.workspace.openTextDocument(uri)).then((targetDocument) =>
+          line - 1 < targetDocument.lineCount ? targetDocument.lineAt(line - 1).text.trim().slice(0, 200) : ''),
+        new Promise<string>((resolve) => {
+          signatureTimer = setTimeout(() => resolve(''), DEFINITION_SIGNATURE_TIMEOUT_MS);
+        }),
+      ]);
+      if (!signal.aborted && signature !== '') candidate.signature = signature;
     } catch {
-      // 保留 word 作为签名。
+      // Opening the chosen definition is deferred until the user selects it.
+    } finally {
+      if (signatureTimer !== undefined) clearTimeout(signatureTimer);
     }
-    pool.set(key, {
-      candidate: {
-        ...file,
-        id: `${key}:${column}`,
-        name: word,
-        kind: 'symbol',
-        line,
-        column,
-        endColumn: target.end?.line === target.start.line ? target.end.character + 1 : undefined,
-        signature,
-        pinned: true,
-      },
-      sameFile: file.sameFile,
-    });
+    if (signal.aborted) return added;
     added = true;
   }
   return added;
+}
+
+/** 没有打开任何文档时，把 tags 来源按工作区根逐个问一遍并去重。 */
+function workspaceTagIndexes(
+  tagIndex: ((documentUri: vscode.Uri) => readonly TagIndex[] | null | undefined) | undefined,
+): readonly TagIndex[] {
+  if (tagIndex === undefined) return [];
+  const seen = new Set<TagIndex>();
+  const out: TagIndex[] = [];
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    for (const index of tagIndex(folder.uri) ?? []) {
+      if (seen.has(index)) continue;
+      seen.add(index);
+      out.push(index);
+    }
+  }
+  return out;
 }
 
 /**
@@ -456,6 +484,11 @@ async function pushDefinitionResults(
  * 索引里的行号可能漂移（上游同步会让定义整体移动）。这里**不做纠偏**：纠偏要读源
  * 文件、在 ±200 行内找符号名，一次查询几十条候选会把 QuickPick 拖到秒级。行号漂移
  * 时用户看到的那一行已经包含符号名（索引行附近），跳过去仍然落在函数附近。
+ *
+ * 限定名查询（`UIAbility::OnBackground`）还有一道**作用域核验**：先按裸名查到
+ * `OnBackground` 的全部条目，再只用 `scopedNameScore` 打分——作用域末段类名等于
+ * `UIAbility` 的条目分数最高，其它类的同名方法只拿到最低一档。只在存在这样的
+ * `scope::name` 结构时启用；普通短名（`ReadConfig`）没有 `::`，走原来的路径不变。
  */
 function pushIndexResults(
   pool: Map<string, PoolCandidate>,
@@ -471,6 +504,8 @@ function pushIndexResults(
   const names = short
     ? [query, ...qualifiedNameSuffixes(query)]
     : identifierTokens(query).flatMap((token) => [token, ...qualifiedNameSuffixes(token)]).slice(0, 6);
+  // 限定名查询里「类名::方法名」这一段可以用来核对作用域；普通名字没有，保持原样。
+  const scoped = short && query.includes('::');
   const seenNames = new Set<string>();
   for (const name of names) {
     if (name === '' || seenNames.has(name)) continue;
@@ -499,6 +534,10 @@ function pushIndexResults(
         if (location === undefined || !isCandidatePath(location.relative)) continue;
         const file = describeFile(uri, location);
         if (entry.line <= 0) continue;
+        // 限定名查询只保留作用域能对上的同名条目：`UIAbility::OnBackground` 不该把
+        // 「其它类里的 OnBackground」也塞进候选池（全仓 68 条同名定义会把列表淹掉）。
+        // 作用域为空（函数、宏）的条目在限定名查询下同样不是目标，一并跳过。
+        if (scoped && scopedNameScore(entry.scope ?? '', entry.name, query) === 0) continue;
         const key = lineKey(file, entry.line);
         const candidate: FuzzyCandidate = {
           ...file,
@@ -509,6 +548,7 @@ function pushIndexResults(
           column: 1,
           signature: entry.scope === null || entry.name.includes('::') ? entry.name : `${entry.scope}::${entry.name}`,
           fromTagIndex: true,
+          scope: entry.scope,
         };
         if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
         if (!pool.has(key)) pool.set(key, { candidate, sameFile: candidate.sameFile === true });
@@ -534,140 +574,236 @@ export async function collectCandidates(
   document: vscode.TextDocument,
   selection: vscode.Selection,
   limit: number = MAX_CANDIDATES,
-  signal: AbortSignal = new AbortController().signal,
+  parentSignal: AbortSignal = new AbortController().signal,
   /** 可选的 tags 索引来源（第五个候选来源）；缺省时行为与改造前一致。 */
   options: { tagIndex?: (documentUri: vscode.Uri) => readonly TagIndex[] | null | undefined } = {},
 ): Promise<FuzzyCandidate[]> {
-  const cap = Math.max(0, Math.min(Math.floor(limit), MAX_CANDIDATES));
-  if (cap === 0 || signal.aborted) return [];
+  return await collectCandidatesForQuery(
+    queryTextFrom(document, selection),
+    document,
+    { ...options, selection },
+    limit,
+    parentSignal,
+  );
+}
 
-  const query = queryTextFrom(document, selection);
+/**
+ * 按**给定查询**收集候选（不依赖光标词，供面板常驻输入框使用）。
+ *
+ * 与 `collectCandidates` 共用全部来源，只把「查询从哪来」拆开：
+ * - `document` 存在时，当前文档的扫描仍然生效（用户正看着的文件优先）；
+ * - `selection` 缺省表示**不把光标词标记为 pinned**——查询是用户手输的，不是语言
+ *   服务对光标处符号的语义解析，把它排到最前会让结果看起来「肯定对」。
+ *
+ * 空查询返回空数组，由调用方提示「请输入要查找的符号或一句话」。
+ */
+export async function collectCandidatesForQuery(
+  rawQuery: string,
+  document: vscode.TextDocument | undefined,
+  options: {
+    selection?: vscode.Selection;
+    tagIndex?: (documentUri: vscode.Uri) => readonly TagIndex[] | null | undefined;
+  } = {},
+  limit: number = MAX_CANDIDATES,
+  parentSignal: AbortSignal = new AbortController().signal,
+): Promise<FuzzyCandidate[]> {
+  const cap = Math.max(0, Math.min(Math.floor(limit), MAX_CANDIDATES));
+  if (cap === 0 || parentSignal.aborted) return [];
+
+  const query = normalizeQuery(rawQuery);
   if (query === '') return [];
   const short = isShortQuery(query);
   const minScore = short ? Number.EPSILON : 0;
-  const active = workspaceLocation(document.uri);
-  const describeFile = describeFilesFrom(document.uri, active);
-  const current = describeFile(document.uri, active);
+  // 没有当前文档时（面板里手输查询，而编辑器一个文件都没开），仍要能按名字查
+  // tags / 符号 provider，因此不能因为 `document === undefined` 就整条放弃。
+  const active = document === undefined ? undefined : workspaceLocation(document.uri);
+  const describeFile = describeFilesFrom(document?.uri, active);
 
   const pool = new Map<string, PoolCandidate>();
-  // 光标处的定义：唯一一条不按名字匹配的候选，**先**放进池并标 `pinned`。
-  //
-  // 放在最前面不只是为了排序：下面的 `minScore` 只作用于扫描/符号 provider 收进来的
-  // 候选，而这一条是在过滤之前入库的，所以哪怕中文查询给所有符号都打 0 分，它也不会
-  // 被短查询的过滤规则误删。`rankCandidates` 再把 `pinned` 提到最前。
-  await pushDefinitionResults(pool, document, selection, describeFile, signal);
   // 当前文档：直接使用已打开的内容，避免再读一次磁盘。
-  if (isCandidatePath(current.path)) {
-    pushScanResults(
-      pool,
-      scanDefinitions(document.getText(), current.path),
-      current,
-      query,
-      minScore,
-    );
-  }
-
-  // tags 索引：纯本地的名字目录，排在符号 provider 之前。它不依赖 clangd 后台
-  // 索引（重建期间符号 provider 会 0ms 返回空），在 `L2` 这种大仓里是唯一稳定
-  // 可用的按名字来源。
-  const tagIndexes = options.tagIndex?.(document.uri) ?? [];
-  if (tagIndexes.length > 0 && !signal.aborted) {
-    pushIndexResults(pool, tagIndexes, query, short, describeFile, minScore);
-    compactPool(pool, query, cap);
-  }
-
-  // 工作区符号 provider。长句用句中的标识符分别查询；没有标识符就跳过
-  // （整句喂给 provider 只会拿到空结果，白跑一次命令）。
-  const providerQueries = short ? [query] : identifierTokens(query).slice(0, 3);
-  const documents = new Map<string, Promise<vscode.TextDocument | null>>();
-  for (const providerQuery of providerQueries) {
-    if (signal.aborted) break;
-    let symbols: vscode.SymbolInformation[] | undefined;
-    try {
-      symbols = await vscode.commands.executeCommand<vscode.SymbolInformation[]>(
-        'vscode.executeWorkspaceSymbolProvider',
-        providerQuery,
+  if (document !== undefined) {
+    const current = describeFile(document.uri, active);
+    if (isCandidatePath(current.path)) {
+      pushScanResults(
+        pool,
+        scanDefinitions(document.getText(), current.path),
+        current,
+        query,
+        minScore,
       );
-    } catch {
-      // 没有语言服务 / provider 抛错：少一个来源，不影响其余路径。
-      symbols = undefined;
     }
-    if (symbols === undefined) continue;
-    // 符号 provider 在大仓库里可能一次返回上百条（clangd 索引全量命中）。每条候选都要
-    // `symbolSignature` 打开文档读一行，串行 await 会把 QuickPick 拖到几秒之后。这里与
-    // 文件扫描同口径地用「池已满就停」加上限：短查询只看分数过关的，长句也只需前 cap 条。
-    for (const symbol of symbols) {
-      if (signal.aborted) break;
-      if (pool.size >= cap * LONG_QUERY_POOL_FACTOR) break;
-      const uri = symbol.location.uri;
-      const file = describeFile(uri, workspaceLocation(uri));
-      if (!isCandidatePath(file.path)) continue;
-      const line = symbol.location.range.start.line + 1;
-      const column = symbol.location.range.start.character + 1;
-      const key = lineKey(file, line);
-      const candidate: FuzzyCandidate = {
-        ...file,
-        id: `${key}:${column}`,
-        name: symbol.name,
-        kind: symbolKindName(symbol.kind) ?? 'symbol',
-        line,
-        column,
-        signature: await symbolSignature(
-          uri, line - 1, symbol.name, symbol.containerName ?? '', documents,
-        ),
-      };
-      if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
-      if (!pool.has(key)) pool.set(key, { candidate, sameFile: candidate.sameFile === true });
-    }
-    compactPool(pool, query, cap);
   }
 
-  // 文件扫描。只扫工作区文件夹里的文件；没有工作区时当前文档已经在池里。
-  if (active !== undefined && !signal.aborted) {
-    let uris: vscode.Uri[] = [];
-    try {
-      uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_SCANNED_FILES);
-    } catch {
-      uris = [];
+  const controller = new AbortController();
+  const signal = AbortSignal.any([parentSignal, controller.signal]);
+  let stage = 'local';
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const interrupted = new Promise<void>((resolve) => {
+    onAbort = () => { controller.abort(); resolve(); };
+    parentSignal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      resolve();
+    }, FUZZY_COLLECT_TIMEOUT_MS);
+  });
+  const collect = async () => {
+    // 光标处的定义按语义匹配，标记 pinned 后尽快返回，不等待全仓扫描。
+    //
+    // `minScore` 只作用于扫描/符号 provider 收进来的
+    // 候选，而这一条是在过滤之前入库的，所以哪怕中文查询给所有符号都打 0 分，它也不会
+    // 被短查询的过滤规则误删。`rankCandidates` 再把 `pinned` 提到最前。
+    //
+    // 面板常驻输入框没有选区：查询是手输的，光标词与它无关，调用方就不传
+    // `selection`，这一路整体跳过（否则「光标恰好停在别的符号上」会把无关定义标成权威）。
+    if (document !== undefined && options.selection !== undefined) {
+      stage = 'definition';
+      await pushDefinitionResults(pool, document, options.selection, describeFile, signal);
+      if (signal.aborted) return;
     }
-    const scanPoolLimit = short ? cap : cap * LONG_QUERY_POOL_FACTOR;
-    const files = uris.slice(0, MAX_SCANNED_FILES);
 
-    for (let start = 0; start < files.length; start += FILE_SCAN_CONCURRENCY) {
+    // tags 索引：纯本地的名字目录，排在符号 provider 之前。它不依赖 clangd 后台
+    // 索引（重建期间符号 provider 会 0ms 返回空），在 `L2` 这种大仓里是唯一稳定
+    // 可用的按名字来源。
+    //
+    // 文档缺省时（没开任何编辑器）没有 `Uri` 可交给来源解析，直接问所有工作区根；
+    // 有文档时按它所在根取（多根工作区里这才是用户正在看的那份索引）。
+    const tagIndexes = document !== undefined
+      ? (options.tagIndex?.(document.uri) ?? [])
+      : workspaceTagIndexes(options.tagIndex);
+    if (tagIndexes.length > 0 && !signal.aborted) {
+      pushIndexResults(pool, tagIndexes, query, short, describeFile, minScore);
+      compactPool(pool, query, cap);
+    }
+
+    // An exact semantic location is immediately useful; never wait for a whole-tree scan.
+    if ([...pool.values()].some((entry) => entry.candidate.pinned === true)) return;
+
+    // 工作区符号 provider。长句用句中的标识符分别查询；没有标识符就跳过
+    // （整句喂给 provider 只会拿到空结果，白跑一次命令）。
+    const providerQueries = short ? [query] : identifierTokens(query).slice(0, 3);
+    const documents = new Map<string, Promise<vscode.TextDocument | null>>();
+    for (const providerQuery of providerQueries) {
       if (signal.aborted) break;
-      const batch = files.slice(start, start + FILE_SCAN_CONCURRENCY);
-      const results = await Promise.all(batch.map(async (uri) => {
-        const file = describeFile(uri, workspaceLocation(uri));
-        if (!isCandidatePath(file.path)) return null;
-        try {
-          const bytes = await vscode.workspace.fs.readFile(uri);
-          if (bytes.byteLength > MAX_FILE_BYTES) return null;
-          return {
-            file,
-            text: new TextDecoder().decode(bytes),
-          };
-        } catch {
-          // 读不到（二进制、权限、目录）就跳过这个文件，不中断整轮扫描。
-          return null;
-        }
-      }));
-      for (const result of results) {
-        if (result === null) continue;
-        pushScanResults(
-          pool,
-          scanDefinitions(result.text, result.file.path),
-          result.file,
-          query,
-          minScore,
+      let symbols: vscode.SymbolInformation[] | undefined;
+      try {
+        stage = 'workspace-symbols';
+        symbols = await vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+          'vscode.executeWorkspaceSymbolProvider',
+          providerQuery,
         );
+      } catch {
+        // 没有语言服务 / provider 抛错：少一个来源，不影响其余路径。
+        symbols = undefined;
       }
-      compactPool(pool, query, Math.min(cap, scanPoolLimit));
-      // 短查询已经凑够候选时不必扫完所有文件：再扫也不会更好，只会更慢。
-      if (short && pool.size >= cap) break;
+      if (signal.aborted) return;
+      if (symbols === undefined) continue;
+      // 符号 provider 在大仓库里可能一次返回上百条（clangd 索引全量命中）。每条候选都要
+      // `symbolSignature` 打开文档读一行，串行 await 会把 QuickPick 拖到几秒之后。这里与
+      // 文件扫描同口径地用「池已满就停」加上限：短查询只看分数过关的，长句也只需前 cap 条。
+      for (const symbol of symbols) {
+        if (signal.aborted) break;
+        if (pool.size >= cap * LONG_QUERY_POOL_FACTOR) break;
+        const uri = symbol.location.uri;
+        const file = describeFile(uri, workspaceLocation(uri));
+        if (!isCandidatePath(file.path)) continue;
+        const line = symbol.location.range.start.line + 1;
+        const column = symbol.location.range.start.character + 1;
+        const key = lineKey(file, line);
+        stage = 'symbol-signature';
+        const candidate: FuzzyCandidate = {
+          ...file,
+          id: `${key}:${column}`,
+          name: symbol.name,
+          kind: symbolKindName(symbol.kind) ?? 'symbol',
+          line,
+          column,
+          signature: await symbolSignature(
+            uri, line - 1, symbol.name, symbol.containerName ?? '', documents,
+          ),
+          // 符号 provider 的容器名就是限定名查询要匹配的作用域（`UIAbility` /
+          // `OHOS::AbilityRuntime::UIAbility`），与 tags 的 `scope` 同一口径。
+          ...(symbol.containerName === undefined || symbol.containerName === ''
+            ? {}
+            : { scope: symbol.containerName }),
+        };
+        if (signal.aborted) return;
+        if (minScore > 0 && scoreCandidate(candidate, query) < minScore) continue;
+        if (!pool.has(key)) pool.set(key, { candidate, sameFile: candidate.sameFile === true });
+      }
+      compactPool(pool, query, cap);
     }
+
+    // 文件扫描。只扫工作区文件夹里的文件；没有工作区时当前文档已经在池里。
+    //
+    // 面板里手输查询时可能一个编辑器都没打开（`active === undefined`、`document`
+    // 也缺省），这时文件扫描恰恰是最主要的兜底来源，不能因为「没有活动文档」就跳过；
+    // 真正需要跳过的是「有活动文档但它落在所有工作区之外」——那样候选没有相对路径
+    // 基准，扫出来的条目也会被 `workspaceLocation` 判为空。额外要求「表现出用户确实
+    // 在看着某个工作区」：有活动文档、或根本没有活动文档但有工作区文件夹。
+    const canScan = active !== undefined
+      || (vscode.window.activeTextEditor === undefined
+        && (vscode.workspace.workspaceFolders?.length ?? 0) > 0);
+    if (canScan && !signal.aborted) {
+      let uris: vscode.Uri[] = [];
+      try {
+        stage = 'find-files';
+        uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_SCANNED_FILES);
+      } catch {
+        uris = [];
+      }
+      if (signal.aborted) return;
+      const scanPoolLimit = short ? cap : cap * LONG_QUERY_POOL_FACTOR;
+      const files = uris.slice(0, MAX_SCANNED_FILES);
+
+      for (let start = 0; start < files.length; start += FILE_SCAN_CONCURRENCY) {
+        if (signal.aborted) break;
+        const batch = files.slice(start, start + FILE_SCAN_CONCURRENCY);
+        stage = 'read-files';
+        const results = await Promise.all(batch.map(async (uri) => {
+          const file = describeFile(uri, workspaceLocation(uri));
+          if (!isCandidatePath(file.path)) return null;
+          try {
+            const bytes = await vscode.workspace.fs.readFile(uri);
+            if (bytes.byteLength > MAX_FILE_BYTES) return null;
+            return {
+              file,
+              text: new TextDecoder().decode(bytes),
+            };
+          } catch {
+            // 读不到（二进制、权限、目录）就跳过这个文件，不中断整轮扫描。
+            return null;
+          }
+        }));
+        if (signal.aborted) return;
+        for (const result of results) {
+          if (result === null) continue;
+          pushScanResults(
+            pool,
+            scanDefinitions(result.text, result.file.path),
+            result.file,
+            query,
+            minScore,
+          );
+        }
+        compactPool(pool, query, Math.min(cap, scanPoolLimit));
+        // 短查询已经凑够候选时不必扫完所有文件：再扫也不会更好，只会更慢。
+        if (short && pool.size >= cap) break;
+      }
+    }
+  };
+  try {
+    // The race also releases callers when a provider never settles or ignores the signal.
+    await Promise.race([collect(), interrupted]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) parentSignal.removeEventListener('abort', onAbort);
   }
-  if (signal.aborted) return [];
-  return finalizePool(pool, query, cap);
+  const result = parentSignal.aborted ? [] : finalizePool(pool, query, cap);
+  collectionResults.set(result, { timedOut, stage });
+  return result;
 }
 
 /** tags 的行号可能随源码编辑而漂移。只在用户选中候选时扫描附近的源码。 */
@@ -765,6 +901,10 @@ function toPickItems(candidates: readonly FuzzyCandidate[]): FuzzyPickItem[] {
 
 /** 失败路径的统一提示（状态栏 + 一条信息框；命令显式触发，不怕一次 toast）。 */
 function notify(deps: FuzzyDeps, message: string): void {
+  if (deps.notify !== undefined) {
+    deps.notify(message);
+    return;
+  }
   deps.statusBar.set('offline', message);
   void vscode.window.showInformationMessage(`Hover AI · ${message}`);
 }
@@ -867,76 +1007,122 @@ async function pickWithModel(
  * 既有口径（`check` 在发请求前、`record` 在真正发出时）。
  */
 export async function gotoFuzzy(deps: FuzzyDeps): Promise<void> {
+  const started = Date.now();
+  const elapsedMs = () => Date.now() - started;
+  deps.logger.info('command.gotoFuzzy.start', {});
   const editor = vscode.window.activeTextEditor;
   if (editor === undefined) {
+    deps.logger.info('command.gotoFuzzy.cancel', { stage: 'editor', reason: 'no-editor', elapsedMs: elapsedMs() });
     notify(deps, '当前没有打开的编辑器，无法模糊跳转。');
     return;
   }
   const query = queryTextFrom(editor.document, editor.selection);
   if (query === '') {
+    deps.logger.info('command.gotoFuzzy.cancel', { stage: 'query', reason: 'empty-query', elapsedMs: elapsedMs() });
     notify(deps, '请先选中一个符号或一句话。');
     return;
   }
+  await gotoDefinitionForQuery(query, deps, {
+    document: editor.document,
+    selection: editor.selection,
+    started,
+  });
+}
+
+/**
+ * 面板常驻输入框的跳转入口：按**用户手输的查询**查定义并跳转。
+ *
+ * 与 `gotoFuzzy` 的区别只有查询来源——它不读光标词、不要求当前编辑器有选区，
+ * 因此面板在「什么都没选中」时也能用。收集候选时 `selection` 传 `undefined`：
+ * 查询不是语言服务对光标处符号的解析，不该被标成 `pinned`（那条标记会让结果
+ * 看起来「肯定对」）。当前活动文档仍然参与扫描（用户正看着的文件优先）。
+ *
+ * 返回值只用于测试与日志区分「用户取消 / 没有候选 / 已跳转」；不抛异常。
+ */
+export async function gotoDefinitionForQuery(
+  rawQuery: string,
+  deps: FuzzyDeps,
+  options: { document?: vscode.TextDocument; selection?: vscode.Selection; started?: number } = {},
+): Promise<'picked' | 'cancelled' | 'empty' | 'failed'> {
+  const started = options.started ?? Date.now();
+  const elapsedMs = () => Date.now() - started;
+  const query = normalizeQuery(rawQuery);
+  if (query === '') {
+    deps.logger.info('command.gotoFuzzy.cancel', { stage: 'query', reason: 'empty-query', elapsedMs: elapsedMs() });
+    notify(deps, '请输入要查找的符号或一句话。');
+    return 'cancelled';
+  }
 
   const controller = new AbortController();
-  const tagIndexes = deps.tagIndex?.(editor.document.uri) ?? [];
-  const candidates = await collectCandidates(
-    editor.document,
-    editor.selection,
-    MAX_CANDIDATES,
-    controller.signal,
-    { tagIndex: () => tagIndexes },
-  );
-  if (candidates.length === 0) {
-    notify(
-      deps,
-      '没有找到匹配的定义。请把光标停在一个符号上再试，或确认工作区里有源码与 compile_commands.json。',
+  let candidates: FuzzyCandidate[];
+  try {
+    candidates = await collectCandidatesForQuery(
+      query,
+      options.document,
+      { ...(options.selection === undefined ? {} : { selection: options.selection }), tagIndex: deps.tagIndex },
+      MAX_CANDIDATES,
+      controller.signal,
     );
+  } catch (error) {
+    deps.logger.warn('command.gotoFuzzy.collect-failed', {
+      elapsedMs: elapsedMs(), errorName: error instanceof Error ? error.name : 'unknown',
+    });
+    notify(deps, '查找定义失败，请换一个符号名后重试。');
+    return 'failed';
+  }
+  const collection = collectionResults.get(candidates);
+  if (collection?.timedOut) {
+    deps.logger.warn('command.gotoFuzzy.timeout', { stage: collection.stage, elapsedMs: elapsedMs(), candidates: candidates.length });
+  }
+  deps.logger.info('command.gotoFuzzy.collect-ready', { elapsedMs: elapsedMs(), candidates: candidates.length, timedOut: collection?.timedOut === true });
+  if (candidates.length === 0) {
+    notify(deps, collection?.timedOut
+      ? '查找定义已超时，语言服务或文件搜索尚未返回。请等待索引就绪后重试，或输入更具体的符号名。'
+      : '没有找到匹配的定义。请换一个更具体的符号名，或确认工作区里有源码与符号索引。');
     deps.logger.warn('command.gotoFuzzy.no-candidates', {
-      queryChars: query.length,
-      short: isShortQuery(query),
+      queryChars: query.length, short: isShortQuery(query), elapsedMs: elapsedMs(),
       definitionProvider: 'empty-or-unavailable',
     });
-    return;
+    return 'empty';
   }
+  const pinned = candidates.filter((candidate) => candidate.pinned === true).length;
   deps.logger.info('command.gotoFuzzy.candidates', {
-    queryChars: query.length,
-    short: isShortQuery(query),
-    candidates: candidates.length,
-    pinned: candidates.filter((candidate) => candidate.pinned === true).length,
-    tagIndex: tagIndexes.length,
+    queryChars: query.length, short: isShortQuery(query), candidates: candidates.length,
+    pinned, fromSelection: options.selection !== undefined, elapsedMs: elapsedMs(),
   });
 
-  const ordered = isShortQuery(query)
+  // Semantic answers and partial results should be usable without an additional AI round.
+  const ordered = isShortQuery(query) || pinned > 0 || collection?.timedOut === true
     ? rankCandidates(candidates, query, MAX_CANDIDATES)
     : await pickWithModel(deps, query, candidates, controller.signal);
   if (ordered.length === 0) {
     notify(deps, '没有找到匹配的定义。请换一个更具体的符号名或换一种说法。');
-    return;
+    deps.logger.info('command.gotoFuzzy.cancel', { stage: 'ranking', reason: 'no-candidates', elapsedMs: elapsedMs() });
+    return 'empty';
   }
 
   const picked = await vscode.window.showQuickPick(toPickItems(ordered), {
-    title: 'Hover AI · 跳转到定义',
+    title: collection?.timedOut ? 'Hover AI · 跳转到定义（已取得的结果）' : 'Hover AI · 跳转到定义',
     placeHolder: query.length > 80 ? `${query.slice(0, 79)}…` : query,
-    matchOnDescription: true,
-    matchOnDetail: true,
-    ignoreFocusOut: true,
+    matchOnDescription: true, matchOnDetail: true, ignoreFocusOut: true,
   });
-  if (picked === undefined) return;
-
+  if (picked === undefined) {
+    deps.logger.info('command.gotoFuzzy.cancel', { stage: 'quick-pick', reason: 'user', elapsedMs: elapsedMs() });
+    return 'cancelled';
+  }
+  deps.logger.info('command.gotoFuzzy.selected', { path: picked.candidate.path, line: picked.candidate.line, elapsedMs: elapsedMs() });
   try {
     await revealCandidate(picked.candidate);
     deps.logger.info('command.gotoFuzzy.goto', {
-      path: picked.candidate.path,
-      line: picked.candidate.line,
-      kind: picked.candidate.kind,
+      path: picked.candidate.path, line: picked.candidate.line, kind: picked.candidate.kind, elapsedMs: elapsedMs(),
     });
-  } catch (err) {
+    return 'picked';
+  } catch (error) {
     deps.logger.warn('command.gotoFuzzy.reveal-failed', {
-      path: picked.candidate.path,
-      line: picked.candidate.line,
-      error: err instanceof Error ? err.message : 'unknown',
+      path: picked.candidate.path, line: picked.candidate.line,
+      errorName: error instanceof Error ? error.name : 'unknown', elapsedMs: elapsedMs(),
     });
     notify(deps, '打开定义位置失败，文件可能已被移动或删除。');
+    return 'failed';
   }
 }

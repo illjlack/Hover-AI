@@ -77,6 +77,14 @@
    */
   var openStateByKey = {};
 
+  // 草稿跟随代码选区保存，切换代码不会把未保存的文字写到另一处。
+  var noteDraftsByAnchor = Object.create(null);
+  var notesViewKey = null;
+  var notesView = null;
+  var notesListSignature = null;
+  var noteEditor = null;
+  var NOTE_MAX_CHARS = 20000;
+
   /** DOM 句柄，首次渲染时创建。 */
   var dom = null;
 
@@ -107,13 +115,38 @@
       // 因此侧栏布局与引入分级条之前完全一致——多出的空 `<nav>` 不占高度。
       '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
+      '  <p class="panel-empty-selection" id="empty-selection" hidden>选择一段代码，即可在这里查看解释、相关跳转和笔记。</p>' +
+      // 按名字找定义：不依赖编辑器选区，也不依赖面板里已经有符号。放在正文最前面、
+      // 且不在 `render()` 里参与 hidden 切换，所以空面板时也常驻可见。
+      '  <section class="panel-find" id="find" aria-labelledby="find-title">' +
+      '    <h2 class="panel-section-title" id="find-title">按名字找定义</h2>' +
+      '    <div class="panel-find-row">' +
+      '      <input class="panel-find-input" id="find-input" type="text" autocomplete="off" spellcheck="false"' +
+      ' aria-label="输入符号名或限定名，回车查找定义" placeholder="例如 UIAbility::OnBackground">' +
+      '      <button class="panel-button panel-find-go" id="find-go" type="button" disabled>查找定义</button>' +
+      '    </div>' +
+      '  </section>' +
       '  <section id="code-analysis" hidden aria-live="polite"></section>' +
-      // 小图排在调用清单之前：图里的每个节点与证据都按钮化，清单仍是「全量列表」，
-      // 图只是同一条关系的更短说法（见 `core/project/graph.ts` 文件头）。
-      '  <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
-      '  <section class="panel-callers" id="callers" hidden aria-label="谁调用了它"></section>' +
-      '  <section class="panel-callers" id="callees" hidden aria-label="它调用谁"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
+      '  <section class="panel-related" id="related" hidden aria-labelledby="related-title">' +
+      '    <h2 class="panel-section-title" id="related-title">相关跳转</h2>' +
+      '    <div class="panel-related-actions" id="related-actions"></div>' +
+      // 相关跳转里的按名字搜：输入即列出候选，点一条直接跳。这块是骨架常驻的，
+      // 不参与 render() 重建——用户在输入时如果列表被整页重画清掉，输入框会失焦、
+      // 候选会闪没。`#related` 的显示由 renderNavigation() 统一裁决。
+      '    <div class="panel-proposals">' +
+      '      <div class="panel-find-row">' +
+      '        <input class="panel-find-input" id="propose-input" type="text" autocomplete="off" spellcheck="false"' +
+      ' aria-label="输入函数名或符号名，候选随输入刷新" placeholder="输入函数名，候选随输入刷新">' +
+      '      </div>' +
+      '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
+      '      <ul class="panel-proposal-list" id="propose-list" hidden aria-label="跳转候选"></ul>' +
+      '    </div>' +
+      '    <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
+      '    <section class="panel-callers" id="callers" hidden aria-label="相关用法 · 谁调用它"></section>' +
+      '    <section class="panel-callers" id="callees" hidden aria-label="它用到的函数"></section>' +
+      '  </section>' +
+      '  <section class="panel-notes" id="notes" hidden aria-label="这段代码的笔记"></section>' +
       '  <section class="panel-chat" aria-labelledby="chat-title">' +
       '    <div class="panel-chat-head" id="chat-head" hidden>' +
       '      <h2 class="panel-chat-title" id="chat-title">追问</h2>' +
@@ -151,6 +184,13 @@
       levels: root.querySelector('#levels'),
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
+      emptySelection: root.querySelector('#empty-selection'),
+      find: root.querySelector('#find'),
+      findInput: root.querySelector('#find-input'),
+      findGo: root.querySelector('#find-go'),
+      proposeInput: root.querySelector('#propose-input'),
+      proposeStatus: root.querySelector('#propose-status'),
+      proposeList: root.querySelector('#propose-list'),
       chat: root.querySelector('.panel-chat'),
       chatHead: root.querySelector('#chat-head'),
       chatClear: root.querySelector('#chat-clear'),
@@ -159,6 +199,9 @@
       callers: root.querySelector('#callers'),
       callees: root.querySelector('#callees'),
       graph: root.querySelector('#graph'),
+      related: root.querySelector('#related'),
+      relatedActions: root.querySelector('#related-actions'),
+      notes: root.querySelector('#notes'),
       send: root.querySelector('#send'),
       stop: root.querySelector('#stop'),
       elapsed: root.querySelector('#elapsed'),
@@ -266,6 +309,7 @@
       header: next.symbol,
       needsRefresh: next.needsRefresh,
       codeAnalysis: next.codeAnalysis,
+      notes: next.notes,
       incomingCalls: next.incomingCalls,
       outgoingCalls: next.outgoingCalls,
       // 图由调用关系派生，但 `callGraph` 是独立字段：将来加「跨两跳」时它会在调用
@@ -281,6 +325,7 @@
       // 计时轮询会把它当成「只差忙碌时长」的推送而跳过整页重画。
       mode: next.mode,
       activeLevel: next.activeLevel,
+      pinned: next.pinned === true,
     });
   }
 
@@ -308,19 +353,37 @@
 
     renderHeader(next);
     var analyzing = Boolean(next.codeAnalysis);
+    var idle = !analyzing && !next.symbol;
+    dom.emptySelection.hidden = !idle;
     var changedAnalysis = previous && next.codeAnalysis?.id !== previous.codeAnalysis?.id;
     if (changedAnalysis) dom.input.value = '';
     renderLevels(next, analyzing);
-    renderCallSection(dom.callers, next.incomingCalls, '谁调用了它', true);
-    renderCallSection(dom.callees, next.outgoingCalls, '它调用谁', false);
+    if (idle) dom.levels.hidden = true;
+    renderCallSection(dom.callers, next.incomingCalls, '相关用法 · 谁调用它', true);
+    renderCallSection(dom.callees, next.outgoingCalls, '它用到的函数', false);
     renderCallGraph(next.callGraph);
-    dom.sections.hidden = analyzing;
-    dom.chat.hidden = analyzing && !next.codeAnalysis.chat;
+    renderNavigation(next);
+    // 显隐与加候选输入框之前一致：没有按钮、没有调用关系、没有图时整块收起。
+    // 用户在空面板里按名字找函数走顶部那个常驻入口；候选输入框只在「相关跳转」
+    // 有内容（正在看某段代码）时出现——那才是它要解决的问题：不离开面板就跳到
+    // 相关定义。
+    //
+    // 候选列表也算「有内容」：`renderProposals` 会先展开这一块，但之后任何一次
+    // 真正重画（切符号、`append` 消息、窗口变宽变窄）都会走到这里；若这里只看
+    // 按钮/调用/图，刚搜出来的候选会被重新藏起来，用户看到列表闪一下就没了。
+    // 所以要连候选列表与状态行一起算进去。
+    var hasProposals = !dom.proposeList.hidden || !dom.proposeStatus.hidden;
+    dom.related.hidden = !dom.relatedActions.childNodes.length && !hasProposals
+      && dom.callers.hidden && dom.callees.hidden && dom.graph.hidden;
+    dom.sections.hidden = analyzing || idle;
+    dom.chat.hidden = idle || (analyzing && !next.codeAnalysis.chat);
     dom.composer.hidden = dom.chat.hidden;
     if (!previous || changedAnalysis || next.codeAnalysis?.status !== previous.codeAnalysis?.status) {
       renderCodeAnalysis(next.codeAnalysis);
     }
-    if (!analyzing) renderSections(next);
+    if (!analyzing && !idle) renderSections(next);
+    else if (idle) dom.sections.textContent = '';
+    renderNotes(idle ? undefined : next.notes);
     if (!dom.chat.hidden) renderChat(next);
     // 错误条只在**失败那一刻**出现，任何新的整页状态都应把它收掉：
     // 否则用户重试成功、或切到另一个符号之后，底部那条红字还挂着上一次的失败，
@@ -353,7 +416,23 @@
     section.appendChild(header);
     if (result.kind !== 'ready') {
       section.appendChild(el('p', 'panel-callers-status',
-        result.kind === 'loading' ? '正在查询当前项目的 C++ 调用关系…' : result.message));
+        result.kind === 'loading' ? (canRefresh ? '正在查找使用这段代码的位置…' : '正在查询它用到的函数…')
+          : result.message || '调用关系暂不可用，可稍后刷新重试。'));
+      return;
+    }
+    if (result.explanationStatus === 'loading') {
+      var progress = el('p', 'panel-callers-status panel-usage-progress', '正在解释这些调用的用途…');
+      progress.setAttribute('role', 'status');
+      section.appendChild(progress);
+    } else if (result.explanationStatus === 'failed') {
+      var failure = el('p', 'panel-callers-status panel-usage-failed',
+        result.explanationMessage || '调用用途说明暂不可用，可先查看源码并跳转。');
+      failure.setAttribute('role', 'status');
+      section.appendChild(failure);
+    }
+    if (!result.groups.length) {
+      section.appendChild(el('p', 'panel-callers-status', canRefresh
+        ? '未找到当前项目中的相关用法。' : '未找到它用到的函数。'));
       return;
     }
     var groups = el('ul', 'panel-callers-groups');
@@ -370,12 +449,23 @@
       entry.appendChild(callerHeading);
       var sites = el('ul', 'panel-caller-sites');
       for (var site of group.sites) {
-        var row = el('li');
+        var row = el('li', 'panel-call-site-item');
         var link = button(site.label + ':' + site.column, 'panel-call-site');
         link.title = '跳到实际调用点';
         link.addEventListener('click', jumpToCallSite(site.id));
         row.appendChild(link);
+        if (typeof site.preview === 'string' && site.preview.trim() !== '') {
+          var preview = el('pre', 'panel-call-preview');
+          preview.appendChild(el('code', '', site.preview));
+          row.appendChild(preview);
+        }
+        if (typeof site.explanation === 'string' && site.explanation.trim() !== '') {
+          row.appendChild(el('p', 'panel-call-explanation', site.explanation));
+        }
         sites.appendChild(row);
+      }
+      if (!group.sites.length) {
+        sites.appendChild(el('li', 'panel-callers-status', '该函数的具体调用位置暂不可用。'));
       }
       entry.appendChild(sites);
       groups.appendChild(entry);
@@ -511,7 +601,7 @@
 
   function renderHeader(next) {
     var symbol = next.symbol;
-    dom.header.className = next.codeAnalysis ? 'panel-header panel-reading-header' : 'panel-header';
+    dom.header.className = next.codeAnalysis || !symbol ? 'panel-header panel-reading-header' : 'panel-header';
     if (next.codeAnalysis) {
       var review = next.codeAnalysis;
       dom.title.textContent = review.kind === 'history' ? '提交改动讲解' : (review.reading?.title || '选区讲解');
@@ -524,21 +614,19 @@
         dom.subtitle.appendChild(reference);
       }
       dom.tools.textContent = '';
-      var close = button(symbol ? '返回' : '×', 'panel-button panel-reading-dismiss');
-      close.setAttribute('aria-label', symbol ? '返回符号讲解' : '关闭选区讲解');
+      var close = button('×', 'panel-button panel-reading-dismiss');
+      close.setAttribute('aria-label', '关闭选区讲解');
       close.addEventListener('click', function () {
         postAction({ type: 'close-code-analysis' });
       });
       dom.tools.appendChild(close);
-      // 按钮只在「有结果可看」时隐藏；**失败/失效后的 message 状态下仍然显示**，
-      // 否则用户点了刷新、查询失败（或源码变了被清空），就再也没有入口重新加载了。
-      // 旧条件是 `!next.incomingCalls`，把 message 当成「已加载」一并隐藏。
-      var callsReady = next.incomingCalls && next.incomingCalls.kind === 'ready';
-      if (review.canShowCalls && !callsReady) {
-        var calls = button('调用关系');
-        calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
-        dom.tools.appendChild(calls);
-      }
+      var pin = button('📌', 'panel-button panel-pin' + (next.pinned ? ' is-active' : ''));
+      pin.title = next.pinned ? '取消固定，恢复跟随选区' : '固定当前讲解，选择其他代码时保持内容';
+      pin.setAttribute('aria-label', next.pinned ? '取消固定当前讲解' : '固定当前讲解');
+      pin.setAttribute('aria-pressed', next.pinned ? 'true' : 'false');
+      pin.addEventListener('click', function () { postAction({ type: 'toggle-pin' }); });
+      dom.tools.appendChild(pin);
+      appendConnectionButton();
       if (next.codeAnalysis.status === 'loading') {
         var stop = button('停止');
         stop.addEventListener('click', function () {
@@ -548,10 +636,14 @@
       }
       return;
     }
-    dom.title.textContent = symbol ? symbol.name : '讲解';
+    dom.title.textContent = symbol ? symbol.name : '解释选中代码';
     dom.subtitle.textContent = symbol ? symbol.subtitle : '';
 
     dom.tools.textContent = '';
+    if (!symbol) {
+      appendConnectionButton();
+      return;
+    }
     for (var i = 0; i < TOOLS.length; i++) {
       (function (tool) {
         var b = button(tool.label, 'panel-button panel-tool');
@@ -564,11 +656,226 @@
     }
   }
 
+  function appendConnectionButton() {
+    var configure = button('⚙', 'panel-button panel-connection');
+    configure.title = '配置 AI 连接';
+    configure.setAttribute('aria-label', '配置 AI 连接');
+    configure.addEventListener('click', function () { postAction({ type: 'configure-connection' }); });
+    dom.tools.appendChild(configure);
+  }
+
   function selectionLineButton(label, line) {
     var link = button(label, 'panel-reading-line');
     link.title = '跳到源码第 ' + line + ' 行';
     link.addEventListener('click', function () { postAction({ type: 'jump-to-selection-line', line: line }); });
     return link;
+  }
+
+  /** 相关跳转紧接讲解正文，按内容高度常驻显示。 */
+  function renderNavigation(next) {
+    var review = next.codeAnalysis;
+    dom.relatedActions.textContent = '';
+    if (review?.sourceLine) {
+      dom.relatedActions.appendChild(selectionLineButton('回到这段代码', review.sourceLine));
+    } else if (!review && next.symbol && !next.needsRefresh) {
+      var locate = button('回到这段代码');
+      locate.addEventListener('click', function () { postAction({ type: 'locate' }); });
+      dom.relatedActions.appendChild(locate);
+    }
+    var canShowCalls = review ? review.canShowCalls : Boolean(next.symbol && !next.needsRefresh);
+    if (canShowCalls && !next.incomingCalls) {
+      var calls = button('查看调用关系');
+      calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
+      dom.relatedActions.appendChild(calls);
+    }
+    if (review || next.notes || next.symbol) {
+      var definition = button('跳到相关定义…');
+      definition.addEventListener('click', function () { postAction({ type: 'find-related-definition' }); });
+      dom.relatedActions.appendChild(definition);
+    }
+    // 显隐统一由 render() 裁决：空面板整块藏起来（顶部已有「按名字找定义」），
+    // 有内容时按高度常驻。这里只负责填按钮，不碰 hidden。
+  }
+
+  function notesAnchorKey(anchor) {
+    return JSON.stringify([anchor.uri, anchor.startLine, anchor.endLine, anchor.code]);
+  }
+
+  function noteDrafts(key) {
+    if (!noteDraftsByAnchor[key]) noteDraftsByAnchor[key] = { active: null, entries: Object.create(null) };
+    return noteDraftsByAnchor[key];
+  }
+
+  function noteLineLabel(anchor) {
+    return anchor.startLine === anchor.endLine ? '第 ' + anchor.startLine + ' 行'
+      : '第 ' + anchor.startLine + '–' + anchor.endLine + ' 行';
+  }
+
+  function openNoteEditor(key, note) {
+    var drafts = noteDrafts(key);
+    var id = note ? note.id : 'new';
+    drafts.active = id;
+    if (!drafts.entries[id]) drafts.entries[id] = {
+      text: note ? note.text : '', baseline: note ? note.text : '', submitted: null,
+    };
+    syncNoteEditor(key, state.notes);
+    noteEditor.input.focus();
+  }
+
+  /** 笔记编辑器不参与整页清空；调用关系/追问/保存状态更新都保留输入和光标。 */
+  function syncNoteEditor(key, notes) {
+    var drafts = noteDrafts(key);
+    var active = drafts.active;
+    if (active === null) {
+      notesView.editor.hidden = true;
+      noteEditor = null;
+      return;
+    }
+    var draft = drafts.entries[active];
+    if (!noteEditor || noteEditor.key !== key || noteEditor.id !== active) {
+      notesView.editor.textContent = '';
+      var label = el('label', 'panel-note-editor-label', active === 'new' ? '记下对这段代码的理解' : '编辑笔记');
+      var input = el('textarea', 'panel-note-input');
+      input.id = 'note-input';
+      input.rows = 5;
+      input.setAttribute('maxlength', String(NOTE_MAX_CHARS));
+      input.value = draft.text;
+      input.placeholder = '例如：这里为什么先改变状态，再请求刷新…';
+      input.setAttribute('aria-label', '代码笔记');
+      label.setAttribute('for', input.id);
+      var actions = el('div', 'panel-note-editor-actions');
+      var save = button('保存笔记', 'panel-button panel-note-save');
+      var cancel = button('收起');
+      var status = el('span', 'panel-note-draft-status');
+      status.setAttribute('role', 'status');
+      notesView.editor.appendChild(label);
+      notesView.editor.appendChild(input);
+      actions.appendChild(save);
+      actions.appendChild(cancel);
+      actions.appendChild(status);
+      notesView.editor.appendChild(actions);
+      noteEditor = { key: key, id: active, draft: draft, input: input, save: save, status: status };
+      input.addEventListener('input', function () {
+        draft.text = input.value;
+        draft.saved = false;
+        syncNoteEditor(key, state.notes);
+      });
+      save.addEventListener('click', function () {
+        if (!state.notes || notesAnchorKey(state.notes.anchor) !== key || state.notes.status === 'saving') return;
+        var current = noteDrafts(key).active;
+        if (!draft.text.trim() || draft.text === draft.baseline) return;
+        if (draft.text.length > NOTE_MAX_CHARS) {
+          status.textContent = '笔记超过 ' + NOTE_MAX_CHARS + ' 字，请缩短后再保存；草稿已保留。';
+          return;
+        }
+        draft.submitted = draft.text;
+        draft.existingIds = (state.notes.items || []).map(function (item) { return item.id; });
+        var message = { type: 'save-note', anchorKey: key, text: draft.text };
+        if (current !== 'new') message.id = current;
+        postAction(message);
+      });
+      cancel.addEventListener('click', function () {
+        drafts.active = null;
+        syncNoteEditor(key, state.notes);
+      });
+    }
+    notesView.editor.hidden = false;
+    var saving = notes.status === 'saving';
+    var tooLong = draft.text.length > NOTE_MAX_CHARS;
+    noteEditor.save.disabled = saving || tooLong || !draft.text.trim() || draft.text === draft.baseline;
+    noteEditor.save.textContent = saving ? '保存中…' : '保存笔记';
+    noteEditor.status.textContent = (tooLong ? '超过字数上限，请缩短后保存' : draft.text !== draft.baseline ? '未保存' : draft.saved ? '已保存' : '')
+      + ' · ' + draft.text.length + '/' + NOTE_MAX_CHARS;
+  }
+
+  function renderNotes(notes) {
+    dom.notes.hidden = !notes;
+    if (!notes) return;
+    var key = notesAnchorKey(notes.anchor);
+    var drafts = noteDrafts(key);
+    if (notesViewKey !== key) {
+      notesViewKey = key;
+      notesListSignature = null;
+      noteEditor = null;
+      dom.notes.textContent = '';
+      var head = el('div', 'panel-notes-head');
+      var title = el('h2', 'panel-section-title', '相关笔记');
+      var add = button('添加笔记');
+      add.addEventListener('click', function () { openNoteEditor(key, null); });
+      head.appendChild(title);
+      head.appendChild(add);
+      var status = el('p', 'panel-note-status');
+      status.setAttribute('role', 'status');
+      var list = el('div', 'panel-note-list');
+      var editor = el('div', 'panel-note-editor');
+      dom.notes.appendChild(head);
+      dom.notes.appendChild(status);
+      dom.notes.appendChild(list);
+      dom.notes.appendChild(editor);
+      notesView = { title: title, status: status, list: list, editor: editor, add: add };
+    }
+    var items = Array.isArray(notes.items) ? notes.items : [];
+    // 成功回读之后才确认保存；若用户在请求期间继续打字，只更新保存基线。
+    if (notes.status === 'ready') Object.keys(drafts.entries).forEach(function (id) {
+      var draft = drafts.entries[id];
+      if (draft.submitted === null) return;
+      var saved = items.find(function (item) {
+        return item.text === draft.submitted && (id === 'new'
+          ? !(draft.existingIds || []).includes(item.id) : item.id === id);
+      });
+      if (!saved) return;
+      draft.baseline = draft.submitted;
+      draft.submitted = null;
+      draft.saved = true;
+      if (id === 'new') {
+        delete drafts.entries.new;
+        drafts.entries[saved.id] = draft;
+        if (drafts.active === 'new') drafts.active = saved.id;
+        // 复用同一个 textarea，避免保存确认把光标跳到编辑器末尾。
+        if (noteEditor?.key === key && noteEditor.id === 'new') noteEditor.id = saved.id;
+      }
+    });
+    if (notes.status === 'ready' && drafts.pendingDelete
+      && !items.some(function (item) { return item.id === drafts.pendingDelete; })) {
+      delete drafts.entries[drafts.pendingDelete];
+      if (drafts.active === drafts.pendingDelete) drafts.active = null;
+      drafts.pendingDelete = null;
+    }
+    notesView.title.textContent = '相关笔记' + (items.length ? ' · ' + items.length : '');
+    notesView.add.disabled = notes.status === 'saving';
+    notesView.status.hidden = notes.status !== 'loading' && notes.status !== 'error';
+    notesView.status.className = notes.status === 'error' ? 'panel-note-status panel-failed-text' : 'panel-note-status';
+    notesView.status.textContent = notes.status === 'loading' ? '正在读取相关笔记…' : notes.error || '笔记保存失败，请重试。';
+    var signature = JSON.stringify([items, notes.status === 'saving']);
+    if (signature !== notesListSignature) {
+      notesView.list.textContent = '';
+      if (!items.length && notes.status !== 'loading') {
+        notesView.list.appendChild(el('p', 'panel-note-empty', '这段代码还没有笔记。保存后，再选择相关代码即可看到。'));
+      }
+      items.forEach(function (note) {
+        var entry = el('article', 'panel-note');
+        if (note.locationStatus === 'detached') {
+          entry.appendChild(el('p', 'panel-failed-text', note.locationMessage || '原代码位置无法确认，笔记已保留。'));
+        }
+        entry.appendChild(el('p', 'panel-note-text', note.text));
+        var meta = el('div', 'panel-note-meta');
+        if (note.anchor) meta.appendChild(el('span', '', (note.locationStatus === 'detached' ? '原位置 · ' : '') + noteLineLabel(note.anchor)));
+        var edit = button('编辑', 'panel-button panel-note-action');
+        edit.addEventListener('click', function () { openNoteEditor(key, note); });
+        var remove = button('删除', 'panel-button panel-note-action');
+        remove.disabled = notes.status === 'saving';
+        remove.addEventListener('click', function () {
+          drafts.pendingDelete = note.id;
+          postAction({ type: 'delete-note', anchorKey: key, id: note.id });
+        });
+        meta.appendChild(edit);
+        meta.appendChild(remove);
+        entry.appendChild(meta);
+        notesView.list.appendChild(entry);
+      });
+      notesListSignature = signature;
+    }
+    syncNoteEditor(key, notes);
   }
 
   function renderCodeAnalysis(review) {
@@ -1057,6 +1364,23 @@
     askQuestion(dom.input.value);
   }
 
+  /** 「查找定义」按钮的可用态：只要求输入非空，与面板当前有没有符号无关。 */
+  function updateFindButton() {
+    dom.findGo.disabled = dom.findInput.value.trim() === '';
+  }
+
+  /**
+   * 把常驻输入框里的查询发给扩展侧去查找定义。
+   *
+   * 空内容不发；也不清空输入（用户常改一个字符再查一次，清掉反而碍事）。
+   * 这里**不**碰 `state`：输入框是独立入口，面板处于空态时同样可用。
+   */
+  function findDefinition() {
+    var query = dom.findInput.value.trim();
+    if (query === '') return;
+    postAction({ type: 'find-definition', query: query });
+  }
+
   /* ---------------------------------------------------------------- */
   /* 五、消息接收                                                      */
   /* ---------------------------------------------------------------- */
@@ -1090,6 +1414,10 @@
       case 'focus-input':
         dom.input.focus();
         break;
+      case 'find-proposals':
+        // 扩展侧推回的候选：只更新候选区，不整页重画（整页重画会让输入框失焦）。
+        renderProposals(message);
+        break;
       case 'error':
         // 错误只显示在底部条，不弹窗、不阻塞输入。
         dom.footer.textContent = message.message;
@@ -1114,6 +1442,171 @@
         send();
       }
     });
+
+    // 常驻「按名字找定义」：单行输入，Enter 即查（组字中的 Enter 不查）。
+    dom.findInput.addEventListener('input', updateFindButton);
+    dom.findGo.addEventListener('click', findDefinition);
+    dom.findInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        findDefinition();
+      }
+    });
+
+    // 相关跳转输入框：输入即搜（防抖在下面 requestProposals 里），Enter 立刻搜。
+    // 组字中的 Enter 不触发——输入法确认候选词不该发起搜索。
+    dom.proposeInput.addEventListener('input', requestProposals);
+    dom.proposeInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        requestProposalsNow();
+      }
+      if (event.key === 'Escape' && !event.isComposing) {
+        event.preventDefault();
+        dom.proposeInput.value = '';
+        requestProposals();
+      }
+    });
+    updateFindButton();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 相关跳转里的按名字搜                                              */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 防抖窗口：敲键停下来再发搜，避免每按一个字母都起一个 ripgrep 子进程。
+   * 扩展侧不做防抖（它只负责取消上一次搜索），所以这个值是唯一的一处。
+   */
+  var PROPOSE_DEBOUNCE_MS = 200;
+  /** 产生当前列表的查询：用来丢弃迟到的旧结果。 */
+  var proposeQuery = '';
+  var proposeTimer = null;
+
+  /** 清空候选列表与状态行。 */
+  function clearProposals() {
+    dom.proposeList.textContent = '';
+    dom.proposeList.hidden = true;
+    dom.proposeStatus.textContent = '';
+    dom.proposeStatus.hidden = true;
+  }
+
+  /**
+   * 渲染扩展侧推回来的候选。
+   *
+   * 三种状态：
+   * - `loading`：保留已有列表（避免相邻两次搜索之间闪空白），只改状态行；
+   * - `ready`：`items` 为空时给一句「没找到」，否则按序渲染；
+   * - `failed`：说明没有可用的搜索工具，**不能**说成「没找到」——那会让用户以为
+   *   符号不存在。
+   *
+   * 迟到的旧结果直接丢弃：`query` 与当前输入不一致就 return，否则用户已经改成
+   * 别的名字，列表会被上一轮的结果盖掉。
+   */
+  function renderProposals(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.query === 'string' && payload.query !== proposeQuery) return;
+    // 空面板时 `#related` 整块隐藏；候选回来了却看不见等于白搜。自动展开这一块，
+    // 让用户敲完就见到结果（输入框本身在顶部「按名字找定义」对面，不必再点开）。
+    if (dom.related.hidden) dom.related.hidden = false;
+
+    var status = payload.status;
+    var items = Array.isArray(payload.items) ? payload.items : [];
+
+    if (status === 'loading') {
+      dom.proposeStatus.textContent = '搜索中…';
+      dom.proposeStatus.hidden = false;
+      return;
+    }
+
+    dom.proposeList.textContent = '';
+    if (status === 'failed') {
+      clearProposals();
+      dom.proposeStatus.textContent = '没有可用的搜索工具，无法按名字搜索。';
+      dom.proposeStatus.hidden = false;
+      return;
+    }
+    if (status === 'no-scope') {
+      // 与 `failed` 分开：这里是「没有可搜索的范围」，不是「工具坏了」。
+      clearProposals();
+      dom.proposeStatus.textContent = '先在编辑器里打开一个文件或工作区，再按名字搜索。';
+      dom.proposeStatus.hidden = false;
+      return;
+    }
+    if (!items.length) {
+      clearProposals();
+      dom.proposeStatus.textContent = proposeQuery === '' ? '' : '没有匹配的符号，换个更短的前缀试试。';
+      dom.proposeStatus.hidden = dom.proposeStatus.textContent === '';
+      return;
+    }
+
+    dom.proposeStatus.textContent = items.length + ' 条结果';
+    dom.proposeStatus.hidden = false;
+    for (var i = 0; i < items.length; i++) {
+      dom.proposeList.appendChild(proposalRow(items[i]));
+    }
+    dom.proposeList.hidden = false;
+  }
+
+  /**
+   * 一条候选：`名字  path:line`，`usage`（调用点）用弱化样式区分。
+   *
+   * 路径必须显示出来——只给名字的列表在「同名定义遍布全仓」时无法判断哪条是目标，
+   * 这正是用户反馈「不是目标/没有文件路径」的问题。
+   */
+  function proposalRow(item) {
+    var row = el('li', 'panel-proposal' + (item.usage === true ? ' is-usage' : ''));
+    var open = el('button', 'panel-proposal-open');
+    open.type = 'button';
+    open.setAttribute('aria-label', '跳到 ' + item.name + ' 的 ' + item.path + ':' + item.line);
+    open.appendChild(el('span', 'panel-proposal-name', item.name));
+    open.appendChild(el('span', 'panel-proposal-path', item.path + ':' + item.line));
+    if (item.usage === true) open.appendChild(el('span', 'panel-proposal-tag', '调用'));
+    if (item.signature) open.appendChild(el('span', 'panel-proposal-sig', item.signature));
+    open.addEventListener('click', function () {
+      // 回传相对路径与行号；扩展侧按 `graphNodePath` 那套规则再校验一次。
+      postAction({ type: 'open-proposal', path: item.path, line: item.line });
+    });
+    row.appendChild(open);
+    return row;
+  }
+
+  /** 输入变化：防抖后发 `find-proposals`。空输入立刻发（把列表撤掉）。 */
+  function requestProposals() {
+    var query = dom.proposeInput.value.trim();
+    proposeQuery = query;
+    if (proposeTimer !== null) {
+      clearTimeout(proposeTimer);
+      proposeTimer = null;
+    }
+    if (query === '') {
+      clearProposals();
+      postAction({ type: 'find-proposals', query: '' });
+      return;
+    }
+    // 先清掉旧结果：新查询的候选还没回来，继续显示上一批名字会让人点错。
+    dom.proposeList.textContent = '';
+    dom.proposeList.hidden = true;
+    dom.proposeStatus.textContent = '搜索中…';
+    dom.proposeStatus.hidden = false;
+    var pending = query;
+    proposeTimer = setTimeout(function () {
+      proposeTimer = null;
+      if (pending !== proposeQuery) return;
+      postAction({ type: 'find-proposals', query: pending });
+    }, PROPOSE_DEBOUNCE_MS);
+  }
+
+  /** 输入框的 Enter：立刻搜一次（跳过防抖），光标留在输入框里。 */
+  function requestProposalsNow() {
+    var query = dom.proposeInput.value.trim();
+    if (query === '') return;
+    proposeQuery = query;
+    if (proposeTimer !== null) {
+      clearTimeout(proposeTimer);
+      proposeTimer = null;
+    }
+    postAction({ type: 'find-proposals', query: query });
   }
 
   function start() {

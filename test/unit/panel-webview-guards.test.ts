@@ -1,13 +1,10 @@
 /**
- * 面板 Webview 两处已确认缺陷的**源码文本级**回归守卫。
+ * 单面板入口与兼容 Webview 渲染器的源码结构回归守卫。
  *
  * 背景（两条缺陷都已逐条核对过源码，不是推测）：
  *
- * 1. **L2/L3 永久呼吸灰条**：`openPanel` 只请求 L0/L1；`media/panel.js` 的 skeleton
- *    分支只画三条灰条、没有任何文字或点击入口；`panel-model.ts` 的 `setLayer` 对
- *    skeleton→skeleton 是空操作。于是没人请求的层永远停在灰条里，用户无法自救。
- *    修法两面都做了：`openPanel` 补齐 L2/L3（走 `unsupported` 分支给出明确文案），
- *    同时 skeleton 分支带一个兜底「重试」按钮。
+ * 1. 讲解已统一到当前选区。旧命令链接仍可执行，但必须转入选区讲解，不能重新
+ *    打开符号讲解或编辑器区面板。兼容渲染器的 skeleton 仍保留兜底重试。
  *
  * 2. **折叠对 skeleton / failed / unsupported 无效**：CSS 只藏 `.panel-content`，
  *    而其余三种状态的根元素分别是 `.panel-skeleton` / `.panel-failed` /
@@ -15,10 +12,8 @@
  *    （设计文档 `docs/design/03-extension-arch.md` §4.3 的示意图里 `[调用关系]`
  *    只属于 L3）。
  *
- * 为什么是读源码文本而不是跑 DOM：`media/panel.js` 是浏览器侧脚本（顶层就调用
- * `acquireVsCodeApi()`），`node --test` 里没有 DOM，也没有 VS Code webview 宿主。
- * 与 `test/unit/panel-constants-drift.test.ts` 同样的取舍：只钉住**结构契约**，
- * 不假装验证渲染行为。真正的视觉/交互效果只能人工在扩展宿主里验证（见交付说明）。
+ * 这里只钉住入口与样式结构。DOM 实际执行另见 panel-execution 与 panel-notes 测试；
+ * 这些测试都不替代实际扩展宿主中的布局检查。
  *
  * 提取失败时必须**让测试失败并给出提示**，绝不静默跳过——静默跳过等于守卫不存在。
  */
@@ -49,6 +44,7 @@ const REPO_ROOT = findRepoRoot();
 const PANEL_JS_SOURCE = readFileSync(join(REPO_ROOT, 'media', 'panel.js'), 'utf8');
 const PANEL_CSS_SOURCE = readFileSync(join(REPO_ROOT, 'media', 'panel.css'), 'utf8');
 const EXTENSION_TS_SOURCE = readFileSync(join(REPO_ROOT, 'src', 'extension.ts'), 'utf8');
+const COMMANDS_TS_SOURCE = readFileSync(join(REPO_ROOT, 'src', 'vscode', 'commands.ts'), 'utf8');
 
 /** 提取失败时的统一提示。 */
 const EXTRACT_HINT = '若确实要改写法，请同步更新本测试（test/unit/panel-webview-guards.test.ts）';
@@ -73,34 +69,6 @@ function skeletonBranchOf(source: string): string {
 }
 
 /**
- * 截取 `extension.ts` 里 `openPanel` 钩子的实现体。
- *
- * 从 `openPanel: (symbol) =>` 截到 `}),`（钩子对象成员的结束）。同文件其它钩子
- * （`explainDeeper` / `showRelations` …）都在它之后，所以第一个 `}),` 就是边界。
- */
-function openPanelBodyOf(source: string): string {
-  const start = source.indexOf('openPanel: (symbol) =>');
-  assert.ok(start !== -1, `在 src/extension.ts 里找不到 openPanel 钩子。${EXTRACT_HINT}`);
-  const end = source.indexOf('}),', start);
-  assert.ok(end !== -1, `找不到 openPanel 钩子的结束边界。${EXTRACT_HINT}`);
-  return source.slice(start, end);
-}
-
-/**
- * 某段源码里 `panel.retry(...)` 依次请求的层号。
- *
- * 只认**发起请求**的实参，不认别处的层号字面量（例如失败日志里的 `layer: 'L0'`）：
- * 后者与请求顺序无关，收进来会把 `['L0','L0','L1','L1',…]` 误判成顺序错误。
- */
-function layerOrderOf(snippet: string): string[] {
-  const order: string[] = [];
-  const re = /panel\.retry\('(L[0-3])'\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(snippet)) !== null) order.push(m[1] as string);
-  return order;
-}
-
-/**
  * 去掉整行 `//` 注释。断言只该看代码本身：注释里提到「加载中」是在解释
  * 为什么不用它，不该被当成违规。
  */
@@ -112,72 +80,24 @@ function stripLineComments(source: string): string {
 }
 
 /* ------------------------------------------------------------------ */
-/* 缺陷 1：openPanel 必须请求全部四层                                   */
+/* 单面板：兼容入口只解释当前选区                                       */
 /* ------------------------------------------------------------------ */
 
-test('openPanel：请求 L0 → L1 → L2 → L3 四层，一层都不能漏，且是并发发起而不是逐层 await', () => {
-  const body = openPanelBodyOf(EXTENSION_TS_SOURCE);
-  const code = stripLineComments(body);
-
-  // 四层都请求：少请求任何一层，那一层就永久停在呼吸灰条（缺陷 1）。
-  for (const layer of ['L0', 'L1', 'L2', 'L3']) {
-    assert.match(
-      code,
-      new RegExp(`panel\\.retry\\('${layer}'\\)`),
-      `openPanel 没有请求 ${layer}，该层会永久停在骨架（缺陷 1 复发）。${EXTRACT_HINT}`,
-    );
-  }
-
-  // 顺序必须确定：L0 最先发出（日志与推送顺序），即源码里层的字面量顺序就是 L0→L1→L2→L3。
-  assert.deepEqual(layerOrderOf(code), ['L0', 'L1', 'L2', 'L3'], 'openPanel 的层请求顺序不是 L0→L1→L2→L3');
-
-  // **并发**：每一次 retry 都是 `void … `（不 await）。逐层 await 会让 L1 等 L0 整个
-  // 跑完（`requestLayer` await 到完成或 8s 超时），最坏 16s 才显示完——这正是要修的缺陷。
-  for (const layer of ['L0', 'L1', 'L2', 'L3']) {
-    assert.match(
-      code,
-      new RegExp(`void\\s+panel\\.retry\\('${layer}'\\)`),
-      `openPanel 对 ${layer} 不是并发发起（应为 void panel.retry(...)），逐层 await 会串行阻塞。${EXTRACT_HINT}`,
-    );
-    assert.doesNotMatch(
-      code,
-      new RegExp(`await\\s+panel\\.retry\\('${layer}'\\)`),
-      `openPanel 仍在 await ${layer}，四层重新变成串行。${EXTRACT_HINT}`,
-    );
-  }
-
-  // `showSymbol` 不得再带 `autoLayer`：它的实现是 `await this.requestLayer(autoLayer)`，
-  // 会把 L0 的整个等待重新串到其余层前面，本次修复就失效了。
-  assert.match(code, /showSymbol\(symbol,\s*\{\s*preserveFocus:\s*true\s*\}\)/, `openPanel 的 showSymbol 参数形状变了。${EXTRACT_HINT}`);
-  assert.doesNotMatch(
-    code,
-    /autoLayer/,
-    `openPanel 仍在 showSymbol 里传 autoLayer：它内部 await 整层请求，会让 L0 阻塞其余三层。${EXTRACT_HINT}`,
-  );
-
-  // 顺序约束：`showSymbol` 必须先完成（它内部 switchSymbol 把四层重置成 skeleton 并
-  // abort 旧符号在途请求），再发起四层；否则请求基于旧符号状态、还会被紧接着的 abort 取消。
-  const showIndex = code.indexOf('await panel.showSymbol');
-  assert.ok(showIndex !== -1, `openPanel 必须 await showSymbol。${EXTRACT_HINT}`);
-  for (const layer of ['L0', 'L1', 'L2', 'L3']) {
-    const retryIndex = code.indexOf(`panel.retry('${layer}')`);
-    assert.ok(retryIndex > showIndex, `${layer} 的请求必须在 await showSymbol 之后发起。${EXTRACT_HINT}`);
+test('扩展兼容讲解钩子：旧入口统一读取当前选区', () => {
+  const code = stripLineComments(EXTENSION_TS_SOURCE);
+  for (const hook of ['openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout']) {
+    assert.match(code, new RegExp(`\\b${hook}\\s*:\\s*\\(\\s*\\)\\s*=>\\s*analyzeSelection\\(\\s*\\)`),
+      `${hook} 必须直接转入选区讲解，不能恢复独立符号面板。${EXTRACT_HINT}`);
   }
 });
 
-test('openPanel 顺序守卫自检：把 L2/L3 换位后顺序断言必须失败', () => {
-  // 证明上面的顺序断言不是空转：拿真实源码做一次「换位」变异，提取结果必须变化。
-  const body = stripLineComments(openPanelBodyOf(EXTENSION_TS_SOURCE));
-  const swapped = body
-    .replace("void panel.retry('L2')", '__SWAP__')
-    .replace("void panel.retry('L3')", "void panel.retry('L2')")
-    .replace('__SWAP__', "void panel.retry('L3')");
-  assert.notEqual(swapped, body, `自检失败：没能换位 L2/L3 的 retry 调用。${EXTRACT_HINT}`);
-  assert.notDeepEqual(
-    layerOrderOf(swapped),
-    ['L0', 'L1', 'L2', 'L3'],
-    '自检失败：换位后顺序断言仍判定一致——层顺序守卫没有生效',
-  );
+test('命令工厂：旧讲解命令统一发送 selection 分析请求', () => {
+  const code = stripLineComments(COMMANDS_TS_SOURCE);
+  for (const command of ['explainSymbol', 'retryThis', 'openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout']) {
+    assert.match(code,
+      new RegExp(`'hoverAi\\.${command}'\\s*:\\s*\\(deps\\)\\s*=>\\s*async\\s*\\(\\)\\s*=>\\s*\\{\\s*await\\s+deps\\.analyzeCode\\('selection'\\);?\\s*\\}`),
+      `${command} 不能通过旧符号参数或编辑器面板入口绕过选区。${EXTRACT_HINT}`);
+  }
 });
 
 /* ------------------------------------------------------------------ */
@@ -269,4 +189,69 @@ test('折叠按钮：只给需要折叠的层（默认折叠的 L3 或已被用�
     /DEFAULT_COLLAPSED\[layer\]\s*===\s*true\s*\|\|\s*!open/,
     `面板没有按「默认折叠 / 当前已折叠」限制折叠按钮的出现。${EXTRACT_HINT}`,
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* 常驻「按名字找定义」：结构与样式必须成套                             */
+/* ------------------------------------------------------------------ */
+
+test('常驻找定义：骨架里有输入框与按钮，且 render 不隐藏该区块', () => {
+  // 骨架固定存在（webview 唯一写 innerHTML 的地方），空面板时也因此可见。
+  assert.match(PANEL_JS_SOURCE, /id="find-input"/, `骨架里没有 #find-input。${EXTRACT_HINT}`);
+  assert.match(PANEL_JS_SOURCE, /id="find-go"/, `骨架里没有 #find-go。${EXTRACT_HINT}`);
+  assert.match(PANEL_JS_SOURCE, /query:\s*query\s*\}\s*\);/, `没有按名字找定义的出站消息。${EXTRACT_HINT}`);
+  // 不能被并进底部 composer：那个区块在 idle 时整体 hidden（见 render()），
+  // 挪进去就等于「面板空着时看不到输入框」，正好废掉这个功能。
+  const findBlock = /id="find"[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
+  assert.ok(findBlock.length > 0, '找不到常驻输入区的骨架');
+  assert.ok(!findBlock.includes('id="composer"'), '常驻输入区不该嵌进底部 composer');
+});
+
+test('常驻找定义：样式走 VS Code 主题变量，不写死颜色', () => {
+  assert.match(PANEL_CSS_SOURCE, /\.panel-find-input\s*\{[^}]*var\(--vscode-input-background\)/, '输入框底色要取主题变量');
+  assert.match(PANEL_CSS_SOURCE, /\.panel-find-input\s*\{[^}]*var\(--vscode-input-foreground\)/, '输入框文字色要取主题变量');
+  assert.match(PANEL_CSS_SOURCE, /\.panel-find-row\s*\{[^}]*flex-wrap:\s*wrap/, '窄侧栏里输入框与按钮要能换行');
+  assert.doesNotMatch(
+    PANEL_CSS_SOURCE,
+    /\.panel-find[^{]*\{[^}]*#[0-9a-fA-F]{3,8}\b/,
+    '常驻找定义区块里出现了写死的十六进制颜色',
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 相关跳转里的按名字实时搜索：结构、样式与协议成套                     */
+/* ------------------------------------------------------------------ */
+
+test('按名字实时搜：骨架里有输入框、状态行与列表，且挂在「相关跳转」里', () => {
+  for (const id of ['propose-input', 'propose-status', 'propose-list']) {
+    assert.match(PANEL_JS_SOURCE, new RegExp(`id="${id}"`), `骨架里没有 #${id}。${EXTRACT_HINT}`);
+  }
+  // 位置必须是「相关跳转」这一块：用户是在那里找跳转的，挪进别处等于把入口藏起来。
+  const relatedBlock = /id="related"[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
+  assert.ok(relatedBlock.length > 0, '找不到「相关跳转」区块的骨架');
+  assert.ok(relatedBlock.includes('id="propose-input"'), '候选输入框必须挂在「相关跳转」区块里');
+});
+
+test('按名字实时搜：候选行同时渲染名字与 `path:line`，不许只给名字', () => {
+  // 用户明确反馈过「没有文件路径」：同名定义遍布全仓时，没有路径就分不清哪条是目标。
+  assert.match(PANEL_JS_SOURCE, /item\.path\s*\+\s*['"]:['"]\s*\+\s*item\.line/,
+    `候选行没有拼出 path:line。${EXTRACT_HINT}`);
+  assert.match(PANEL_JS_SOURCE, /type:\s*['"]open-proposal['"]/,
+    `点候选没有发出 open-proposal 消息。${EXTRACT_HINT}`);
+});
+
+test('按名字实时搜：样式走主题变量，长列表限高可滚', () => {
+  assert.match(PANEL_CSS_SOURCE, /\.panel-proposal-list\s*\{[^}]*max-height:\s*\d+px/, '候选列表要限高');
+  assert.match(PANEL_CSS_SOURCE, /\.panel-proposal-list\s*\{[^}]*overflow-y:\s*auto/, '候选列表要能滚动');
+  assert.doesNotMatch(
+    PANEL_CSS_SOURCE,
+    /\.panel-proposal[^{]*\{[^}]*#[0-9a-fA-F]{3,8}\b/,
+    '候选列表里出现了写死的十六进制颜色',
+  );
+});
+
+test('按名字实时搜：输入框与列表都带 aria，状态行可播报', () => {
+  assert.match(PANEL_JS_SOURCE, /id="propose-input"[^>]*aria-label=/, '候选输入框要有 aria-label');
+  assert.match(PANEL_JS_SOURCE, /id="propose-list"[^>]*aria-label=/, '候选列表要有 aria-label');
+  assert.match(PANEL_JS_SOURCE, /id="propose-status"[^>]*role="status"/, '状态行要能播报');
 });

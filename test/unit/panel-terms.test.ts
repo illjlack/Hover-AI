@@ -258,7 +258,11 @@ test('面板渲染：正文与术语脚注经 panel.js 的 textContent 渲染后
   const base = emptyPanelState() as { layers: Record<string, unknown> };
   await panel.post({
     type: 'state',
-    payload: { ...base, layers: { ...base.layers, L0: l0 } },
+    payload: { ...base,
+      // 兼容符号渲染器需要实际符号上下文；无选区/符号的生产空态不展示旧分层正文。
+      symbol: { symbolId: 'terms.cpp||explain', name: 'explain', subtitle: 'terms.cpp:1',
+        relPath: 'terms.cpp', line: 1, bodyHash: 'terms-body' },
+      layers: { ...base.layers, L0: l0 } },
   });
 
   const sections = env.document.querySelector('#sections');

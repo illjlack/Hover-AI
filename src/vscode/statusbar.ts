@@ -44,8 +44,8 @@ const STATUS_TEXT: Readonly<Record<HoverAiStatus, string>> = {
 /** tooltip 里给每个状态配一句人话，避免只有图标时看不出含义。 */
 const STATUS_HINT: Readonly<Record<HoverAiStatus, string>> = {
   starting: '正在读取配置并探测网关。',
-  ready: '悬停即可获得解释。',
-  querying: '正在为光标处的符号生成解释。',
+  ready: '选中 C/C++ 代码即可在讲解面板查看解释。',
+  querying: '正在为选中代码生成解释。',
   unverified: '后台连接检查未通过。读代码时仍可尝试生成讲解。',
   offline: '当前无法生成新讲解。已有讲解可以继续查看。',
   indexMissing: '本地符号索引尚未建立，部分符号可能只有骨架信息。',

@@ -89,6 +89,7 @@ export const workspace = {
   async findFiles(include, exclude, maxResults) {
     host().findFilesCalls.push({ include, exclude, maxResults });
     if (host().findFilesError) throw host().findFilesError;
+    if (host().findFilesWait) return host().findFilesWait;
     return host().files;
   },
   fs: {
@@ -110,6 +111,7 @@ export const commands = {
   async executeCommand(id, ...args) {
     host().executeCalls.push({ id, args });
     if (id === 'vscode.executeWorkspaceSymbolProvider') {
+      if (host().symbolWait) return host().symbolWait;
       return host().symbols[String(args[0])] ?? [];
     }
     if (id === 'vscode.executeDefinitionProvider') {
@@ -121,10 +123,16 @@ export const commands = {
 };
 
 export const window = {
-  activeTextEditor: undefined,
-  async showQuickPick() { return undefined; },
-  async showInformationMessage() { return undefined; },
-  async showTextDocument() { throw new Error('not used'); },
+  get activeTextEditor() { return host().activeEditor; },
+  async showQuickPick(items) {
+    host().quickPicks.push(items);
+    return host().pickIndex === undefined ? undefined : items[host().pickIndex];
+  },
+  async showInformationMessage(message) { host().messages.push(message); return undefined; },
+  async showTextDocument(document, options) {
+    host().revealed.push({ document, options });
+    return { revealRange() {} };
+  },
 };
 `);
 
@@ -155,6 +163,13 @@ interface StubSymbol {
 
 /** 假宿主的可变状态。每个用例重置。 */
 interface StubState {
+  symbolWait?: Promise<StubSymbol[]>;
+  findFilesWait?: Promise<StubUri[]>;
+  activeEditor?: { document: ReturnType<typeof fakeDocument>; selection: ReturnType<typeof fakeSelection> };
+  pickIndex?: number;
+  quickPicks: unknown[][];
+  messages: string[];
+  revealed: unknown[];
   folder: { uri: { fsPath: string } } | undefined;
   /** `vscode.workspace.workspaceFolders`：软链兜底需要它枚举真实工作区根。 */
   workspaceFolders: { uri: { fsPath: string }; name: string }[] | undefined;
@@ -179,6 +194,7 @@ declare global {
 
 function resetState(overrides: Partial<StubState> = {}): StubState {
   const state: StubState = {
+    quickPicks: [], messages: [], revealed: [],
     folder: { uri: { fsPath: '/ws' } },
     workspaceFolders: [{ uri: { fsPath: '/ws' }, name: 'ws' }],
     files: [],
@@ -239,7 +255,9 @@ function cppSource(names: readonly string[]): string {
 
 test('无工作区：只扫当前文档，不调 findFiles', async () => {
   const { collectCandidates } = await fuzzyPromise;
-  const state = resetState({ folder: undefined });
+  // `folder: undefined` 只让当前文档失去相对路径基准；`workspaceFolders` 也必须清空，
+  // 否则「没有活动编辑器但有工作区文件夹」会按面板手输查询的口径去扫全工作区。
+  const state = resetState({ folder: undefined, workspaceFolders: [] });
   const document = fakeDocument('/ws/src/current.cpp', cppSource(['ReadConfig', 'Unrelated']), 'ReadConfig');
   const result = await collectCandidates(document as never, fakeSelection(false) as never, 60, new AbortController().signal);
   assert.equal(state.findFilesCalls.length, 0, '没有工作区时不应调用 findFiles');
@@ -248,7 +266,7 @@ test('无工作区：只扫当前文档，不调 findFiles', async () => {
 
 test('长句查询：当前文档的 0 分候选也保留（供模型参考）', async () => {
   const { collectCandidates } = await fuzzyPromise;
-  const state = resetState({ folder: undefined });
+  const state = resetState({ folder: undefined, workspaceFolders: [] });
   const document = fakeDocument(
     '/ws/src/current.cpp',
     cppSource(['ReadConfig', 'Unrelated']),
@@ -858,4 +876,209 @@ test('跨工作区根的平局：调用与本根定义不共享子目录时，�
   state.symbols.DrawFrame = targets.map(symbol).reverse();
   const hits = await collectCandidates(outside as never, fakeSelection(false) as never);
   assert.deepEqual(hits.map((hit) => hit.fsPath), [...targets].reverse(), '活动文件在根外时保留原顺序');
+});
+
+test('定义快速路径：目标文档读不到也保留语义位置，不再等待其它provider和文件扫描', async () => {
+  const { collectCandidates } = await fuzzyPromise;
+  const state = resetState({
+    definitions: [{ uri: uriOf('/ws/src/target.cpp'), range: { start: { line: 20, character: 2 } } }],
+    openDocument: () => new Promise(() => {}),
+    symbolWait: new Promise(() => {}), findFilesWait: new Promise(() => {}),
+  });
+  const doc = fakeDocument('/ws/current.cpp', 'Target();', 'Target', 'Target');
+  const started = Date.now();
+  const hits = await collectCandidates(doc as never, fakeSelection(false) as never);
+  assert.ok(Date.now() - started < 1000, '语义答案不应等到总收集超时');
+  assert.equal(hits[0]?.pinned, true);
+  assert.equal(hits[0]?.path, 'src/target.cpp');
+  assert.equal(hits[0]?.line, 21);
+  assert.equal(state.executeCalls.some((call) => call.id === 'vscode.executeWorkspaceSymbolProvider'), false);
+  assert.equal(state.findFilesCalls.length, 0);
+});
+
+test('收集有实际截止时间：永不返回的工作区provider仍交付已有本地候选', async () => {
+  const { collectCandidates, FUZZY_COLLECT_TIMEOUT_MS } = await fuzzyPromise;
+  const state = resetState({ symbolWait: new Promise(() => {}) });
+  const doc = fakeDocument('/ws/current.cpp', cppSource(['ReadConfig']), 'ReadConfig');
+  const started = Date.now();
+  const hits = await collectCandidates(doc as never, fakeSelection(false) as never);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= FUZZY_COLLECT_TIMEOUT_MS - 50);
+  assert.ok(elapsed < FUZZY_COLLECT_TIMEOUT_MS + 2000, '不支持取消的provider不能吊住调用者');
+  assert.deepEqual(hits.map((hit) => hit.name), ['ReadConfig']);
+  assert.equal(state.findFilesCalls.length, 0, '截止后不再发起下一阶段扫描');
+});
+
+test('文件搜索永不返回且无候选：超时后明确提示并记录停留阶段', async () => {
+  const { gotoFuzzy, FUZZY_COLLECT_TIMEOUT_MS } = await fuzzyPromise;
+  const doc = fakeDocument('/ws/current.cpp', '// no definition here', 'MissingSymbol');
+  const state = resetState({ findFilesWait: new Promise(() => {}), activeEditor: { document: doc, selection: fakeSelection(false) } });
+  const events: { event: string; fields?: Record<string, unknown> }[] = [];
+  const log = (event: string, fields?: Record<string, unknown>) => { events.push({ event, fields }); };
+  const started = Date.now();
+  await gotoFuzzy({ logger: { info: log, warn: log, error: log }, statusBar: { set() {} } });
+  assert.ok(Date.now() - started < FUZZY_COLLECT_TIMEOUT_MS + 2000);
+  assert.equal(state.quickPicks.length, 0);
+  assert.ok(state.messages.some((message) => /超时/.test(message)));
+  assert.equal(events.find((entry) => entry.event === 'command.gotoFuzzy.timeout')?.fields?.stage, 'find-files');
+  assert.equal(events.find((entry) => entry.event === 'command.gotoFuzzy.collect-ready')?.fields?.timedOut, true);
+  assert.ok(events.some((entry) => entry.event === 'command.gotoFuzzy.no-candidates'));
+});
+
+test('长选区已有语义定义时直接本地列表，选中后定位并记录各阶段，不调AI', async () => {
+  const { gotoFuzzy } = await fuzzyPromise;
+  const query = '请解释这段较长的代码并找到相关定义，这里使用特殊源码标记 SOURCE_CONTENT_PRIVATE';
+  const base = fakeDocument('/ws/current.cpp', 'Target();', query, 'Target');
+  const doc = { ...base, getText(range?: unknown) {
+    if (range === undefined) return 'Target();';
+    return (range as { __word?: string }).__word ? 'Target' : query;
+  } };
+  const target = fakeDocument('/ws/src/target.cpp', 'void Target() {}');
+  const state = resetState({
+    definitions: [{ uri: uriOf('/ws/src/target.cpp'), range: { start: { line: 0, character: 5 } } }],
+    activeEditor: { document: doc, selection: fakeSelection(false) }, pickIndex: 0,
+    openDocument: () => target,
+  });
+  const events: { event: string; fields?: Record<string, unknown> }[] = [];
+  const log = (event: string, fields?: Record<string, unknown>) => { events.push({ event, fields }); };
+  let modelReads = 0;
+  await gotoFuzzy({ logger: { info: log, warn: log, error: log }, statusBar: { set() {} },
+    createComplete: async () => { modelReads += 1; return null; } });
+  assert.equal(modelReads, 0);
+  assert.equal(state.quickPicks.length, 1);
+  assert.equal(state.revealed.length, 1);
+  for (const stage of ['start', 'collect-ready', 'selected', 'goto']) {
+    assert.ok(events.some((entry) => entry.event === `command.gotoFuzzy.${stage}`), `缺少${stage}阶段记录`);
+  }
+  assert.equal(JSON.stringify(events).includes('SOURCE_CONTENT_PRIVATE'), false, '日志不得记录查询源码');
+});
+
+test('用户取消定义列表有明确阶段记录，不执行跳转', async () => {
+  const { gotoFuzzy } = await fuzzyPromise;
+  const doc = fakeDocument('/ws/current.cpp', cppSource(['ReadConfig']), 'ReadConfig');
+  const state = resetState({ activeEditor: { document: doc, selection: fakeSelection(false) } });
+  const events: { event: string; fields?: Record<string, unknown> }[] = [];
+  const log = (event: string, fields?: Record<string, unknown>) => { events.push({ event, fields }); };
+  await gotoFuzzy({ logger: { info: log, warn: log, error: log }, statusBar: { set() {} } });
+  assert.equal(state.quickPicks.length, 1);
+  assert.equal(state.revealed.length, 0);
+  assert.equal(events.find((entry) => entry.event === 'command.gotoFuzzy.cancel')?.fields?.stage, 'quick-pick');
+});
+/* ------------------------------------------------------------------ */
+/* 面板常驻输入框：按手输查询找定义                                      */
+/* ------------------------------------------------------------------ */
+
+test('面板查询：没有活动编辑器也能用 tags + 文件扫描找到定义', async () => {
+  const { collectCandidatesForQuery } = await fuzzyPromise;
+  const index = await makeWorkspaceIndex([
+    'OnBackground\t/ws/foundation/ability/ability_runtime/ui_ability.cpp\t894;"\tf\tline:894\tclass:OHOS::AbilityRuntime::UIAbility',
+  ]);
+  try {
+    // `activeEditor` 留空：面板里手输查询、编辑器一个文件都没开，是真实场景。
+    resetState({
+      symbols: {},
+      files: [uriOf('/ws/foundation/ability/ui_ability.cpp')],
+      fileContents: { '/ws/foundation/ability/ui_ability.cpp': 'void UIAbility::OnBackground() {\n}' },
+      activeEditor: undefined,
+    });
+    const result = await collectCandidatesForQuery(
+      'OnBackground',
+      undefined,
+      { tagIndex: () => [index] as never },
+    );
+    const fromTags = result.find((item) => item.path.endsWith('ui_ability.cpp') && item.line === 894);
+    assert.ok(fromTags !== undefined, `tags 索引应能用，实际 ${JSON.stringify(result.map((item) => item.path))}`);
+    assert.equal(fromTags?.scope, 'OHOS::AbilityRuntime::UIAbility', '作用域要带出，限定名打分靠它');
+    const fromScan = result.find((item) => item.path === 'foundation/ability/ui_ability.cpp');
+    assert.ok(fromScan !== undefined, '没有活动文档时也要扫工作区文件，不能被 canScan 挡掉');
+  } finally {
+    index.close();
+  }
+});
+
+test('面板查询：限定名 UIAbility::OnBackground 只留该类的方法，同名条目按作用域分档', async () => {
+  const { collectCandidatesForQuery } = await fuzzyPromise;
+  const index = await makeWorkspaceIndex([
+    'OnBackground\t/ws/ability/ui_ability.cpp\t894;"\tf\tline:894\tclass:OHOS::AbilityRuntime::UIAbility',
+    'OnBackground\t/ws/ability/service_extension.cpp\t120;"\tf\tline:120\tclass:OHOS::AbilityRuntime::ServiceExtension',
+    'OnBackground\t/ws/ability/free.cpp\t9;"\tf\tline:9',
+  ]);
+  try {
+    resetState({ symbols: {}, files: [], activeEditor: undefined });
+    const result = await collectCandidatesForQuery(
+      'UIAbility::OnBackground',
+      undefined,
+      { tagIndex: () => [index] as never },
+    );
+    const names = result.map((item) => `${item.scope ?? '-'}@${item.path}`);
+    assert.ok(
+      names.includes('OHOS::AbilityRuntime::UIAbility@ability/ui_ability.cpp'),
+      `属主的同名方法必须保留，实际 ${JSON.stringify(names)}`,
+    );
+    // 其它类的同名方法**保留但降到最低一档**（用户可能记错类名，直接砍掉就搜不到了）：
+    // 按分数排序后属主精确命中的那条必须在它前面。
+    const ownerIndex = names.indexOf('OHOS::AbilityRuntime::UIAbility@ability/ui_ability.cpp');
+    const otherIndex = names.findIndex((entry) => entry.includes('ServiceExtension'));
+    if (otherIndex !== -1) {
+      assert.ok(ownerIndex < otherIndex, `属主的方法必须排在其它类前面，实际 ${JSON.stringify(names)}`);
+    }
+    assert.ok(
+      !names.includes('-@ability/free.cpp'),
+      `没有作用域的裸同名条目在限定名查询里应被过滤，实际 ${JSON.stringify(names)}`,
+    );
+    assert.equal(result[0]?.path, 'ability/ui_ability.cpp', '属主精确命中的条目应排在最前');
+  } finally {
+    index.close();
+  }
+});
+
+test('面板查询：gotoDefinitionForQuery 选中后跳转，并用注入的 notify 出提示（不弹信息框）', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const doc = fakeDocument('/ws/current.cpp', cppSource(['ReadConfig']), 'ReadConfig');
+  const target = fakeDocument('/ws/src/read_config.cpp', 'void ReadConfig() {}');
+  const state = resetState({
+    activeEditor: undefined, pickIndex: 0, openDocument: () => target,
+  });
+  const notices: string[] = [];
+  const result = await gotoDefinitionForQuery(
+    'ReadConfig',
+    { logger: { info() {}, warn() {}, error() {} }, statusBar: { set() {} }, notify: (message) => notices.push(message) },
+    { document: doc as never },
+  );
+  assert.equal(result, 'picked');
+  assert.equal(state.quickPicks.length, 1);
+  assert.equal(state.revealed.length, 1, '选中后必须真的打开并定位');
+  assert.deepEqual(notices, [], '成功路径不应有任何提示');
+});
+
+test('面板查询：没有候选时走注入的 notify，不弹信息框、状态栏也不改', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  // 没有活动编辑器、没有工作区文件、没有索引：必然 0 候选。
+  const state = resetState({ symbols: {}, files: [], activeEditor: undefined });
+  const notices: string[] = [];
+  const statusCalls: string[] = [];
+  const result = await gotoDefinitionForQuery('DefinitelyMissingSymbol', {
+    logger: { info() {}, warn() {}, error() {} },
+    statusBar: { set(status) { statusCalls.push(status); } },
+    notify: (message) => notices.push(message),
+  });
+  assert.equal(result, 'empty', '没有候选应返回 empty，让调用方与「用户取消」区分开');
+  assert.equal(notices.length, 1);
+  assert.match(notices[0] ?? '', /没有找到匹配的定义/);
+  assert.deepEqual(state.messages, [], '面板入口不该再弹一条系统信息框');
+  assert.deepEqual(statusCalls, [], '面板入口不改状态栏');
+});
+
+test('面板查询：空查询直接提示，不跑候选收集', async () => {
+  const { gotoDefinitionForQuery } = await fuzzyPromise;
+  const state = resetState({});
+  const notices: string[] = [];
+  const result = await gotoDefinitionForQuery('   ', {
+    logger: { info() {}, warn() {}, error() {} },
+    statusBar: { set() {} },
+    notify: (message) => notices.push(message),
+  });
+  assert.equal(result, 'cancelled');
+  assert.equal(notices.length, 1);
+  assert.equal(state.executeCalls.length, 0, '空查询不该触发任何 provider 调用');
 });

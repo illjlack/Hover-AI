@@ -36,6 +36,7 @@ import {
   type PanelSymbol,
 } from '../../src/core/panel-model.ts';
 import { KIND_NOUNS, presetInputOf } from '../../src/core/prompt/presets.ts';
+import { MAX_QUERY_CHARS } from '../../src/core/fuzzy.ts';
 
 /* ------------------------------------------------------------------ */
 /* 工具                                                                 */
@@ -458,6 +459,32 @@ test('parseInboundMessage：expand-archived 需要非空 symbolId', () => {
   assert.equal(parseInboundMessage({ type: 'expand-archived', symbolId: '  ' }), null);
   assert.equal(parseInboundMessage({ type: 'expand-archived' }), null);
   assert.equal(parseInboundMessage({ type: 'expand-archived', symbolId: 7 }), null);
+});
+
+test('parseInboundMessage：find-definition 需要非空 query，并去掉首尾空白', () => {
+  // 面板常驻输入框：用户手输的查询走这条，不依赖编辑器选区。
+  assert.deepEqual(parseInboundMessage({ type: 'find-definition', query: 'UIAbility::OnBackground' }), {
+    type: 'find-definition',
+    query: 'UIAbility::OnBackground',
+  });
+  assert.deepEqual(parseInboundMessage({ type: 'find-definition', query: '  ReadConfig \n' }), {
+    type: 'find-definition',
+    query: 'ReadConfig',
+  });
+  // 空 / 纯空白 / 非字符串 / 缺字段一律拒绝：空查询在扩展侧只会变成一次「请输入」提示，
+  // 在协议层就挡掉，省得 webview 契约松动后每敲一个空格都发一条消息。
+  assert.equal(parseInboundMessage({ type: 'find-definition', query: '' }), null);
+  assert.equal(parseInboundMessage({ type: 'find-definition', query: '   ' }), null);
+  assert.equal(parseInboundMessage({ type: 'find-definition' }), null);
+  assert.equal(parseInboundMessage({ type: 'find-definition', query: 42 }), null);
+  assert.equal(parseInboundMessage({ type: 'find-definition', query: null }), null);
+});
+
+test('parseInboundMessage：find-definition 的超长查询按 MAX_QUERY_CHARS 截断', () => {
+  const parsed = parseInboundMessage({ type: 'find-definition', query: 'x'.repeat(MAX_QUERY_CHARS + 50) });
+  assert.ok(parsed !== null);
+  assert.equal(parsed.type, 'find-definition');
+  assert.equal(parsed.query.length, MAX_QUERY_CHARS, '超长粘贴不该把整段内容送进索引/扫描');
 });
 
 test('parseInboundMessage：多余字段被忽略（不抛错、不夹带）', () => {

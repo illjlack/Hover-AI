@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 
 import {
   MAX_CANDIDATES, identifierTokens, isCandidatePath, parsePicks, qualifiedNameSuffixes,
-  rankCandidates, scanDefinitions, scoreCandidate, type FuzzyCandidate,
+  rankCandidates, scanDefinitions, scoreCandidate, scopedNameScore, type FuzzyCandidate,
 } from '../../src/core/fuzzy.ts';
 
 /** 造一条候选；未给的字段用与名字一致的安全默认值。 */
@@ -26,6 +26,7 @@ function candidate(overrides: Partial<FuzzyCandidate> & Pick<FuzzyCandidate, 'na
     column: overrides.column ?? 1,
     signature: overrides.signature ?? `${name}()`,
     ...(overrides.sameFile !== undefined ? { sameFile: overrides.sameFile } : {}),
+    ...(overrides.scope !== undefined ? { scope: overrides.scope } : {}),
   };
 }
 
@@ -336,4 +337,54 @@ test('scoreCandidate: 限定名查询命中裸名候选（tags 索引里的方�
     '后缀命中的分数应低于整名命中',
   );
   assert.equal(scoreCandidate(candidate({ name: 'SomethingElse' }), query), 0, '无关名字仍是 0 分');
+});
+
+/* ------------------------------------------------------------------ */
+/* 5. 限定名作用域打分（面板手输 UIAbility::OnBackground）              */
+/* ------------------------------------------------------------------ */
+
+test('scopedNameScore：作用域以属主路径结尾 > 仅末段相等 > 其它类同名 > 0', () => {
+  const query = 'UIAbility::OnBackground';
+  // 索引作用域以查询的完整类路径结尾（或正好等于它）—— 最强一档。
+  assert.equal(
+    scopedNameScore('OHOS::AbilityRuntime::UIAbility', 'OnBackground', query),
+    scopedNameScore('UIAbility', 'OnBackground', query),
+    '以属主路径结尾与恰好等于属主，都是精确档',
+  );
+  const exact = scopedNameScore('OHOS::AbilityRuntime::UIAbility', 'OnBackground', query);
+  const other = scopedNameScore('OHOS::AbilityRuntime::ServiceExtension', 'OnBackground', query);
+  assert.ok(exact > other, `属主精确(${exact}) 应高于其它类(${other})`);
+  assert.ok(other > 0, '其它类的同名方法仍保留最低一档，用户记错类名也搜得到');
+  assert.equal(scopedNameScore('', 'OnBackground', query), 0, '没有作用域的条目在限定名查询里不该得分');
+  assert.equal(scopedNameScore('Foo', 'SomethingElse', query), 0, '名字不匹配一律 0');
+  assert.equal(scopedNameScore('Foo', 'OnBackground', 'OnBackground'), 0, '裸名查询不走作用域打分');
+
+  // 查询带命名空间、索引里只有裸类名：末段相等，但仍高于完全别的类。
+  const nsQuery = 'OHOS::UIAbility::OnBackground';
+  const tail = scopedNameScore('UIAbility', 'OnBackground', nsQuery);
+  const wrongNs = scopedNameScore('Other::UIAbility', 'OnBackground', nsQuery);
+  const wrongClass = scopedNameScore('Other::ServiceExtension', 'OnBackground', nsQuery);
+  assert.ok(tail > wrongClass, `末段相等(${tail}) 应高于其它类(${wrongClass})`);
+  assert.ok(
+    scopedNameScore('OHOS::UIAbility', 'OnBackground', nsQuery) > wrongNs,
+    '命名空间也对得上的一侧应更高',
+  );
+});
+
+test('scoreCandidate：限定名查询下，属主的同名方法分档高于其它类', () => {
+  const query = 'UIAbility::OnBackground';
+  const owner = scoreCandidate(candidate({ name: 'OnBackground', scope: 'OHOS::AbilityRuntime::UIAbility' }), query);
+  const other = scoreCandidate(candidate({ name: 'OnBackground', scope: 'OHOS::AbilityRuntime::ServiceExtension' }), query);
+  const bare = scoreCandidate(candidate({ name: 'OnBackground' }), query);
+  assert.ok(owner > other, `属主(${owner}) 应高于其它类(${other})`);
+  assert.ok(other > 0, '其它类同名的方法仍作为候补保留');
+  assert.ok(owner <= 1 && bare >= 0);
+});
+
+test('rankCandidates：同名同分时属主精确命中排在其它类前面', () => {
+  const query = 'UIAbility::OnBackground';
+  const owner = candidate({ name: 'OnBackground', scope: 'OHOS::AbilityRuntime::UIAbility', path: 'a.cpp' });
+  const other = candidate({ name: 'OnBackground', scope: 'OHOS::AbilityRuntime::ServiceExtension', path: 'b.cpp' });
+  const ranked = rankCandidates([other, owner], query, 10);
+  assert.equal(ranked[0]?.path, 'a.cpp', `属主的方法应排第一，实际 ${JSON.stringify(ranked.map((c) => c.path))}`);
 });

@@ -22,7 +22,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 
+import type { CallUsageInput } from '../../src/core/call-usage.ts';
+import type { CallRelationships } from '../../src/vscode/call-hierarchy.ts';
+import type { CodeAnalysisResult } from '../../src/core/code-analysis.ts';
 import type { LayerState, PanelLayer, PanelSymbol } from '../../src/core/panel-model.ts';
+import type { SelectionNote, SelectionNoteAnchor, SelectionNotesStore } from '../../src/core/selection-notes.ts';
 
 /**
  * `'vscode'` 的最小运行时桩。
@@ -210,15 +214,19 @@ interface LayerCall {
 
 /** `PanelController` 的最小依赖集合；每个测试只覆盖自己关心的那几项。 */
 interface HarnessDeps {
+  notesChanged?: () => void;
+  onUnpin?: () => void | Promise<void>;
+  notes?: Pick<SelectionNotesStore, 'list' | 'save' | 'remove'>;
   requestLayer?: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup?: (symbol: PanelSymbol, question: string) => Promise<string>;
   locate?: (symbol: PanelSymbol) => Promise<void>;
   copy?: (text: string) => Promise<void>;
   notify?: (message: string, level: 'info' | 'warning') => void;
+  findDefinitionInPanel?: (query: string) => Promise<void>;
 }
 
 interface Harness {
-  controller: Pick<Awaited<typeof panelPromise>['PanelController']['prototype'], 'showCodeAnalysis' | 'selectionChanged'> & {
+  controller: Pick<Awaited<typeof panelPromise>['PanelController']['prototype'], 'showCodeAnalysis' | 'selectionChanged' | 'invalidateCodeAnalysis' | 'isPinned'> & {
     resolveWebviewView(view: unknown, ctx: unknown, token: unknown, viewType?: 'hoverAi-panel'): void;
     showSymbol(s: PanelSymbol, o: { preserveFocus: boolean; autoLayer?: PanelLayer }): Promise<void>;
     retry(layer: PanelLayer): Promise<void>;
@@ -247,6 +255,9 @@ async function setup(overrides: HarnessDeps = {}): Promise<Harness> {
   const notices: { message: string; level: 'info' | 'warning' }[] = [];
 
   const controller = new PanelController({
+    notesChanged: overrides.notesChanged,
+    notes: overrides.notes,
+    onUnpin: overrides.onUnpin,
     // 默认实现：收到 abort 就以 AbortError reject，模拟一个守规矩的底层请求。
     requestLayer: async (symbol, layer, signal) => {
       layerCalls.push({ symbolId: symbol.symbolId, layer, signal });
@@ -263,6 +274,7 @@ async function setup(overrides: HarnessDeps = {}): Promise<Harness> {
     },
     locate: overrides.locate ?? (async () => {}),
     copy: overrides.copy ?? (async () => {}),
+    findDefinitionInPanel: overrides.findDefinitionInPanel,
     // 默认把提示收进 `notices` 供断言；调用方另给 `notify` 时再转一手，互不覆盖。
     // 少见的是「什么都不收」——那时测试自己传 `notify: () => {}`。
     notify: (message, level) => {
@@ -307,6 +319,85 @@ async function setup(overrides: HarnessDeps = {}): Promise<Harness> {
   // `view` getter 与可变闭包变量的组合在对象字面量里无法直接声明，这里补上。
   return harness;
 }
+
+const noteAnchor: SelectionNoteAnchor = { uri: 'file:///project/a.cpp', startLine: 5, endLine: 8, code: 'run();' };
+const noteKey = (anchor: SelectionNoteAnchor) => JSON.stringify([anchor.uri, anchor.startLine, anchor.endLine, anchor.code]);
+
+test('笔记保存捕获全文基线且通知跟踪器，全文不会推送到面板', async () => {
+  const snapshot = { uri: noteAnchor.uri, text: 'file-global-context-marker\nrun();' };
+  let received: unknown;
+  let refreshed = 0;
+  const notes: SelectionNote[] = [];
+  const h = await setup({ notes: {
+    list: async () => notes,
+    save: async (anchor, text, _id, source) => {
+      received = source;
+      const note = { id: 'new-note', anchor, text, updatedAt: '' };
+      notes.push(note); return note;
+    }, remove: async () => {},
+  }, notesChanged: () => { refreshed += 1; } });
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'a.cpp' }, [noteAnchor.uri],
+    async () => ({}), { noteAnchor, noteSnapshot: snapshot });
+  await flush();
+  const state = h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  h.send({ type: 'save-note', analysisId: state.codeAnalysis?.id, anchorKey: noteKey(noteAnchor), text: '笔记' });
+  await flush();
+  assert.deepEqual(received, snapshot);
+  assert.equal(refreshed, 1);
+  assert.doesNotMatch(JSON.stringify(h.view.latestState()), /file-global-context-marker/);
+  h.controller.dispose();
+});
+
+test('代码笔记：AI失败仍可读写，拒绝旧选区和不关联的ID', async () => {
+  let saved: SelectionNote[] = [];
+  const h = await setup({ notes: {
+    list: async () => saved,
+    save: async (anchor, text) => {
+      const note = { id: 'note-1', anchor, text, updatedAt: '2026-12-03T06:00:00Z' };
+      saved = [note];
+      return note;
+    },
+    remove: async () => { saved = []; },
+  } });
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'a.cpp:5-8' }, [noteAnchor.uri],
+    async () => { throw new Error('AI offline'); }, { noteAnchor });
+  await flush();
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  assert.equal(state().codeAnalysis?.status, 'failed');
+  assert.equal(state().notes?.status, 'ready');
+  h.send({ type: 'save-note', analysisId: state().codeAnalysis?.id, anchorKey: 'stale', text: '错误笔记' });
+  await flush();
+  assert.equal(saved.length, 0);
+  h.send({ type: 'save-note', analysisId: state().codeAnalysis?.id, anchorKey: noteKey(noteAnchor), text: '入口说明' });
+  await flush();
+  assert.equal(state().notes?.items[0]?.text, '入口说明');
+  h.send({ type: 'delete-note', analysisId: state().codeAnalysis?.id, anchorKey: noteKey(noteAnchor), id: 'another-selection' });
+  await flush();
+  assert.equal(saved.length, 1);
+  h.send({ type: 'delete-note', analysisId: state().codeAnalysis?.id, anchorKey: noteKey(noteAnchor), id: 'note-1' });
+  await flush();
+  assert.equal(state().notes?.items.length, 0);
+  h.controller.dispose();
+});
+
+test('代码笔记：旧选区慢读取不会覆盖新选区', async () => {
+  const oldList = deferred<SelectionNote[]>();
+  const second = { ...noteAnchor, uri: 'file:///another-root/a.cpp' };
+  const h = await setup({ notes: {
+    list: (anchor) => anchor.uri === noteAnchor.uri ? oldList.promise : Promise.resolve([]),
+    save: async () => { throw new Error('unused'); }, remove: async () => {},
+  } });
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'old' }, [noteAnchor.uri],
+    async () => ({}), { noteAnchor });
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'new' }, [second.uri],
+    async () => ({}), { noteAnchor: second });
+  oldList.resolve([{ id: 'old-note', anchor: noteAnchor, text: '旧笔记', updatedAt: '' }]);
+  await flush();
+  const notes = (h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState).notes;
+  assert.equal(notes?.anchor.uri, second.uri);
+  assert.deepEqual(notes?.items, []);
+  h.controller.dispose();
+});
 
 /** `latestState()` 的层状态；缺失或类型不对时 AssertionError 直接指出层号。 */
 function layerOf(state: Record<string, unknown> | undefined, layer: PanelLayer): Record<string, unknown> {
@@ -699,4 +790,417 @@ test('缺陷4：复制失败给 warning，而不是只写日志', async () => {
   assert.equal(h.notices[0]?.level, 'warning');
   assert.match(h.notices[0]?.message ?? '', /复制失败/);
   assert.ok(h.logs.some((entry) => entry.event === 'panel.copy.failed'));
+});
+
+for (const stopMode of ['stop', 'hide'] as const) {
+  test(`代码笔记：AI 在途时${stopMode === 'stop' ? '停止讲解' : '收起面板'}保留已读笔记，重新显示后仍能保存`, async () => {
+    let saved: SelectionNote[] = [{ id: 'existing-note', anchor: noteAnchor, text: '已有理解', updatedAt: '2026-12-03T06:00:00Z' }];
+    let requestSignal: AbortSignal | undefined;
+    const h = await setup({ notes: {
+      list: async () => saved,
+      save: async (anchor, text) => {
+        const note = { id: 'after-stop', anchor, text, updatedAt: '2026-12-03T06:01:00Z' };
+        saved = [...saved, note];
+        return note;
+      },
+      remove: async () => {},
+    } });
+    const showing = h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'a.cpp:5-8' }, [noteAnchor.uri],
+      (signal) => new Promise((_resolve, reject) => {
+        requestSignal = signal;
+        signal.addEventListener('abort', () => reject(abortError()), { once: true });
+      }), { noteAnchor, selection: 'A' });
+    await flush();
+    const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+    assert.equal(state().codeAnalysis?.status, 'loading');
+    assert.equal(state().notes?.status, 'ready');
+    assert.equal(state().notes?.items[0]?.text, '已有理解');
+    const id = state().codeAnalysis?.id;
+    if (stopMode === 'stop') h.send({ type: 'stop', analysisId: id });
+    else h.view.setVisible(false);
+    await showing;
+    await flush();
+    assert.equal(requestSignal?.aborted, true);
+    assert.equal(state().codeAnalysis?.status, 'failed');
+    assert.equal(state().notes?.anchor.uri, noteAnchor.uri);
+    assert.equal(state().notes?.items[0]?.text, '已有理解');
+    if (stopMode === 'hide') h.view.setVisible(true);
+    h.send({ type: 'save-note', analysisId: id, anchorKey: noteKey(noteAnchor), text: 'AI 停止后仍可记录' });
+    await flush();
+    assert.equal(state().notes?.status, 'ready');
+    assert.deepEqual(state().notes?.items.map((note) => note.text), ['已有理解', 'AI 停止后仍可记录']);
+    h.controller.invalidateCodeAnalysis(noteAnchor.uri);
+    assert.equal(state().notes, undefined, '停止后源码再变化时，原选区笔记也必须失效');
+    h.controller.dispose();
+  });
+}
+
+test('代码笔记：旧选区的保存完成后留在原选区，不覆盖新选区状态', async () => {
+  const pendingSave = deferred<SelectionNote>();
+  const second = { ...noteAnchor, uri: 'file:///another-root/a.cpp', code: 'continue();' };
+  const newerNote: SelectionNote = { id: 'newer-note', anchor: second, text: '新选区笔记', updatedAt: '2026-12-03T06:02:00Z' };
+  let olderNotes: SelectionNote[] = [];
+  let savingAnchor: SelectionNoteAnchor | undefined;
+  const h = await setup({ notes: {
+    list: async (anchor) => anchor.uri === noteAnchor.uri ? olderNotes : [newerNote],
+    save: async (anchor) => {
+      savingAnchor = anchor;
+      const saved = await pendingSave.promise;
+      olderNotes = [saved];
+      return saved;
+    },
+    remove: async () => {},
+  } });
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'old' }, [noteAnchor.uri],
+    async () => ({}), { noteAnchor, selection: 'A' });
+  await flush();
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  const oldId = state().codeAnalysis?.id;
+  h.send({ type: 'save-note', analysisId: oldId, anchorKey: noteKey(noteAnchor), text: '旧选区正在保存' });
+  await flush();
+  assert.equal(state().notes?.status, 'saving');
+  assert.deepEqual(savingAnchor, noteAnchor);
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'new' }, [second.uri],
+    async () => ({}), { noteAnchor: second, selection: 'B' });
+  await flush();
+  const current = state();
+  assert.equal(current.notes?.anchor.uri, second.uri);
+  assert.deepEqual(current.notes?.items, [newerNote]);
+  assert.notEqual(current.codeAnalysis?.id, oldId);
+  pendingSave.resolve({ id: 'older-saved-note', anchor: noteAnchor, text: '旧选区正在保存', updatedAt: '2026-12-03T06:03:00Z' });
+  await flush();
+  assert.equal(olderNotes[0]?.text, '旧选区正在保存', '已接受的旧笔记仍完成持久化');
+  assert.deepEqual(state(), current, '迟到的旧保存不能把状态切回旧选区');
+  h.controller.dispose();
+});
+test('独立模块：AI 仍在生成时笔记先就绪，源码解析进度即可启用相关调用', async () => {
+  const explanation = deferred<CodeAnalysisResult>();
+  let reportProgress: ((update: { canShowCalls?: boolean }) => void) | undefined;
+  let canShowCalls = false;
+  let callQueries = 0;
+  const savedNote: SelectionNote = { id: 'known-note', anchor: noteAnchor, text: '先显示已保存笔记', updatedAt: '2026-12-03T06:00:00Z' };
+  const h = await setup({ notes: {
+    list: async () => [savedNote],
+    save: async () => { throw new Error('unused'); }, remove: async () => {},
+  } });
+  const showing = h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'a.cpp:5-8' }, [noteAnchor.uri],
+    (_signal, progress) => {
+      reportProgress = progress;
+      return explanation.promise;
+    }, { noteAnchor, selection: 'A', actions: {
+      canShowCalls: () => canShowCalls,
+      findCalls: async () => {
+        callQueries += 1;
+        return {
+          incoming: { kind: 'message', message: '调用者已返回' },
+          outgoing: { kind: 'message', message: '被调用者已返回' },
+          locations: new Map(),
+        };
+      },
+    } });
+  await flush();
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  assert.equal(state().codeAnalysis?.status, 'loading');
+  assert.equal(state().notes?.status, 'ready');
+  assert.deepEqual(state().notes?.items, [savedNote]);
+  const id = state().codeAnalysis?.id;
+  h.send({ type: 'refresh-calls', analysisId: id });
+  await flush();
+  assert.equal(callQueries, 0, '源码尚未解析时不能查询未知函数');
+  assert.ok(reportProgress);
+  canShowCalls = true;
+  reportProgress({ canShowCalls: true });
+  assert.equal(state().codeAnalysis?.status, 'loading');
+  assert.equal(state().codeAnalysis?.canShowCalls, true);
+  await flush();
+  assert.equal(callQueries, 1, '解析进度更新后自动加载调用关系');
+  assert.deepEqual(state().incomingCalls, { kind: 'message', message: '调用者已返回' });
+  h.send({ type: 'refresh-calls', analysisId: id });
+  await flush();
+  assert.equal(callQueries, 2, '完成后可独立刷新调用关系');
+  assert.equal(state().codeAnalysis?.status, 'loading', '调用关系查询不等待 AI 结果');
+  assert.equal(state().notes?.status, 'ready');
+  explanation.resolve({ reading: { summary: 'AI 最后返回讲解', steps: [], variables: [] } });
+  await showing;
+  assert.equal(state().codeAnalysis?.status, 'ready');
+  assert.deepEqual(state().notes?.items, [savedNote]);
+  h.controller.dispose();
+});
+
+test('固定选区：换选区与打开新讲解不覆盖，取消固定回调一次并恢复更新', async () => {
+  let unpinCount = 0;
+  let originalSignal: AbortSignal | undefined;
+  let newExplanations = 0;
+  const h = await setup({ onUnpin: () => { unpinCount += 1; } });
+  const showing = h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '固定的 A' }, [noteAnchor.uri],
+    (signal) => new Promise((_resolve, reject) => {
+      originalSignal = signal;
+      signal.addEventListener('abort', () => reject(abortError()), { once: true });
+    }), { selection: 'A' });
+  await flush();
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  const id = state().codeAnalysis?.id;
+  assert.equal(state().pinned, false);
+  assert.equal(h.controller.isPinned(), false);
+  h.send({ type: 'toggle-pin', analysisId: id });
+  await flush();
+  assert.equal(state().pinned, true);
+  assert.equal(h.controller.isPinned(), true);
+  assert.equal(unpinCount, 0);
+  h.controller.selectionChanged('B');
+  assert.equal(originalSignal?.aborted, false);
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '不应替换的 B' }, ['file:///project/b.cpp'],
+    async () => { newExplanations += 1; return {}; }, { selection: 'B' });
+  await h.controller.showSymbol(sym('another-symbol'), { preserveFocus: true });
+  assert.equal(newExplanations, 0);
+  assert.equal(state().codeAnalysis?.id, id);
+  assert.equal(state().codeAnalysis?.subtitle, '固定的 A');
+  assert.equal(originalSignal?.aborted, false);
+  h.send({ type: 'toggle-pin', analysisId: id });
+  await flush();
+  assert.equal(state().pinned, false);
+  assert.equal(h.controller.isPinned(), false);
+  assert.equal(unpinCount, 1);
+  h.controller.selectionChanged('B');
+  assert.equal(originalSignal?.aborted, true);
+  await showing;
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '恢复更新的 B' }, ['file:///project/b.cpp'],
+    async () => { newExplanations += 1; return {}; }, { selection: 'B' });
+  assert.equal(state().codeAnalysis?.subtitle, '恢复更新的 B');
+  assert.equal(newExplanations, 1);
+  h.send({ type: 'toggle-pin', analysisId: id });
+  await flush();
+  assert.equal(state().pinned, false, '过期选区的固定操作不能改变新选区');
+  assert.equal(unpinCount, 1);
+  h.controller.dispose();
+});
+
+test('固定选区：实际源码修改仍中断讲解并清除旧笔记', async () => {
+  let requestSignal: AbortSignal | undefined;
+  const h = await setup({ notes: {
+    list: async () => [],
+    save: async () => { throw new Error('unused'); }, remove: async () => {},
+  } });
+  const showing = h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '固定的源码' }, [noteAnchor.uri],
+    (signal) => new Promise((_resolve, reject) => {
+      requestSignal = signal;
+      signal.addEventListener('abort', () => reject(abortError()), { once: true });
+    }), { noteAnchor, selection: 'A' });
+  await flush();
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  const id = state().codeAnalysis?.id;
+  h.send({ type: 'toggle-pin', analysisId: id });
+  assert.equal(h.controller.isPinned(), true);
+  assert.equal(state().notes?.status, 'ready');
+  h.controller.invalidateCodeAnalysis('file:///unrelated.cpp');
+  assert.equal(requestSignal?.aborted, false);
+  h.controller.invalidateCodeAnalysis(noteAnchor.uri);
+  await showing;
+  assert.equal(requestSignal?.aborted, true);
+  const invalidated = state().codeAnalysis;
+  assert.equal(invalidated?.status, 'failed');
+  assert.ok(invalidated?.status === 'failed');
+  assert.match(invalidated.message, /源码已变更/);
+  assert.equal(state().notes, undefined);
+  h.controller.dispose();
+});
+
+test('独立模块：旧讲解结束后的进度回调不能启用新选区的调用关系', async () => {
+  let staleProgress: ((update: { canShowCalls?: boolean }) => void) | undefined;
+  const h = await setup();
+  const previous = h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '旧选区' }, [noteAnchor.uri],
+    (signal, progress) => new Promise((_resolve, reject) => {
+      staleProgress = progress;
+      signal.addEventListener('abort', () => reject(abortError()), { once: true });
+    }), { selection: 'A' });
+  await flush();
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: '新选区' }, ['file:///project/b.cpp'],
+    async () => ({}), { selection: 'B' });
+  await previous;
+  const state = () => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+  const current = state();
+  assert.ok(staleProgress);
+  staleProgress({ canShowCalls: true });
+  await flush();
+  assert.equal(state().codeAnalysis?.canShowCalls, false);
+  assert.deepEqual(state(), current);
+  h.controller.dispose();
+});
+
+const usageRelationships: CallRelationships = {
+  incoming: { kind: 'ready', groups: [{ name: 'Caller', sites: [
+    { id: 'usage-1', label: 'caller.cpp:12', column: 3 },
+    { id: 'usage-2', label: 'caller.cpp:25', column: 5 },
+  ] }] },
+  outgoing: { kind: 'message', message: '没有直接调用的函数。' }, locations: new Map(),
+};
+const usageInputs: CallUsageInput[] = [
+  { id: 'usage-1', caller: 'Caller', file: 'caller.cpp', line: 12, source: 'result = Target(flag);' },
+  { id: 'usage-2', caller: 'Caller', file: 'caller.cpp', line: 25, source: 'return Target(defaultFlag);' },
+];
+type UsageActions = NonNullable<NonNullable<Parameters<Harness['controller']['showCodeAnalysis']>[3]>['actions']>;
+const usageState = (h: Harness) => h.view.latestState() as unknown as import('../../src/core/panel-model.ts').PanelState;
+function incomingUsages(h: Harness) {
+  const incoming = usageState(h).incomingCalls;
+  assert.ok(incoming?.kind === 'ready');
+  return incoming;
+}
+async function openUsages(h: Harness, actions: Pick<UsageActions, 'getCallUsages' | 'explainCallUsages'>) {
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'target.cpp:1' }, ['file:///target.cpp'],
+    async () => ({}), { selection: 'usage-target', actions: {
+      canShowCalls: () => true, findCalls: async () => usageRelationships, ...actions,
+    } });
+  h.send({ type: 'refresh-calls', analysisId: usageState(h).codeAnalysis?.id });
+  await flush();
+}
+
+test('相关用法：先显示真实链接，再显示源码片段，最后追加独立AI用途解释', async () => {
+  const source = deferred<readonly CallUsageInput[]>();
+  const explanation = deferred<Record<string, string>>();
+  let explaining: readonly CallUsageInput[] | undefined;
+  const getExplaining = () => explaining;
+  const h = await setup();
+  await openUsages(h, {
+    getCallUsages: async (calls) => {
+      assert.equal(calls, usageRelationships);
+      return source.promise;
+    },
+    explainCallUsages: async (usages) => { explaining = usages; return explanation.promise; },
+  });
+  assert.deepEqual(incomingUsages(h).groups, usageRelationships.incoming.kind === 'ready' ? usageRelationships.incoming.groups : []);
+  assert.equal(incomingUsages(h).groups[0]?.sites[0]?.preview, undefined);
+  assert.equal(explaining, undefined, '读取真实片段之前不发起AI用途请求');
+  assert.deepEqual(usageState(h).outgoingCalls, usageRelationships.outgoing);
+  source.resolve([{ ...usageInputs[0]!, id: 'not-issued' }, usageInputs[0]!, usageInputs[0]!, usageInputs[1]!]);
+  await flush();
+  assert.deepEqual(getExplaining()?.map((usage) => usage.id), ['usage-1', 'usage-2']);
+  assert.equal(incomingUsages(h).explanationStatus, 'loading');
+  assert.equal(incomingUsages(h).groups[0]?.sites[0]?.preview, usageInputs[0]?.source);
+  assert.equal(incomingUsages(h).groups[0]?.sites[0]?.explanation, undefined);
+  explanation.resolve({ 'usage-1': '将标志传入目标函数，并保存返回值。', 'usage-2': '直接返回目标函数的结果。', 'not-issued': '不得展示' });
+  await flush();
+  assert.equal(incomingUsages(h).explanationStatus, 'ready');
+  assert.equal(incomingUsages(h).groups[0]?.sites[0]?.explanation, '将标志传入目标函数，并保存返回值。');
+  assert.equal(incomingUsages(h).groups[0]?.sites[1]?.explanation, '直接返回目标函数的结果。');
+  assert.equal(incomingUsages(h).groups[0]?.sites.length, 2);
+  assert.deepEqual(usageState(h).outgoingCalls, usageRelationships.outgoing);
+  h.controller.dispose();
+});
+
+test('相关用法：AI失败仍保留真实链接和源码，使用固定失败提示', async () => {
+  const h = await setup();
+  await openUsages(h, {
+    getCallUsages: async () => usageInputs,
+    explainCallUsages: async () => { throw new Error('AI connection unavailable'); },
+  });
+  const section = incomingUsages(h);
+  assert.equal(section.explanationStatus, 'failed');
+  assert.equal(section.explanationMessage, '调用用途解释暂不可用，仍可点击位置查看源码。');
+  assert.equal(section.groups[0]?.sites[0]?.id, 'usage-1');
+  assert.equal(section.groups[0]?.sites[0]?.preview, usageInputs[0]?.source);
+  assert.equal(section.groups[0]?.sites[0]?.explanation, undefined);
+  assert.deepEqual(usageState(h).outgoingCalls, usageRelationships.outgoing);
+  h.controller.dispose();
+});
+
+test('相关用法：没有可读片段时不发AI，保留原始调用结果', async () => {
+  let explanationCalls = 0;
+  const h = await setup();
+  await openUsages(h, {
+    getCallUsages: async () => [],
+    explainCallUsages: async () => { explanationCalls += 1; return {}; },
+  });
+  assert.equal(explanationCalls, 0);
+  assert.notEqual(incomingUsages(h).explanationStatus, 'loading');
+  assert.equal(incomingUsages(h).groups[0]?.sites[0]?.id, 'usage-1');
+  h.controller.dispose();
+});
+
+test('相关用法：切选区后旧AI即使迟到也不能覆盖新选区', async () => {
+  const oldAnswer = deferred<Record<string, string>>();
+  let oldSignal: AbortSignal | undefined;
+  const h = await setup();
+  await openUsages(h, {
+    getCallUsages: async () => usageInputs,
+    explainCallUsages: async (_usages, signal) => { oldSignal = signal; return oldAnswer.promise; },
+  });
+  assert.equal(incomingUsages(h).explanationStatus, 'loading');
+  await h.controller.showCodeAnalysis({ kind: 'selection', subtitle: 'new.cpp:1' }, ['file:///new.cpp'],
+    async () => ({}), { selection: 'new-selection' });
+  const current = usageState(h);
+  assert.equal(oldSignal?.aborted, true);
+  oldAnswer.resolve({ 'usage-1': '旧用途不应出现' });
+  await flush();
+  assert.deepEqual(usageState(h), current);
+  assert.equal(usageState(h).incomingCalls, undefined);
+  h.controller.dispose();
+});
+
+for (const action of ['stop', 'invalidate', 'refresh'] as const) {
+  test(`相关用法：${action}中止独立用途解释，迟到结果不能复写`, async () => {
+    const signals: AbortSignal[] = [];
+    const answers: Deferred<Record<string, string>>[] = [];
+    const h = await setup();
+    await openUsages(h, {
+      getCallUsages: async () => usageInputs,
+      explainCallUsages: async (_usages, signal) => {
+        const answer = deferred<Record<string, string>>();
+        signals.push(signal); answers.push(answer);
+        return answer.promise;
+      },
+    });
+    if (action === 'invalidate') h.controller.invalidateCodeAnalysis('file:///target.cpp');
+    else h.send({ type: action === 'refresh' ? 'refresh-calls' : 'stop', analysisId: usageState(h).codeAnalysis?.id });
+    await flush();
+    assert.equal(signals[0]?.aborted, true);
+    if (action === 'stop') {
+      assert.equal(incomingUsages(h).explanationStatus, 'failed');
+      assert.equal(incomingUsages(h).groups[0]?.sites[0]?.preview, usageInputs[0]?.source);
+    }
+    if (action === 'refresh') assert.equal(signals[1]?.aborted, false);
+    const current = usageState(h);
+    answers[0]?.resolve({ 'usage-1': '被取消的旧用途' });
+    await flush();
+    assert.deepEqual(usageState(h), current);
+    if (action === 'refresh') answers[1]?.resolve({ 'usage-1': '刷新后的用途' });
+    await flush();
+    if (action === 'refresh') assert.equal(incomingUsages(h).groups[0]?.sites[0]?.explanation, '刷新后的用途');
+    h.controller.dispose();
+  });
+}
+/* ------------------------------------------------------------------ */
+/* 常驻输入框：按手输查询查找定义                                       */
+/* ------------------------------------------------------------------ */
+
+test('find-definition：把 webview 传来的查询原样交给扩展层，不要求面板里有符号', async () => {
+  const received: string[] = [];
+  const h = await setup({
+    findDefinitionInPanel: async (query) => { received.push(query); },
+  });
+  // 面板是空的（没有 showSymbol）：这正是常驻输入框要支持的场景。
+  h.send({ type: 'find-definition', query: 'UIAbility::OnBackground' });
+  await flush();
+  assert.deepEqual(received, ['UIAbility::OnBackground']);
+  assert.deepEqual(h.notices, [], '成功路径不该有额外提示');
+});
+
+test('find-definition：扩展层抛错时记日志并给一条 warning，不冒成未处理异常', async () => {
+  const h = await setup({
+    findDefinitionInPanel: async () => { throw new Error('boom'); },
+  });
+  h.send({ type: 'find-definition', query: 'Missing' });
+  await flush();
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.notices[0]?.level, 'warning');
+  assert.match(h.notices[0]?.message ?? '', /查找定义失败/);
+  assert.ok(h.logs.some((entry) => entry.event === 'panel.findDefinition.failed'));
+});
+
+test('find-definition：没注入入口时提示而不是静默', async () => {
+  const h = await setup();
+  h.send({ type: 'find-definition', query: 'Anything' });
+  await flush();
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.notices[0]?.level, 'warning');
+  assert.match(h.notices[0]?.message ?? '', /未接入/);
 });

@@ -548,6 +548,13 @@ test('webview：两侧出站消息类型一一对应（每次 postMessage 都必
       : type === 'jump-to-graph-node' ? { type, path: 'src/a.cpp', line: 3 }
       : type === 'jump-to-selection-line' ? { type, line: 7 }
       : type === 'set-level' ? { type, level: 'L2' }
+      : type === 'find-definition' ? { type, query: 'UIAbility::OnBackground' }
+      // `find-proposals` 的查询**可以是空串**（用户清空输入、要撤掉候选列表），
+      // 所以样例给空串才能证明「空串也合法」，给非空串反而测不到那条口径。
+      : type === 'find-proposals' ? { type, query: '' }
+      : type === 'open-proposal' ? { type, path: 'src/a.cpp', line: 3 }
+      : type === 'save-note' ? { type, anchorKey: 'selected-source', text: 'note' }
+      : type === 'delete-note' ? { type, anchorKey: 'selected-source', id: 'note-id' }
       : { type };
     assert.notEqual(
       parseInboundMessage(sample),

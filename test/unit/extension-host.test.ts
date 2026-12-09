@@ -47,7 +47,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { register, registerHooks, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -96,7 +96,7 @@ interface FakeHost {
     disposable: DisposableLike;
   }[];
   /** 所有 `registerWebviewViewProvider` 调用。 */
-  readonly webviewRegistrations: { viewType: string; provider: WebviewViewProviderLike; options: unknown }[];
+  readonly webviewRegistrations: { viewType: string; provider: WebviewViewProviderLike; options: unknown; disposable: DisposableLike }[];
   /**
    * 所有 `window.createWebviewPanel` 调用（编辑器区面板）。
    *
@@ -161,6 +161,7 @@ interface OutputChannelLike extends DisposableLike {
 interface FakeContext {
   subscriptions: DisposableLike[];
   extensionUri: UriLike;
+  extensionPath: string;
   globalStorageUri: UriLike;
   globalState: { get<T>(key: string): T | undefined; update(key: string, value: unknown): Promise<void> };
   secrets: { get(key: string): Promise<string | undefined>; store(key: string, value: string): Promise<void> };
@@ -350,6 +351,7 @@ function createFakeHost(): FakeHost {
     StatusBarAlignment: { Left: 1, Right: 2 },
     TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     ProgressLocation: { Notification: 15 },
+    SymbolKind: { Function: 12, Method: 5, Constructor: 8 },
     TextEditorRevealType: { InCenter: 2 },
     /** 编辑器区面板的打开位置（`hoverAi.openEditorPanel` 用 `ViewColumn.Beside`）。 */
     ViewColumn: { Active: -1, Beside: -2, One: 1 },
@@ -418,8 +420,9 @@ function createFakeHost(): FakeHost {
         provider: WebviewViewProviderLike,
         options: unknown,
       ) {
-        webviewRegistrations.push({ viewType, provider, options });
-        return new Disposable();
+        const disposable = new Disposable();
+        webviewRegistrations.push({ viewType, provider, options, disposable });
+        return disposable;
       },
       /**
        * 编辑器区面板（`hoverAi.openEditorPanel`）。
@@ -517,8 +520,8 @@ function createFakeHost(): FakeHost {
         commands.set(id, handler);
         return new Disposable();
       },
-      async executeCommand(): Promise<undefined> {
-        return undefined;
+      async executeCommand(id: string, ...args: unknown[]): Promise<unknown> {
+        return commands.get(id)?.(...args);
       },
     },
     env: {
@@ -542,6 +545,7 @@ function createFakeHost(): FakeHost {
       const ctx: FakeContext = {
         subscriptions: [],
         extensionUri: Uri.file(REPO_ROOT),
+        extensionPath: REPO_ROOT,
         // 全局存储目录指到系统临时目录：`activate` 会在这里建 `logs/` 并写 JSONL，
         // 写到仓库里会污染工作区（任务约束：除 /tmp 外不许往项目目录外/内乱写）。
         globalStorageUri: Uri.file(join(tmpdir(), 'hover-ai-host-test')),
@@ -631,11 +635,22 @@ const syncHooks = registerHooks({
 /* ------------------------------------------------------------------ */
 
 interface ExtensionModule {
-  activate(context: FakeContext): Promise<void>;
+  activate(context: FakeContext, connectionPath?: string): Promise<void>;
   deactivate(): void;
 }
 
 let extensionPromise: Promise<ExtensionModule> | null = null;
+const isolatedConnectionPaths = new WeakMap<FakeContext, string>();
+const connectionTestDirs: string[] = [];
+function missingConnectionFor(context: FakeContext): string {
+  const existing = isolatedConnectionPaths.get(context);
+  if (existing !== undefined) return existing;
+  const directory = mkdtempSync(join(tmpdir(), 'hover-ai-host-missing-connection-'));
+  connectionTestDirs.push(directory);
+  const path = join(directory, 'config.json');
+  isolatedConnectionPaths.set(context, path);
+  return path;
+}
 
 /**
  * 是否需要重新构建 `dist/extension.js`。
@@ -702,7 +717,11 @@ async function loadExtension(): Promise<ExtensionModule> {
         });
       }
       const requireCjs = createRequire(join(REPO_ROOT, 'package.json'));
-      return requireCjs(DIST_EXTENSION) as ExtensionModule;
+      const actual = requireCjs(DIST_EXTENSION) as ExtensionModule;
+      return {
+        activate: (context: FakeContext, connectionPath?: string) => actual.activate(context, connectionPath ?? missingConnectionFor(context)),
+        deactivate: () => actual.deactivate(),
+      };
     })();
   }
   return extensionPromise;
@@ -836,13 +855,54 @@ function freshHost(): void {
 /* 用例                                                               */
 /*===================================================================*/
 
+/** 挂载真实侧栏控制器，行为测试通过 webview 消息检查实际状态。 */
+function mountSidebar() {
+  const registration = HOST.webviewRegistrations.at(-1);
+  assert.ok(registration);
+  let receive: ((raw: unknown) => void) | undefined;
+  let latest: { pinned?: boolean; codeAnalysis?: { id: number; status: string; subtitle: string; reading?: { summary: string }; message?: string }; needsRefresh?: boolean; symbol?: { name: string }; layers?: Record<string, { text?: string }> } | undefined;
+  const view = {
+    visible: true,
+    show() {},
+    onDidDispose() { return { dispose() {} }; },
+    webview: {
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (uri: UriLike) => uri,
+      onDidReceiveMessage(listener: (raw: unknown) => void) { receive = listener; return { dispose() {} }; },
+      async postMessage(message: { type: string; payload?: typeof latest }) {
+        if (message.type === 'state') latest = message.payload;
+        return true;
+      },
+    },
+  };
+  registration.provider.resolveWebviewView(view, {}, createCancellationToken());
+  receive?.({ type: 'ready' });
+  return { state: () => latest, send: (raw: unknown) => receive?.(raw) };
+}
+
+/** 旧编辑器命令也必须在唯一面板中解释指定位置起的代码片段。 */
+async function explainInSidebar(document: FakeDocument, row = 4, column = 7, command = 'hoverAi.openEditorPanel') {
+  const Position = HOST.api['Position'] as new (row: number, column: number) => unknown;
+  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
+    document, selection: {
+      active: new Position(row, column), isEmpty: false,
+      start: new Position(row, Math.max(0, column - 1)),
+      end: new Position(row, document.lineAt(row).text.indexOf('}', column) >= 0
+        ? document.lineAt(row).text.indexOf('}', column) + 1 : document.lineAt(row).text.length),
+    },
+  };
+  const handler = HOST.commands.get(command);
+  assert.ok(handler);
+  await handler();
+}
+
 test('假宿主能加载 dist/extension.js，并拿到 activate / deactivate 两个导出', async () => {
   const ext = await loadExtension();
   assert.equal(typeof ext.activate, 'function', 'activate 必须是函数');
   assert.equal(typeof ext.deactivate, 'function', 'deactivate 必须是函数');
 });
 
-test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对应文档和项目背景', async (t) => {
+test('同名函数、源码编辑和多根工作区：选区讲解使用实际选中的代码', async (t) => {
   freshHost();
   const folder = mkdtempSync(join(tmpdir(), 'hover-ai-projects-'));
   const ext = await loadExtension();
@@ -897,7 +957,7 @@ test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对�
     const user = messages[1]?.content ?? '';
     const marker = /return (101|202|303|404);/.exec(user)?.[1] ?? 'missing';
     requests.push({ system, user, marker });
-    const answer = { text: `解释标记${marker}`, what: `动作${marker}`, why: '来自当前文件', trap: '检查输入', note: '直接返回', terms: [] };
+    const answer = { summary: `动作${marker}`, steps: [], variables: [] };
     return Response.json({ choices: [{ message: { content: JSON.stringify(answer) }, finish_reason: 'stop' }] });
   });
   await ext.activate(active);
@@ -905,7 +965,7 @@ test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对�
   const panelRegistration = HOST.webviewRegistrations.findLast((entry) => entry.viewType === 'hoverAi-panel');
   assert.ok(panelRegistration);
   let receive: ((raw: unknown) => void) | undefined;
-  let panelState: { needsRefresh?: boolean; layers?: Record<string, { text?: string }> } | undefined;
+  let panelState: { codeAnalysis?: { status: string; reading?: { summary: string } }; needsRefresh?: boolean; layers?: Record<string, { text?: string }> } | undefined;
   const view = {
     visible: true,
     show() {},
@@ -922,75 +982,30 @@ test('同名函数、源码编辑和多根工作区：悬停与侧栏使用对�
   };
   panelRegistration.provider.resolveWebviewView(view, {}, createCancellationToken());
   receive?.({ type: 'ready' });
-  const Position = HOST.api['Position'] as new (row: number, column: number) => unknown;
-  let hoverProvider = HOST.hoverRegistrations.at(-1)?.provider;
-  assert.ok(hoverProvider);
-  const hover = async (doc: FakeDocument, column: number) => {
-    const value = await hoverProvider?.provideHover(doc, new Position(0, column + 1), createCancellationToken());
-    const result = value as { contents: { value: string }[] } | undefined;
-    return result?.contents.map(({ value }) => value).join('\n') ?? '';
+  assert.equal(HOST.hoverRegistrations.length, 0);
+  const panelEntry = async (doc: FakeDocument, column: number) => {
+    await explainInSidebar(doc, 0, column + 1, 'hoverAi.explainDeeper');
+    return panelState?.codeAnalysis?.reading?.summary ?? '';
   };
-  const first = await hover(left, leftSource.indexOf('run'));
-  const second = await hover(left, leftSource.lastIndexOf('run'));
-  const other = await hover(right, rightSource.indexOf('run'));
-  assert.match(first, /解释标记101/);
-  assert.match(second, /解释标记202/);
-  assert.match(other, /解释标记303/);
-  assert.ok(requests.some((req) => req.marker === '101' && !req.system.includes('OpenHarmony')));
-  assert.ok(requests.some((req) => req.marker === '303' && req.system.includes('OpenHarmony')));
-
-  const getLink = (text: string) => {
-    // 默认走极简悬停：卡片里唯一的命令链接是「展开」，身份参数与 `openPanel` 同源
-    // （`renderHoverCompact` 复用 `contentLinks` 挂在 `openPanel` 上的 args）。
-    // 点「展开」在**分级视图已接好**前等价于打开面板，因此这里直接取出它携带的身份，
-    // 交给线下面板命令。
-    const expand = /command:hoverAi\.(?:openEditorPanel|openPanel)\?([^\s)]+)/.exec(text);
-    assert.ok(expand, text);
-    return (JSON.parse(decodeURIComponent(expand[1] ?? '')) as unknown[])[0] as { documentUri: string };
-  };
-  const panelEntry = HOST.commands.get('hoverAi.explainDeeper');
-  assert.ok(panelEntry);
-  const panelRequestOffset = requests.length;
-  await panelEntry(getLink(other));
-  assert.ok(requests.slice(panelRequestOffset).some((req) => req.marker === '303' && req.system.includes('OpenHarmony')));
-  assert.match(panelState?.layers?.L2?.text ?? '', /动作303/);
-  assert.equal(getLink(other).documentUri, right.uri.toString());
-
-  await panelEntry(getLink(first));
-  assert.match(panelState?.layers?.L2?.text ?? '', /动作101/);
+  assert.match(await panelEntry(left, leftSource.indexOf('run')), /动作101/);
+  assert.match(await panelEntry(left, leftSource.lastIndexOf('run')), /动作202/);
+  assert.match(await panelEntry(right, rightSource.indexOf('run')), /动作303/);
+  assert.ok(requests.some((req) => req.marker === '101'));
+  assert.ok(requests.some((req) => req.marker === '303'));
   const newSource = leftSource.replace('101', '404');
   writeFileSync(leftFile, newSource);
   const edited = createDemoDocument(HOST.api, leftFile, newSource);
   edited.version = left.version + 1;
   workspace.textDocuments.splice(0, 1, edited);
+  await panelEntry(left, leftSource.indexOf('run'));
   onDocumentChange?.({ document: edited, contentChanges: [{}] });
-  assert.equal(panelState?.needsRefresh, true);
-  assert.equal(panelState?.layers?.L2?.text, undefined);
-  const beforeStaleLink = requests.filter((req) => req.user.includes('为什么这样写')).length;
-  await panelEntry(getLink(first));
-  assert.equal(panelState?.needsRefresh, true);
-  assert.equal(requests.filter((req) => req.user.includes('为什么这样写')).length, beforeStaleLink);
-  const afterEdit = await hover(edited, newSource.indexOf('run'));
-  assert.match(afterEdit, /解释标记404/);
-  await panelEntry(getLink(afterEdit));
-  assert.notEqual(panelState?.needsRefresh, true);
-  assert.match(panelState?.layers?.L2?.text ?? '', /动作404/);
-  assert.match(await hover(right, rightSource.indexOf('run')), /解释标记303/);
-  await tick(50);
-
-  ext.deactivate();
-  const reloaded = HOST.createContext();
-  reloaded.globalStorageUri = active.globalStorageUri;
-  // 编辑器重开时，版本号可能重置，持久缓存仍按真实内容匹配。
-  edited.version = left.version;
-  await ext.activate(reloaded);
-  await tick();
-  hoverProvider = HOST.hoverRegistrations.at(-1)?.provider;
-  assert.ok(hoverProvider);
-  const beforeCache = requests.length;
-  assert.match(await hover(edited, newSource.indexOf('run')), /解释标记404/);
-  assert.match(await hover(right, rightSource.indexOf('run')), /解释标记303/);
-  assert.equal(requests.length, beforeCache, '两个工作区应各自命中持久缓存');
+  assert.equal(panelState?.codeAnalysis?.status, 'failed');
+  assert.equal(panelState?.codeAnalysis?.reading, undefined);
+  assert.match(await panelEntry(edited, newSource.indexOf('run')), /动作404/);
+  assert.equal(panelState?.codeAnalysis?.status, 'ready');
+  assert.match(await panelEntry(right, rightSource.indexOf('run')), /动作303/);
+  assert.equal(HOST.webviewRegistrations.length, 1);
+  assert.equal(HOST.webviewPanels.length, 0);
 });
 
 test('activate：不抛异常，且在合理时间内 resolve（正文同步段为主）', async (t) => {
@@ -1036,213 +1051,140 @@ test('activate 后：package.json contributes.commands 的每一条命令都被�
   assert.equal(declared.length, registered.length, '两边的命令条数必须一致');
 });
 
-test('配置 AI 连接：用户设置不可写时沿用已保存的 Key，重载后仍用所选连接', async (t) => {
+test('单文件连接：首次生成私有配置，修改 provider、地址、模型和 token 后热生效并跨重载保留', async (t) => {
   freshHost();
-  const gatewayUrl = 'http://gateway.test';
-  const openAiUrl = 'https://api.openai.com';
-  const gatewayKey = 'internal-test-token';
-  const gptKey = 'openai-fixture-key';
-  HOST.config['hoverAi'] = { baseUrl: gatewayUrl, model: 'internal-test-model' };
-  HOST.secrets.set('hoverAi.token', gatewayKey);
-
-  let selection = 0;
-  let quotaAvailable = false;
-  let pastedKey = gptKey;
-  const errors: string[] = [];
-  const window = HOST.api['window'] as {
-    showQuickPick(choices: readonly unknown[]): Promise<unknown>;
-    showInputBox(): Promise<unknown>;
-    showErrorMessage(message: string): Promise<unknown>;
-  };
-  t.mock.method(window, 'showQuickPick', async (choices: readonly unknown[]) => choices[selection]);
-  const input = t.mock.method(window, 'showInputBox', async () => pastedKey);
-  t.mock.method(window, 'showErrorMessage', async (message: string) => { errors.push(message); });
-  const requests: { url: string; key: string | null; body?: Record<string, unknown> }[] = [];
-  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
-    const key = new Headers(init?.headers).get('Authorization');
-    if (typeof init?.body !== 'string') {
-      requests.push({ url: input, key });
-      return Response.json({ data: [{ id: 'gpt-4.1-mini' }] });
-    }
-    const body = JSON.parse(init.body) as Record<string, unknown>;
-    requests.push({ url: input, key, body });
-    if (!quotaAvailable) {
-      return Response.json({ error: { code: 'insufficient_quota', message: gptKey } }, { status: 429 });
-    }
-    const messages = body['messages'] as { content: string }[];
-    const content = messages[0]?.content.startsWith('Return only this JSON object')
-      ? { ok: true }
-      : { text: '记录一行日志', terms: [] };
-    return Response.json({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] });
-  });
-
+  const data = mkdtempSync(join(tmpdir(), 'hover-ai-single-file-host-'));
+  const configPath = join(data, 'config.json');
   const ext = await loadExtension();
-  t.after(() => ext.deactivate());
-  const context = HOST.createContext();
-  const data = mkdtempSync(join(tmpdir(), 'hover-ai-openai-host-'));
-  t.after(() => rmSync(data, { recursive: true, force: true }));
-  context.globalStorageUri = (HOST.api['Uri'] as { file(path: string): UriLike }).file(data);
-  await ext.activate(context);
-  await tick();
-
-  const configure = HOST.commands.get('hoverAi.configureConnection');
-  assert.ok(configure);
-  await configure();
-  assert.match(errors[0] ?? '', /额度不足/);
-  assert.ok(!errors[0]?.includes(gptKey));
-  assert.equal(HOST.config['hoverAi']?.['provider'], undefined);
-  assert.equal(context.globalState.get('hoverAi.connectionProvider'), undefined);
-  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), undefined);
-
-  quotaAvailable = true;
-  // 模拟旧版验证成功、已保存 Key，但写入用户设置时失败。
-  HOST.secrets.set('hoverAi.openaiApiKey', gptKey);
-  pastedKey = '';
-  const inputCount = input.mock.callCount();
-  await configure();
-  assert.equal(input.mock.callCount(), inputCount + 1);
-  assert.equal(context.globalState.get('hoverAi.connectionProvider'), 'openai');
-  assert.equal(HOST.config['hoverAi']?.['provider'], undefined);
-  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), gptKey);
-  await tick();
-
+  let currentContext: FakeContext | undefined;
+  t.after(() => {
+    ext.deactivate();
+    for (const item of currentContext?.subscriptions ?? []) item.dispose();
+    rmSync(data, { recursive: true, force: true });
+  });
+  const gatewayUrl = 'https://initial-gateway.test';
+  const gatewayKey = 'initial-gateway-fixture';
+  const openAiKey = 'file-openai-fixture';
+  HOST.config['hoverAi'] = { baseUrl: gatewayUrl, model: 'initial-model', authMode: 'secretStorage' };
+  HOST.secrets.set('hoverAi.token', gatewayKey);
+  HOST.secrets.set('hoverAi.openaiApiKey', 'wrong-secret-openai');
+  const workspace = HOST.api['workspace'] as { textDocuments: unknown[]; openTextDocument(uri: UriLike): Promise<unknown> };
+  const window = HOST.api['window'] as { showTextDocument(document: FakeDocument, options: unknown): Promise<unknown>; showQuickPick(items: unknown[]): Promise<unknown>; showInputBox(): Promise<unknown> };
+  const opened: string[] = [];
+  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => {
+    assert.equal(uri.fsPath, configPath);
+    return createDemoDocument(HOST.api, uri.fsPath, readFileSync(uri.fsPath, 'utf8'));
+  });
+  t.mock.method(window, 'showTextDocument', async (document: FakeDocument, options: { preview: boolean }) => {
+    opened.push(document.uri.fsPath);
+    assert.equal(options.preview, false);
+    return {};
+  });
+  t.mock.method(window, 'showQuickPick', async () => { throw new Error('连接配置不应再显示 QuickPick'); });
+  t.mock.method(window, 'showInputBox', async () => { throw new Error('连接配置不应再收集单独的令牌'); });
+  const requests: { url: string; token: string | null; body?: Record<string, unknown> }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    requests.push({ url, token: new Headers(init?.headers).get('Authorization'), body });
+    return body === undefined ? Response.json({ data: [] }) : Response.json({ choices: [{ message: { content: JSON.stringify({ summary: '文件连接生效', steps: [], variables: [] }) }, finish_reason: 'stop' }] });
+  });
+  currentContext = HOST.createContext();
+  await ext.activate(currentContext, configPath);
+  await HOST.commands.get('hoverAi.configureConnection')?.();
+  assert.deepEqual(opened, [configPath]);
+  assert.equal(statSync(configPath).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), { provider: 'gateway', baseUrl: gatewayUrl, model: 'initial-model', token: gatewayKey });
+  const next = { provider: 'openai', baseUrl: 'https://api.openai.com', model: 'gpt-file-test', token: openAiKey };
+  const atomicPath = join(data, 'saved.json');
+  writeFileSync(atomicPath, JSON.stringify(next), { mode: 0o600 });
+  renameSync(atomicPath, configPath);
+  for (let i = 0; !requests.some((request) => request.url === 'https://api.openai.com/v1/models') && i < 100; ++i) await tick(20);
+  assert.ok(requests.some((request) => request.url === 'https://api.openai.com/v1/models' && request.token === `Bearer ${openAiKey}`));
+  // Legacy VS Code and globalState choices cannot overwrite a complete file.
+  HOST.config['hoverAi'] = { provider: 'gateway', baseUrl: 'https://wrong-setting.test', model: 'wrong-setting-model', openAiModel: 'wrong-openai-model', authMode: 'env' };
+  await currentContext.globalState.update('hoverAi.connectionProvider', 'gateway');
+  await currentContext.globalState.update('hoverAi.openAiModelSelection', { model: 'wrong-global-model', userSetting: 'wrong-openai-model' });
+  HOST.configListeners.at(-1)?.({ affectsConfiguration: (key: string) => key === 'hoverAi' || key === 'hoverAi.openAiModel' });
   const document = createDemoDocument(HOST.api);
-  (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
-  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(contentProvider);
-  const countBeforeHover = requests.length;
-  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
-  await tick(50);
-  assert.ok(requests.slice(countBeforeHover).some((request) => request.body !== undefined));
-
+  workspace.textDocuments.push(document);
+  mountSidebar();
+  await explainInSidebar(document);
+  const firstChat = requests.findLast((request) => request.body !== undefined);
+  assert.equal(firstChat?.url, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(firstChat?.token, `Bearer ${openAiKey}`);
+  assert.equal(firstChat?.body?.['model'], next.model);
+  assert.equal(typeof firstChat?.body?.['max_completion_tokens'], 'number');
+  assert.ok(!('max_tokens' in (firstChat?.body ?? {})) && !('thinking' in (firstChat?.body ?? {})));
   ext.deactivate();
-  const reloaded = HOST.createContext();
-  reloaded.globalStorageUri = context.globalStorageUri;
-  await ext.activate(reloaded);
-  await tick();
-  assert.equal(requests.at(-1)?.url, `${openAiUrl}/v1/models`);
-
-  selection = 1;
-  const configureAfterReload = HOST.commands.get('hoverAi.configureConnection');
-  assert.ok(configureAfterReload);
-  await configureAfterReload();
-  await tick();
-  assert.equal(reloaded.globalState.get('hoverAi.connectionProvider'), 'gateway');
-  assert.equal(HOST.secrets.get('hoverAi.token'), gatewayKey);
-  assert.equal(HOST.config['hoverAi']?.['model'], 'internal-test-model');
-  assert.equal(requests.at(-1)?.url, `${gatewayUrl}/v1/models`);
-
-  HOST.secrets.delete('hoverAi.openaiApiKey');
-  selection = 0;
-  pastedKey = gptKey;
-  await configureAfterReload();
-  await tick();
-  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), gptKey);
-  assert.equal(reloaded.globalState.get('hoverAi.connectionProvider'), 'openai');
-
-  for (const request of requests) {
-    if (request.url.startsWith(openAiUrl)) {
-      assert.equal(request.key, `Bearer ${gptKey}`);
-      if (request.body !== undefined) {
-        assert.equal(request.body['model'], 'gpt-4.1-mini');
-        assert.equal(typeof request.body['max_completion_tokens'], 'number');
-        assert.ok(!('thinking' in request.body) && !('max_tokens' in request.body));
-      }
-    } else {
-      assert.ok(request.url.startsWith(gatewayUrl));
-      assert.equal(request.key, `Bearer ${gatewayKey}`);
-    }
-  }
+  for (const item of currentContext.subscriptions) item.dispose();
+  currentContext = HOST.createContext();
+  await ext.activate(currentContext, configPath);
+  mountSidebar();
+  await explainInSidebar(document);
+  const reloaded = requests.findLast((request) => request.body !== undefined);
+  assert.equal(reloaded?.url, firstChat?.url);
+  assert.equal(reloaded?.token, firstChat?.token);
+  assert.equal(reloaded?.body?.['model'], next.model);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), next);
+  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), 'wrong-secret-openai');
+  assert.ok(requests.filter((request) => request.url.startsWith(gatewayUrl)).every((request) => request.token === `Bearer ${gatewayKey}`));
+  assert.ok(requests.filter((request) => request.url.startsWith('https://api.openai.com')).every((request) => request.token === `Bearer ${openAiKey}`));
+  assert.ok(!HOST.output.lines.join('\n').includes(openAiKey));
 });
 
-test('选择 OpenAI 模型：从已保存 Key 加载列表，验证后切换，手动设置仍可覆盖', async (t) => {
+test('三个旧配置命令均打开同一文件，模型和令牌修改一起生效，配置删除后不回退到 SecretStorage', async (t) => {
   freshHost();
+  const data = mkdtempSync(join(tmpdir(), 'hover-ai-file-model-host-'));
+  const configPath = join(data, 'config.json');
+  const initial = { provider: 'openai', baseUrl: 'https://api.openai.com', model: 'gpt-before', token: 'before-token-fixture' };
+  writeFileSync(configPath, JSON.stringify(initial), { mode: 0o600 });
   const ext = await loadExtension();
-  t.after(() => ext.deactivate());
   const context = HOST.createContext();
-  const key = 'fixture-openai-key';
-  HOST.secrets.set('hoverAi.openaiApiKey', key);
-  await context.globalState.update('hoverAi.connectionProvider', 'openai');
-  HOST.config['hoverAi'] = { openAiModel: 'gpt-4.1-mini' };
-
-  let selection: string | undefined;
-  const optionsSeen: { label: string; description?: string }[][] = [];
-  const errors: string[] = [];
-  const window = HOST.api['window'] as {
-    showQuickPick(items: readonly unknown[]): Promise<unknown>;
-    showInputBox(): Promise<unknown>;
-    showErrorMessage(message: string): Promise<unknown>;
-  };
-  const inputBox = t.mock.method(window, 'showInputBox', async () => undefined);
-  t.mock.method(window, 'showQuickPick', async (items: { label: string; description?: string }[]) => {
-    optionsSeen.push(items);
-    return items.find((item) => item.label === selection);
+  t.after(() => { ext.deactivate(); for (const item of context.subscriptions) item.dispose(); rmSync(data, { recursive: true, force: true }); });
+  HOST.config['hoverAi'] = { baseUrl: 'https://settings-not-used.test', model: 'settings-not-used' };
+  HOST.secrets.set('hoverAi.token', 'secret-not-used');
+  HOST.secrets.set('hoverAi.openaiApiKey', 'openai-secret-not-used');
+  const workspace = HOST.api['workspace'] as { textDocuments: unknown[]; openTextDocument(uri: UriLike): Promise<unknown> };
+  const window = HOST.api['window'] as { showTextDocument(document: FakeDocument, options: unknown): Promise<unknown>; showQuickPick(items: unknown[]): Promise<unknown>; showInputBox(): Promise<unknown> };
+  const opened: string[] = [];
+  t.mock.method(workspace, 'openTextDocument', async (uri: UriLike) => createDemoDocument(HOST.api, uri.fsPath, readFileSync(uri.fsPath, 'utf8')));
+  t.mock.method(window, 'showTextDocument', async (document: FakeDocument) => { opened.push(document.uri.fsPath); return {}; });
+  t.mock.method(window, 'showQuickPick', async () => { throw new Error('不得从模型列表选择'); });
+  t.mock.method(window, 'showInputBox', async () => { throw new Error('不得单独保存令牌'); });
+  const requests: { url: string; token: string | null; body?: Record<string, unknown> }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    requests.push({ url, token: new Headers(init?.headers).get('Authorization'), body });
+    return body === undefined ? Response.json({ data: [] }) : Response.json({ choices: [{ message: { content: JSON.stringify({ summary: '新模型请求', steps: [], variables: [] }) }, finish_reason: 'stop' }] });
   });
-  t.mock.method(window, 'showErrorMessage', async (message: string) => { errors.push(message); });
-  const testedModels: string[] = [];
-  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
-    assert.ok(input.startsWith('https://api.openai.com/v1/'));
-    assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${key}`);
-    if (input.endsWith('/models')) {
-      return Response.json({ data: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-not-allowed', 'gpt-realtime-test', 'gpt-image-test', 'embedding-test', 'gpt-4.1'].map((id) => ({ id })) });
-    }
-    const body = JSON.parse(String(init?.body)) as { model: string; messages: { content: string }[] };
-    testedModels.push(body.model);
-    if (body.model === 'gpt-not-allowed') {
-      return Response.json({ error: { code: 'model_not_found', message: 'unavailable' } }, { status: 404 });
-    }
-    const content = body.messages.some((message) => message.content.includes('Return only this JSON object'))
-      ? { ok: true } : { text: '新版模型讲解', what: '新版模型讲解', why: '用于验证', terms: [] };
-    return Response.json({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] });
-  });
-
-  await ext.activate(context);
-  await tick();
-  const choose = HOST.commands.get('hoverAi.selectOpenAiModel');
-  assert.ok(choose);
-  await choose();
-  assert.deepEqual(testedModels, [], '取消选择不发起生成请求');
-  const options = optionsSeen[0] ?? [];
-  assert.equal(options[0]?.label, 'gpt-4.1-mini');
-  assert.equal(options[0]?.description, '当前 OpenAI 模型');
-  assert.deepEqual(options.map((item) => item.label).sort(), ['gpt-4.1', 'gpt-4.1-mini', 'gpt-not-allowed']);
-
-  selection = 'gpt-not-allowed';
-  await choose();
-  assert.equal(context.globalState.get('hoverAi.openAiModelSelection'), undefined);
-  assert.match(errors.at(-1) ?? '', /无权调用/);
-
-  selection = 'gpt-4.1';
-  await choose();
-  await tick();
-  assert.deepEqual(context.globalState.get('hoverAi.openAiModelSelection'), {
-    model: 'gpt-4.1', userSetting: 'gpt-4.1-mini',
-  });
-  assert.equal(inputBox.mock.callCount(), 0);
-
+  await ext.activate(context, configPath);
+  for (const name of ['configureConnection', 'selectOpenAiModel', 'setToken']) await HOST.commands.get(`hoverAi.${name}`)?.();
+  assert.deepEqual(opened, [configPath, configPath, configPath]);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), initial);
+  assert.equal(HOST.secrets.get('hoverAi.token'), 'secret-not-used');
+  assert.equal(HOST.secrets.get('hoverAi.openaiApiKey'), 'openai-secret-not-used');
+  const next = { provider: 'gateway', baseUrl: 'https://changed-gateway.test', model: 'changed-model', token: 'changed-token-fixture' };
+  const temporary = join(data, 'next.json');
+  writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 }); renameSync(temporary, configPath);
+  for (let i = 0; !requests.some((request) => request.url.startsWith(next.baseUrl)) && i < 100; ++i) await tick(20);
+  assert.ok(requests.some((request) => request.url === `${next.baseUrl}/v1/models` && request.token === `Bearer ${next.token}`));
   const document = createDemoDocument(HOST.api);
-  const workspace = HOST.api['workspace'] as { textDocuments: unknown[] };
   workspace.textDocuments.push(document);
-  t.after(() => { workspace.textDocuments.length = 0; });
-  const Position = HOST.api['Position'] as new (row: number, column: number) => unknown;
-  const contentProvider = HOST.hoverRegistrations.at(-1)?.provider;
-  assert.ok(contentProvider);
-  const callCount = testedModels.length;
-  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
-  assert.equal(testedModels[callCount], 'gpt-4.1');
-
-  ext.deactivate();
-  await ext.activate(HOST.createContext());
-  await tick();
-  selection = undefined;
-  await HOST.commands.get('hoverAi.selectOpenAiModel')?.();
-  assert.equal(optionsSeen.at(-1)?.[0]?.label, 'gpt-4.1');
-
-  HOST.config['hoverAi']['openAiModel'] = 'gpt-manual';
-  HOST.configListeners.at(-1)?.({ affectsConfiguration: (key: string) => key === 'hoverAi' || key === 'hoverAi.openAiModel' });
-  await tick();
-  assert.equal(context.globalState.get('hoverAi.openAiModelSelection'), undefined);
+  const sidebar = mountSidebar();
+  await explainInSidebar(document);
+  const chat = requests.findLast((request) => request.body !== undefined);
+  assert.equal(chat?.url, `${next.baseUrl}/v1/chat/completions`);
+  assert.equal(chat?.token, `Bearer ${next.token}`);
+  assert.equal(chat?.body?.['model'], next.model);
+  assert.equal(typeof chat?.body?.['max_tokens'], 'number');
+  assert.ok(!('max_completion_tokens' in (chat?.body ?? {})));
+  unlinkSync(configPath);
+  await tick(220);
+  const count = requests.length;
+  await explainInSidebar(document);
+  assert.equal(requests.length, count, '已托管的文件被删除后不能回退到旧设置或 SecretStorage');
+  assert.equal(sidebar.state()?.codeAnalysis?.status, 'failed');
+  assert.equal(HOST.secrets.get('hoverAi.token'), 'secret-not-used');
 });
 
 test('普通选区自动讲解，提交比较的红绿选区只引用当前提交', async (t) => {
@@ -1361,7 +1303,7 @@ test('普通选区自动讲解，提交比较的红绿选区只引用当前提�
   assert.equal(result?.reading?.summary, '解释重试循环');
 
   await history();
-  assert.equal(prompts.length, 2, '普通编辑器选区不会按历史提交解释');
+  assert.equal(prompts.length, 3, '旧历史命令也只解释当前选区');
   const revision = (ref: string, retry: number) => {
     const document = createDemoDocument(HOST.api, location, code(retry));
     document.uri = { ...document.uri, scheme: 'git', query: JSON.stringify({ path: location, ref }), toString: () => `git:${location}?${ref}` };
@@ -1373,15 +1315,15 @@ test('普通选区自动讲解，提交比较的红绿选区只引用当前提�
   window.tabGroups.activeTabGroup.activeTab = { input: undefined, label: `${changedHash.slice(0, 8)} - Allow two extra retries (1 file)` };
   window.activeTextEditor = historicalAfter;
   selectionChanged({ textEditor: historicalAfter, selections: [selection], kind: 2 });
-  for (let i = 0; prompts.length < 3 && i < 100; ++i) await tick(20);
+  for (let i = 0; prompts.length < 4 && i < 100; ++i) await tick(20);
   for (let i = 0; result?.kind !== 'history' || result.status !== 'ready'; ++i) {
     if (i >= 50) break;
     await tick(20);
   }
-  assert.equal(prompts[2]?.kind, 'history');
-  assert.equal(prompts[2]?.historySide, 'after');
-  assert.equal(prompts[2]?.material, selected);
-  const commits = prompts[2]?.commits;
+  assert.equal(prompts[3]?.kind, 'history');
+  assert.equal(prompts[3]?.historySide, 'after');
+  assert.equal(prompts[3]?.material, selected);
+  const commits = prompts[3]?.commits;
   assert.deepEqual(commits?.map((commit) => commit.hash), [changedHash]);
   assert.match(commits?.find((commit) => commit.hash === changedHash)?.message ?? '', /Recover from transient failures/);
   assert.match(commits?.find((commit) => commit.hash === changedHash)?.patch ?? '', /\+  int retry = 3;/);
@@ -1390,10 +1332,10 @@ test('普通选区自动讲解，提交比较的红绿选区只引用当前提�
 
   historyModelUnavailable = true;
   window.activeTextEditor = historicalBefore;
-  selectionChanged({ textEditor: historicalBefore, selections: [selection], kind: 3 });
-  await history();
-  assert.equal(prompts[3]?.historySide, 'before');
-  assert.match(prompts[3]?.commits?.[0]?.patch ?? '', /-  int retry = 1;/);
+  selectionChanged({ textEditor: historicalBefore, selections: [selection], kind: 2 });
+  for (let i = 0; (prompts.length < 5 || result?.status !== 'ready') && i < 100; ++i) await tick(20);
+  assert.equal(prompts[4]?.historySide, 'before');
+  assert.match(prompts[4]?.commits?.[0]?.patch ?? '', /-  int retry = 1;/);
   assert.equal(result?.status, 'ready');
   assert.ok(result?.commits?.some((commit) => commit.hash === changedHash), 'AI 连接失败时仍显示 Git 提交');
 });
@@ -1428,7 +1370,7 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
   };
   t.after(() => { delete workspace.fs.readFile; });
   const window = HOST.api['window'] as { activeTextEditor: unknown; showTextDocument(...args: unknown[]): Promise<unknown> };
-  window.activeTextEditor = { document: target, selection: { active: { line: 0, character: source.indexOf('init') + 1 } } };
+  window.activeTextEditor = { document: target, selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: source.length }, active: { line: 0, character: source.indexOf('init') + 1 } } };
   t.after(() => { window.activeTextEditor = undefined; });
   function rangeAt(line: number, character: number) {
     const range = {
@@ -1443,6 +1385,9 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
   const nameRange = rangeAt(0, 5);
   const commands = HOST.api['commands'] as { executeCommand(id: string, ...args: unknown[]): Promise<unknown> };
   t.mock.method(commands, 'executeCommand', async (id: string, ...args: unknown[]) => {
+    if (id === 'vscode.executeDocumentSymbolProvider') {
+      return [{ name: 'init', kind: 5, children: [], range: { contains: (): boolean => true }, selectionRange: { start: { line: 0, character: source.indexOf('init') } } }];
+    }
     if (id === 'vscode.prepareCallHierarchy') {
       assert.equal(args[0], target.uri);
       const character = (args[1] as { character: number }).character;
@@ -1450,7 +1395,7 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
         return [{ name: 'draw', uri: declaration.uri, selectionRange: nameRange }];
       }
       assert.equal(character, source.indexOf('init'));
-      return [{ uri: target.uri, range: { contains: () => true } }];
+      return [{ uri: target.uri, range: { contains: (): boolean => true } }];
     }
     if (id === 'vscode.provideIncomingCalls') return [
       { from: { name: 'main', uri: other.uri }, fromRanges: [{ start: { line: 341, character: 16 } }] },
@@ -1486,7 +1431,7 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
   assert.ok(registration);
   let receive: ((raw: unknown) => void) | undefined;
   type Result = { kind: string; groups: { sites: { id: string; label: string }[]; definitionId?: string }[] };
-  let panelState: { incomingCalls?: Result; outgoingCalls?: Result } | undefined;
+  let panelState: { codeAnalysis?: { id: number }; incomingCalls?: Result; outgoingCalls?: Result } | undefined;
   registration.provider.resolveWebviewView({
     visible: true,
     show() {},
@@ -1505,19 +1450,20 @@ test('C++ 调用关系区分调用点和真定义，过滤其他 CMake 项目的
   const showRelations = HOST.commands.get('hoverAi.showRelations');
   assert.ok(showRelations);
   await showRelations();
+  for (let i = 0; panelState?.incomingCalls?.kind !== "ready" && i < 50; ++i) await tick(20);
   const sites = panelState?.incomingCalls?.groups.flatMap((group) => group.sites) ?? [];
   assert.deepEqual(sites.map((site) => site.label), ['04/main.cpp:337']);
   const openCount = open.mock.callCount();
-  receive?.({ type: 'jump-to-call', id: 'not-issued-by-host' });
+  receive?.({ type: 'jump-to-call', analysisId: panelState?.codeAnalysis?.id, id: 'not-issued-by-host' });
   assert.equal(open.mock.callCount(), openCount);
-  receive?.({ type: 'jump-to-call', id: sites[0]?.id });
+  receive?.({ type: 'jump-to-call', analysisId: panelState?.codeAnalysis?.id, id: sites[0]?.id });
   await tick();
   const [callee, duplicate] = panelState?.outgoingCalls?.groups ?? [];
   assert.equal(duplicate, undefined, '05 章同名函数不得出现在被调函数列表');
   assert.deepEqual(callee?.sites.map((site) => site.label), ['04/application/application.cpp:1']);
-  receive?.({ type: 'jump-to-call', id: callee?.sites[0]?.id });
+  receive?.({ type: 'jump-to-call', analysisId: panelState?.codeAnalysis?.id, id: callee?.sites[0]?.id });
   await tick();
-  receive?.({ type: 'jump-to-call', id: callee?.definitionId });
+  receive?.({ type: 'jump-to-call', analysisId: panelState?.codeAnalysis?.id, id: callee?.definitionId });
   await tick(100);
   assert.deepEqual(navigation, [
     { file: caller.uri, selection: calledRange },
@@ -1547,7 +1493,7 @@ test('hoverAi.enabled === false：不注册 HoverProvider、不注册 WebviewVie
   assert.ok(commandCount >= 18, 'enabled=false 时命令仍必须全部注册（03 §1.3 第 2 步）');
 });
 
-test('enabled 从 false 改成 true：配置事件触发后补上 HoverProvider 与 WebviewViewProvider 注册', async (t) => {
+test('enabled 从 false 改成 true：只注册唯一讲解面板，保留原生悬停', async (t) => {
   const restoreFetch = installFetchTrap();
   t.after(restoreFetch);
   freshHost();
@@ -1572,119 +1518,39 @@ test('enabled 从 false 改成 true：配置事件触发后补上 HoverProvider 
   const webviewCount = HOST.webviewRegistrations.length;
   ext.deactivate();
 
-  assert.ok(hoverCount >= 2, `补注册后应有两个 HoverProvider（符号块 + 内容块），实际 ${hoverCount}`);
+  assert.equal(hoverCount, 0, "开启后也不注册 AI HoverProvider");
   assert.equal(webviewCount, 1, `补注册后应有一个 WebviewViewProvider，实际 ${webviewCount}`);
   assert.deepEqual(HOST.webviewRegistrations.map((entry) => entry.viewType), ['hoverAi-panel']);
 });
 
-test('HoverProvider 可从真实注册表取到：对 .cpp 文档 provideHover 返回非空 Hover（离线路径，零网络）', async (t) => {
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
+test('激活和停用不会增删语言服务自己的 HoverProvider', async (t) => {
+  t.after(installFetchTrap());
   freshHost();
-
+  const languages = HOST.api['languages'] as { registerHoverProvider(selector: unknown, provider: HoverProviderLike): DisposableLike };
+  const native = { provideHover: () => ({ contents: ['clangd 的原生类型信息'] }) };
+  const disposable = languages.registerHoverProvider([{ language: 'cpp' }], native);
   const ext = await loadExtension();
-  // 这一组断言钉的是**两个 provider 的累加契约**（03 §2.3）：同一位置各自返回、
-  // 共用同一个 range。但极简悬停（`hoverAi.hoverCompact`，默认开）下符号块会主动
-  // 让位（见 `hover.ts` 的 `symbolProvider`），那时只剩内容块，累加语义无从检验。
-  // 所以这里显式关掉极简模式——被钉住的是两种形态共用的注册与 range 契约，
-  // 极简形态本身由 `hover-compact.test.ts` 逐条覆盖。
-  HOST.config['hoverAi'] = { hoverCompact: false };
-  const context = HOST.createContext();
-  await ext.activate(context);
-  // 等探针落定：无令牌时 hasTokenFlag 变 false，悬停走 offline 分支。
-  await tick();
-
-  const document = createDemoDocument(HOST.api);
-  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
-  docBag.push(document);
-
-  const Position = HOST.api['Position'] as new (line: number, character: number) => { line: number; character: number };
-  // 第 5 行（0-based 4）的 log_write
-  const position = new Position(4, 7);
-
-  assert.equal(HOST.hoverRegistrations.length, 2, '启用时应注册两个 HoverProvider（符号块 + 内容块）');
-  const symbolProvider = HOST.hoverRegistrations[0]?.provider;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(symbolProvider, '注册表里必须有符号块 provider');
-  assert.ok(contentProvider, '注册表里必须有内容块 provider');
-
-  // 两个 provider 必须用同一个选择器（03 §2.1），否则块顺序会抖。
-  const selectors = HOST.hoverRegistrations.map((r) => JSON.stringify(r.selector));
-  assert.equal(selectors[0], selectors[1], '符号块与内容块必须用同一选择器');
-  assert.deepEqual(
-    JSON.parse(selectors[0] as string),
-    [{ language: 'cpp' }, { language: 'c' }],
-    '选择器必须来自 hoverAi.enabledLanguages 的默认值（cpp, c）',
-  );
-
-  const token = createCancellationToken();
-  const symbolHover = symbolProvider.provideHover(document, position, token);
-  const contentHover = await contentProvider.provideHover(document, position, token);
-
+  await ext.activate(HOST.createContext());
+  assert.equal(HOST.hoverRegistrations.length, 1);
+  assert.equal(HOST.hoverRegistrations[0]?.provider, native);
   ext.deactivate();
-
-  assert.ok(symbolHover, '符号块 provider 应返回非空 Hover');
-  assert.ok(contentHover, '内容块 provider 应返回非空 Hover（无令牌时是离线提示块）');
-  const hover = contentHover as { contents: { value: string }[]; range?: unknown };
-  assert.ok(Array.isArray(hover.contents), 'Hover.contents 必须是数组');
-  const text = hover.contents.map((c) => c.value).join('\n');
-  assert.ok(text.length > 0, 'Hover 内容不得为空');
-  assert.ok(hover.range !== undefined, 'Hover 必须带 range（两个 provider 共用同一 wordRange）');
-
-  // 证明走的是**离线 / 未配置令牌**分支，而不是「随便返回了一个空壳 Hover」：
-  // 无令牌时 decide() 应落到 offline，文案是 03 §6.1 的那句引导。
-  assert.ok(text.includes('log_write'), `Hover 标题必须含光标处符号名，实际：${text}`);
-  assert.ok(
-    text.includes('尚未配置 AI 连接'),
-    `Hover 必须给出离线引导文案（未走网络但也不是空白），实际：${text}`,
-  );
-
-  // 两个 provider 的 range 必须逐字符相同（03 §2.3），否则微移鼠标会让后到的块被过滤。
-  const symbolRange = (symbolHover as { range?: { start: { line: number; character: number }; end: { line: number; character: number } } }).range;
-  const contentRange = (hover as { range?: { start: { line: number; character: number }; end: { line: number; character: number } } }).range;
-  assert.ok(symbolRange && contentRange, '两个 provider 都必须带 range');
-  assert.deepEqual(contentRange, symbolRange, '符号块与内容块的 range 必须完全相同');
-
-  assert.equal(fetchCalls.length, 0, `离线路径不得访问网络，实际发起了：${fetchCalls.join(', ')}`);
+  assert.notEqual(disposable.disposed, true, '插件停用不能释放语言服务的注册');
+  assert.deepEqual(native.provideHover(), { contents: ['clangd 的原生类型信息'] });
 });
 
-test('极简悬停（默认）：符号块让位，悬停只剩内容块，总计 3 行正文', async (t) => {
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
+test('兼容旧悬停配置：更改 hoverCompact 不创建额外界面或请求', async (t) => {
+  t.after(installFetchTrap());
   freshHost();
-
   const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
+  t.after(() => ext.deactivate());
+  await ext.activate(HOST.createContext());
+  HOST.config['hoverAi'] = { hoverCompact: false };
+  HOST.configListeners[0]?.({ affectsConfiguration: (key: string) => key === 'hoverAi' });
   await tick();
-
-  const document = createDemoDocument(HOST.api);
-  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
-  docBag.push(document);
-
-  const Position = HOST.api['Position'] as new (line: number, character: number) => { line: number; character: number };
-  const position = new Position(4, 7);
-  const token = createCancellationToken();
-
-  const symbolProvider = HOST.hoverRegistrations[0]?.provider;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(symbolProvider);
-  assert.ok(contentProvider);
-
-  // 让位：符号块返回 undefined。VS Code 的累加语义下，它若仍返回三行，
-  // 用户看到的就是「符号块 3 行 + 极简卡 3 行」，标题与位置各重复一遍。
-  // 断言用 `?? null` 兼容「返回 undefined」与「同步返回空值」两种写法。
-  const symbolHover = symbolProvider.provideHover(document, position, token);
-  assert.equal(await symbolHover ?? null, null, '极简模式下符号块必须让位（返回 undefined）');
-
-  const contentHover = await contentProvider.provideHover(document, position, token);
-  const hover = contentHover as { contents: { value: string }[] } | undefined;
-  assert.ok(hover, '内容块仍必须返回');
-  const text = hover.contents.map((entry) => entry.value).join('\n');
-  // 离线块必须自包含（03 §6.1）：让位后它是悬停里唯一的一块，不能是空白。
-  assert.ok(text.includes('log_write'), `离线块必须仍带符号名，实际：${text}`);
-
-  ext.deactivate();
+  assert.equal(HOST.hoverRegistrations.length, 0);
+  assert.equal(HOST.webviewRegistrations.length, 1);
+  assert.equal(HOST.webviewPanels.length, 0);
+  assert.equal(fetchCalls.length, 0);
 });
 
 test('WebviewViewProvider.resolveWebviewView 不抛，ready 后 postMessage 的初始消息结构合法', async (t) => {
@@ -1781,290 +1647,112 @@ test('WebviewViewProvider.resolveWebviewView 不抛，ready 后 postMessage 的�
  * L2/L3 走 `extension.ts` 的 `unsupported` 分支、不碰网络，所以「同时在飞」只对 L0/L1
  * 可观察；但它们的发起同样在同一个循环里，L0/L1 并发成立即证明四层不再互相阻塞。
  */
-test('openPanel：四层并发发起——L1 的网关请求在 L0 结算之前就已发出', async (t) => {
+test('所有旧讲解命令都解释当前选区，一次只发一条选区讲解请求', async (t) => {
   freshHost();
-  // 有令牌才会真的走到网关（无令牌时 `createHoverExplainer` 直接返回空内容，
-  // 两条请求都不会发出，测试会变成空转）。
   HOST.secrets.set('hoverAi.token', 'test-token');
-
-  /** 一条挂起的网关请求；`settle` 之后才返回响应体。 */
-  interface PendingChat {
-    layer: 'L0' | 'L1';
-    /** 到达套接字的时刻（`Date.now()`），只用于日志与失败信息，不做时序比较。 */
-    at: number;
-    settle(payload: unknown): void;
-    resolved: boolean;
-  }
-  const chats: PendingChat[] = [];
-  let probeCalls = 0;
-
-  const okResponse = (body: unknown): unknown => ({
-    ok: true,
-    status: 200,
-    async text(): Promise<string> {
-      return JSON.stringify(body);
-    },
-    async json(): Promise<unknown> {
-      return body;
-    },
+  const prompts: { kind: string; material: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ data: [] });
+    const body = JSON.parse(String(init.body)) as { messages: { content: string }[] };
+    prompts.push(JSON.parse(body.messages[1]?.content ?? '{}'));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ summary: '解释当前选区', steps: [], variables: [] }) }, finish_reason: 'stop' }] });
   });
-
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = ((input: unknown, init?: { body?: unknown }) => {
-    const url = String(input);
-    // 激活时的网关探测（`listModels`）直接放通：本用例只关心面板的聊天请求。
-    if (url.endsWith('/v1/models')) {
-      probeCalls += 1;
-      return Promise.resolve(okResponse({ data: [{ id: 'fake-model' }] }));
-    }
-    if (!url.endsWith('/v1/chat/completions')) {
-      throw new Error(`本用例只允许 /v1/models 与 /v1/chat/completions，实际：${url}`);
-    }
-    const raw = typeof init?.body === 'string' ? init.body : '{}';
-    const maxTokens = (JSON.parse(raw) as { max_tokens?: number }).max_tokens;
-    // 判层只认客户端实际注入的 max_tokens：这样断言的是「真的发了两条不同层的请求」，
-    // 而不是我们自己在桩里贴的标签。
-    const layer = maxTokens === 66 ? 'L0' : maxTokens === 158 ? 'L1' : null;
-    assert.ok(layer !== null, `未知的 max_tokens=${String(maxTokens)}，无法判定层号`);
-    return new Promise<unknown>((resolve) => {
-      chats.push({
-        layer,
-        at: Date.now(),
-        resolved: false,
-        settle(payload: unknown) {
-          if (this.resolved) return;
-          this.resolved = true;
-          resolve(okResponse(payload));
-        },
-      });
-    });
-  }) as typeof fetch;
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-  });
-
   const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
-
-  // 面板先真实 resolve 一次并 ready：这样 `showSymbol` 不必走 `<viewId>.focus`，
-  // 且后续每次 `pushState` 都能被观察到。
-  const registration = HOST.webviewRegistrations[0];
-  assert.ok(registration, '启用时必须注册 WebviewViewProvider');
-  const posted: { type?: string; payload?: unknown }[] = [];
-  let receive: ((raw: unknown) => void) | undefined;
-  const webview = {
-    options: undefined as unknown,
-    html: '',
-    cspSource: 'vscode-resource:',
-    asWebviewUri(uri: UriLike) {
-      return uri;
-    },
-    postMessage(message: { type?: string; payload?: unknown }) {
-      posted.push(message);
-      return Promise.resolve(true);
-    },
-    onDidReceiveMessage(cb: (raw: unknown) => void) {
-      receive = cb;
-      return { dispose(): void {} };
-    },
-  };
-  const view = {
-    webview,
-    visible: true,
-    show(): void {},
-    onDidDispose() {
-      return { dispose(): void {} };
-    },
-  };
-  registration.provider.resolveWebviewView(view, {}, createCancellationToken());
-  receive?.({ type: 'ready' });
-  await tick(0);
-
-  // 光标放在 `log_write` 上，让 `hoverAi.openPanel` 取到符号。
+  t.after(() => ext.deactivate());
+  await ext.activate(HOST.createContext());
+  const sidebar = mountSidebar();
   const document = createDemoDocument(HOST.api);
-  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
-  docBag.push(document);
-  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
-    document,
-    selection: { active: new Position(4, 7) },
-  };
-  await tick();
-
-  const handler = HOST.commands.get('hoverAi.openPanel');
-  assert.ok(handler !== undefined, 'hoverAi.openPanel 必须已注册');
-  // **不 await**：命令体在 `showSymbol` 之后只是「发起」四层，本身不等结果。
-  void handler();
-
-  // 等两条请求到达。给足余量（串行实现下第二条永远不会到，最终由下面的断言报错，
-  // 不会在这里空等：超时后 `chats` 保持 1 条，断言直接失败）。
-  const deadline = Date.now() + 3000;
-  while (chats.length < 2 && Date.now() < deadline) {
-    await tick(20);
+  (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
+  const legacy = ['explainSymbol', 'openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout', 'retryThis', 'explainSelectionHistory'];
+  for (const name of legacy) {
+    const before = prompts.length;
+    await explainInSidebar(document, 4, document.lineAt(4).text.indexOf('log_write') + 1, `hoverAi.${name}`);
+    assert.equal(prompts.length, before + 1, `${name} 只能发起一条讲解请求`);
+    assert.equal(prompts.at(-1)?.kind, 'selection');
+    assert.match(prompts.at(-1)?.material ?? '', /log_write/);
+    assert.equal(sidebar.state()?.codeAnalysis?.reading?.summary, '解释当前选区');
   }
-
-  const layersSeen = chats.map((c) => c.layer);
-  assert.deepEqual(
-    layersSeen.slice(0, 2),
-    ['L0', 'L1'],
-    `四层必须并发发起：在 L0 结算之前 L1 就应发出。实际到达的请求：${JSON.stringify(layersSeen)}`
-  );
-  // 核心断言：两条都还没结算——即「同时在飞」，而不是 L0 完成后才发 L1。
-  assert.deepEqual(
-    chats.slice(0, 2).map((c) => c.resolved),
-    [false, false],
-    'L1 请求必须发生在 L0 结算之前（两者同时在飞）；串行实现下此时只会有一条请求'
-  );
-
-  // 结算两条请求，确认四层最终都落到面板上（并发没有把结果弄丢）。
-  for (const chat of chats) {
-    if (chat.layer === 'L0') {
-      chat.settle({
-        choices: [{ message: { content: JSON.stringify({ text: '记录一行日志并累加计数', terms: [] }) }, finish_reason: 'stop' }],
-        usage: {},
-        model: 'fake-model',
-      });
-    } else {
-      chat.settle({
-        choices: [
-          {
-            message: { content: JSON.stringify({ what: '把消息写到标准输出', why: '让调用者能看到运行痕迹', terms: [] }) },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: {},
-        model: 'fake-model',
-      });
-    }
-  }
-  await tick(100);
-
-  const latest = [...posted].reverse().find((m) => m.type === 'state');
-  assert.ok(latest !== undefined, '结算后必须推送新的 state');
-  const layers = (latest.payload as { layers?: Record<string, { kind?: string; text?: string }> }).layers;
-  assert.ok(layers !== undefined, 'state 必须带 layers');
-  assert.equal(layers['L0']?.kind, 'content', `L0 应拿到内容，实际：${JSON.stringify(layers['L0'])}`);
-  assert.equal(layers['L1']?.kind, 'content', `L1 应拿到内容，实际：${JSON.stringify(layers['L1'])}`);
-  assert.ok(probeCalls >= 1, '前置条件：激活时应探测过一次网关');
-
-  ext.deactivate();
+  assert.equal(HOST.webviewPanels.length, 0);
+  assert.equal(HOST.webviewRegistrations.length, 1);
 });
 
-/**
- * `hoverAi.openEditorPanel`：编辑器区面板真的被创建，且不预请求 L2/L3。
- *
- * 这条必须端到端（跑 `dist/extension.js`）：编辑器面板的创建只发生在命令钩子里，
- * 而「打开时只请求 L0/L1」是 `EditorPanelController.showSymbol` 的取舍，
- * 命令层与控制器各占一半。只测控制器时，命令若把它接到 `explainDeeper` 之类的
- * 路径上去，测试照样绿。
- *
- * 断言方式与上面的 `openPanel` 用例相同：`fetch` 换成记账桩，用 `max_tokens`
- * 区分层。打开后只允许出现 L0（66）与 L1（158）两条请求。
- */
-test('openEditorPanel：创建 ViewColumn.Beside 的编辑器面板，且只请求 L0/L1（不预请求）', async (t) => {
+test('旧编辑器命令没有选区时只提示选择代码，不回到符号分层模式', async (t) => {
   freshHost();
-  HOST.secrets.set('hoverAi.token', 'test-token');
-
-  const layers: ('L0' | 'L1' | 'other')[] = [];
-  const okResponse = (body: unknown): unknown => ({
-    ok: true,
-    status: 200,
-    async text(): Promise<string> {
-      return JSON.stringify(body);
-    },
-    async json(): Promise<unknown> {
-      return body;
-    },
-  });
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = ((input: unknown, init?: { body?: unknown }) => {
-    const url = String(input);
-    if (url.endsWith('/v1/models')) {
-      return Promise.resolve(okResponse({ data: [{ id: 'fake-model' }] }));
-    }
-    if (!url.endsWith('/v1/chat/completions')) throw new Error(`只允许 /v1/models 与 /v1/chat/completions，实际：${url}`);
-    const raw = typeof init?.body === 'string' ? init.body : '{}';
-    const maxTokens = (JSON.parse(raw) as { max_tokens?: number }).max_tokens;
-    layers.push(maxTokens === 66 ? 'L0' : maxTokens === 158 ? 'L1' : 'other');
-    const body = maxTokens === 66
-      ? { text: '记录一行日志并累加计数', terms: [] }
-      : { what: '把消息写到标准输出', why: '让调用者能看到运行痕迹', terms: [] };
-    return Promise.resolve(okResponse({ choices: [{ message: { content: JSON.stringify(body) }, finish_reason: 'stop' }], usage: {}, model: 'fake-model' }));
-  }) as typeof fetch;
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-  });
-
+  t.after(installFetchTrap());
+  const messages: string[] = [];
+  const window = HOST.api['window'] as { activeTextEditor: unknown; showInformationMessage(message: string): Promise<unknown> };
+  t.mock.method(window, 'showInformationMessage', async (message: string) => { messages.push(message); });
   const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
-  await tick();
-
+  t.after(() => ext.deactivate());
+  await ext.activate(HOST.createContext());
+  const sidebar = mountSidebar();
   const document = createDemoDocument(HOST.api);
-  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
-  docBag.push(document);
-  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
-    document,
-    selection: { active: new Position(4, 7) },
-  };
-  await tick();
-
-  const handler = HOST.commands.get('hoverAi.openEditorPanel');
-  assert.ok(handler !== undefined, 'hoverAi.openEditorPanel 必须已注册');
-  await handler();
-  const deadline = Date.now() + 3000;
-  while (layers.length < 2 && Date.now() < deadline) await tick(20);
-  await tick(50);
-
-  assert.equal(HOST.webviewPanels.length, 1, '应创建且只创建一个编辑器区面板');
-  const created = HOST.webviewPanels[0]!;
-  assert.equal(created.viewType, 'hoverAi-panel-editor');
-  assert.deepEqual(created.showOptions, { viewColumn: -2, preserveFocus: true }, '必须开在 ViewColumn.Beside 且不抢焦点');
-  assert.match((created.panel.webview as { html: string }).html, /data-mode="editor"/);
-  assert.deepEqual(
-    layers.slice().sort(),
-    ['L0', 'L1'],
-    `打开编辑器面板只应请求 L0/L1，实际：${JSON.stringify(layers)}`,
-  );
-
-  ext.deactivate();
-  assert.equal(created.panel.disposed, true, '扩展停用必须收掉编辑器区面板（否则留下一块仍能发消息的 webview）');
+  window.activeTextEditor = { document, selection: { isEmpty: true, active: { line: 4, character: 7 } } };
+  for (const name of ['explainSymbol', 'openPanel', 'openEditorPanel', 'explainDeeper', 'showRelations', 'askAbout']) {
+    await HOST.commands.get(`hoverAi.${name}`)?.();
+    assert.match(messages.at(-1) ?? '', /请先选中/);
+  }
+  assert.equal(sidebar.state()?.codeAnalysis, undefined);
+  assert.equal(sidebar.state()?.symbol, null);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(HOST.webviewPanels.length, 0);
 });
 
-test('openEditorPanel：命令再点一次同一符号复用面板，不新建第二个', async (t) => {
+test('固定当前讲解：自动和手动选区切换均不替换，取消固定后直接跟随当前选区', async (t) => {
   freshHost();
-  HOST.secrets.set('hoverAi.token', 'test-token');
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
-
+  HOST.secrets.set('hoverAi.token', 'pin-fixture');
+  type SelectionEvent = { textEditor: unknown; selections: unknown[]; kind: number };
+  let select: ((event: SelectionEvent) => void) | undefined;
+  const window = HOST.api['window'] as { activeTextEditor: unknown; onDidChangeTextEditorSelection?: (cb: (event: SelectionEvent) => void) => DisposableLike; showInformationMessage(message: string): Promise<unknown> };
+  window.onDidChangeTextEditorSelection = (cb) => { select = cb; return { dispose() {} }; };
+  t.after(() => { delete window.onDidChangeTextEditorSelection; });
+  const messages: string[] = [];
+  t.mock.method(window, 'showInformationMessage', async (message: string) => { messages.push(message); });
+  const materials: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ data: [] });
+    const body = JSON.parse(String(init.body)) as { messages: { content: string }[] };
+    const input = JSON.parse(body.messages[1]?.content ?? '{}') as { material: string };
+    materials.push(input.material);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ summary: input.material, steps: [], variables: [] }) }, finish_reason: 'stop' }] });
+  });
   const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
-  await tick();
+  t.after(() => ext.deactivate());
+  await ext.activate(HOST.createContext());
+  const sidebar = mountSidebar();
+  const first = createDemoDocument(HOST.api, '/pin/first.cpp', 'int first() { return 1; }');
+  const second = createDemoDocument(HOST.api, '/pin/second.cpp', 'int second() { return 2; }');
+  await explainInSidebar(first, 0, 5, 'hoverAi.explainSelection');
+  sidebar.send({ type: 'toggle-pin', analysisId: sidebar.state()?.codeAnalysis?.id });
+  assert.equal(sidebar.state()?.pinned, true);
+  const selection = { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: second.lineAt(0).text.length }, isEqual(other: unknown) { return other === this; } };
+  const editor = { document: second, selection };
+  window.activeTextEditor = editor;
+  select?.({ textEditor: editor, selections: [selection], kind: 2 });
+  await HOST.commands.get('hoverAi.explainSelection')?.();
+  await tick(600);
+  assert.equal(materials.length, 1);
+  assert.match(sidebar.state()?.codeAnalysis?.reading?.summary ?? '', /first/);
+  assert.match(messages.at(-1) ?? '', /取消固定/);
+  sidebar.send({ type: 'toggle-pin', analysisId: sidebar.state()?.codeAnalysis?.id });
+  for (let i = 0; materials.length < 2 && i < 50; ++i) await tick(20);
+  for (let i = 0; sidebar.state()?.codeAnalysis?.status !== 'ready' && i < 50; ++i) await tick(20);
+  assert.equal(materials.length, 2);
+  assert.match(sidebar.state()?.codeAnalysis?.reading?.summary ?? '', /second/);
+});
 
-  const document = createDemoDocument(HOST.api);
-  const docBag = (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments;
-  docBag.push(document);
-  const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  (HOST.api['window'] as Record<string, unknown>)['activeTextEditor'] = {
-    document,
-    selection: { active: new Position(4, 7) },
-  };
-  await tick();
-
-  const handler = HOST.commands.get('hoverAi.openEditorPanel');
-  assert.ok(handler !== undefined);
-  await handler();
-  await handler();
-  await tick(50);
-
-  assert.equal(HOST.webviewPanels.length, 1, '同一符号连续点两次只能有一个编辑器面板');
-  const created = HOST.webviewPanels[0]!;
-  assert.ok(created.panel.revealCalls.length >= 1, '复用时应 reveal 已有面板');
-
-  ext.deactivate();
+test('解释选区没有令牌时在同一面板显示可理解的失败提示', async (t) => {
+  freshHost();
+  t.after(installFetchTrap());
+  const ext = await loadExtension();
+  t.after(() => ext.deactivate());
+  await ext.activate(HOST.createContext());
+  const sidebar = mountSidebar();
+  await explainInSidebar(createDemoDocument(HOST.api));
+  assert.equal(sidebar.state()?.codeAnalysis?.status, 'failed');
+  assert.match(sidebar.state()?.codeAnalysis?.message ?? '', /配置 AI 连接/);
+  assert.equal(HOST.webviewPanels.length, 0);
+  assert.equal(fetchCalls.length, 0);
 });
 
 test('deactivate：同步完成（不返回 thenable），且 context.subscriptions 的 Disposable 全部可 dispose 并置为已释放', async (t) => {
@@ -2121,8 +1809,9 @@ test('deactivate 之后可以再次 activate（宿主 Reload Window 不保证新
   const secondCommands = HOST.commands.size;
   ext.deactivate();
 
-  assert.ok(firstHover >= 2, `第一次激活应注册 hover provider，实际 ${firstHover}`);
-  assert.ok(secondHover >= 2, `第二次激活应重新注册 hover provider，实际 ${secondHover}`);
+  assert.equal(firstHover, 0, "第一次激活不注册 AI hover");
+  assert.equal(secondHover, 0, "再次激活也不注册 AI hover");
+  assert.equal(HOST.webviewRegistrations.length, 1);
   assert.ok(secondCommands >= 18, `第二次激活应重新注册全部命令，实际 ${secondCommands}`);
 });
 
@@ -2142,157 +1831,68 @@ test('deactivate 之后可以再次 activate（宿主 Reload Window 不保证新
  *      释放，所以只看 deactivate 后变绿，无法区分是哪条路修好的）；
  *   3. 之后再调 `deactivate()` 不抛错（同一对象被第二条路重复 dispose，必须幂等）。
  */
-test('hover 注册的 Disposable 进入 subscriptions，停用后被释放（缺口已修）', async (t) => {
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
+test('唯一面板注册进入 subscriptions，宿主释放后已撤销注册', async (t) => {
+  t.after(installFetchTrap());
   freshHost();
-
   const ext = await loadExtension();
   const context = HOST.createContext();
   await ext.activate(context);
-  assert.equal(HOST.hoverRegistrations.length, 2, '启用时应注册两个 HoverProvider');
-
-  // 每个 provider 的注册都是通过 `vscode.languages.registerHoverProvider` 拿到一个
-  // Disposable；`registerHover` 把它们与内容块合成一个 Disposable 后 push 进 subscriptions。
-  const hoverDisposables = HOST.hoverRegistrations.map((r) => r.disposable);
-  assert.deepEqual(
-    hoverDisposables.filter((d) => d.disposed === true),
-    [],
-    '前置条件：刚激活时 hover 注册不得已被释放',
-  );
-
-  // 只模拟宿主：停用时逐项 dispose subscriptions，**不调用 ext.deactivate()**。
-  assert.doesNotThrow(() => {
-    for (const item of context.subscriptions) item.dispose();
-  }, '宿主逐项 dispose subscriptions 不得抛错');
-
-  assert.deepEqual(
-    hoverDisposables.filter((d) => d.disposed !== true),
-    [],
-    'hover 注册必须随 subscriptions 一起释放（缺口已修：此前它不在 subscriptions 里，会泄漏）',
-  );
-
-  // 第二条路（deactivate 的显式兜底）对已释放的同一对象再 dispose：必须幂等。
-  assert.doesNotThrow(() => ext.deactivate(), 'deactivate 对已释放的 hover 注册重复 dispose 必须幂等');
-});
-
-/**
- * **不依赖宿主清理 subscriptions**，`deactivate()` 单独也要释放 hover 注册。
- *
- * 为什么单独立一条：C-7 要求「撤销后悬停行为与未安装一致」在停用路径上成立。
- * `deactivate()` 执行 `state = null` 后句柄就丢了，所以释放必须在置 null 之前；
- * 本用例锁住这个顺序——若有人把 dispose 挪到 `state = null` 之后（或删掉），
- * 它立刻变红。做法：调用 deactivate 后**不清 subscriptions**，直接核对释放状态。
- */
-test('deactivate 自身同步释放 hover 注册（不依赖宿主清理 subscriptions）', async (t) => {
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
-  freshHost();
-
-  const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
-  assert.equal(HOST.hoverRegistrations.length, 2, '启用时应注册两个 HoverProvider');
-
-  const hoverDisposables = HOST.hoverRegistrations.map((r) => r.disposable);
-  ext.deactivate();
-
-  assert.deepEqual(
-    hoverDisposables.filter((d) => d.disposed !== true),
-    [],
-    'deactivate 返回后 hover 注册必须已释放（同步、且发生在 state = null 之前）',
-  );
-  // 宿主随后照常清理 subscriptions：已释放对象再 dispose 必须幂等。
-  assert.doesNotThrow(() => {
-    for (const item of context.subscriptions) item.dispose();
-  }, 'deactivate 已释放过的 hover 注册，宿主再 dispose 不得抛错');
-  ext.deactivate();
-});
-
-/**
- * 配置变更补注册后，push 进 subscriptions 的是**新**的 Disposable，不是已 dispose 的旧对象。
- *
- * 这是修复里最容易写错的一点：补注册路径先说 `hoverRegistration?.dispose()` 再置 null，
- * 再调 `registerHover`，所以它必然新建一份。若 `registerHover` 幂等早退时返回的是
- * 旧对象（或调用点误把旧的 push 进去），上一次的 hover 注册就会永远不被释放。
- *
- * 做法：订阅列表里必须存在一个「尚未释放、且 dispose 后能释放第 2 组注册」的 Disposable。
- * 直接核对：按 registerHoverProvider 的时机分组——补注册前的两条（旧）与补注册后的两条（新）。
- * `hoverAi.enabled` 从 false 起，activate 时没有 hover 注册，第一次补注册是「从无到有」，
- * 所以这里改用「开 → 关 → 开」：关的那次旧注册被 dispose 且不再需要释放；开的那次新注册
- * 必须进 subscriptions 且仍存活。
- */
-test('配置变更补注册：新注册的 Disposable 进入 subscriptions，且不是已 dispose 的旧对象', async (t) => {
-  const restoreFetch = installFetchTrap();
-  t.after(restoreFetch);
-  freshHost();
-  HOST.config['hoverAi'] = { enabled: false };
-
-  const ext = await loadExtension();
-  const context = HOST.createContext();
-  await ext.activate(context);
-  assert.equal(HOST.hoverRegistrations.length, 0, '前置条件：enabled=false 时没有 hover 注册');
-
-  const listener = HOST.configListeners[0];
-  assert.ok(listener, '配置监听器必须存在');
-
-  // 开：补注册一组（第 1 组）。
-  HOST.config['hoverAi'] = { enabled: true };
-  listener({ affectsConfiguration: (section: string) => section === 'hoverAi' });
-  await tick();
-  assert.equal(HOST.hoverRegistrations.length, 2, '开启后应注册一组两个 HoverProvider');
-  const firstGroup = HOST.hoverRegistrations.slice(0, 2).map((r) => r.disposable);
-
-  // 关：撤销第 1 组。
-  HOST.config['hoverAi'] = { enabled: false };
-  listener({ affectsConfiguration: (section: string) => section === 'hoverAi' });
-  await tick();
-  assert.deepEqual(
-    firstGroup.filter((d) => d.disposed !== true),
-    [],
-    '关闭开关后第 1 组注册必须被撤销',
-  );
-
-  // 再开：重建一组（第 2 组）。
-  HOST.config['hoverAi'] = { enabled: true };
-  listener({ affectsConfiguration: (section: string) => section === 'hoverAi' });
-  await tick();
-  assert.equal(HOST.hoverRegistrations.length, 4, '再次开启后应重建一组两个 HoverProvider');
-  const secondGroup = HOST.hoverRegistrations.slice(2).map((r) => r.disposable);
-  assert.deepEqual(
-    secondGroup.filter((d) => d.disposed === true),
-    [],
-    '前置条件：第 2 组注册刚建、不得已释放',
-  );
-
-  // 关键：只靠宿主清理 subscriptions（不再触发任何配置事件），第 2 组也必须被释放。
+  const registration = HOST.webviewRegistrations[0];
+  assert.ok(registration);
+  assert.notEqual(registration.disposable.disposed, true);
+  assert.ok(context.subscriptions.includes(registration.disposable));
   for (const item of context.subscriptions) item.dispose();
-  assert.deepEqual(
-    secondGroup.filter((d) => d.disposed !== true),
-    [],
-    '补注册产生的新 Disposable 必须进了 subscriptions；否则第 2 组会泄漏（push 了旧的已 dispose 对象时正是如此）',
-  );
+  assert.equal(registration.disposable.disposed, true);
+  assert.equal(HOST.hoverRegistrations.length, 0);
+  assert.doesNotThrow(() => ext.deactivate());
+});
+
+test('deactivate 先停止面板控制器，迟到 webview 消息不再发起请求', async (t) => {
+  freshHost();
+  t.after(installFetchTrap());
+  const ext = await loadExtension();
+  const context = HOST.createContext();
+  await ext.activate(context);
+  const sidebar = mountSidebar();
+  const document = createDemoDocument(HOST.api);
+  (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
+  await explainInSidebar(document);
+  const before = fetchCalls.length;
+  ext.deactivate();
+  sidebar.send({ type: 'ask', question: '还能继续吗？' });
+  sidebar.send({ type: 'retry', layer: 'L1' });
+  await tick();
+  assert.equal(fetchCalls.length, before);
+  assert.doesNotThrow(() => { for (const item of context.subscriptions) item.dispose(); });
+});
+
+test('面板开关重新开启：旧注册已释放，新注册进入 subscriptions，无 AI hover', async (t) => {
+  freshHost();
+  t.after(installFetchTrap());
+  const ext = await loadExtension();
+  const context = HOST.createContext();
+  await ext.activate(context);
+  const first = HOST.webviewRegistrations[0];
+  assert.ok(first);
+  const listener = HOST.configListeners[0];
+  assert.ok(listener);
+  HOST.config['hoverAi'] = { enabled: false };
+  listener({ affectsConfiguration: (section: string) => section === 'hoverAi' });
+  assert.equal(first.disposable.disposed, true);
+  HOST.config['hoverAi'] = { enabled: true };
+  listener({ affectsConfiguration: (section: string) => section === 'hoverAi' });
+  const second = HOST.webviewRegistrations[1];
+  assert.ok(second);
+  assert.notEqual(second.disposable, first.disposable);
+  assert.ok(context.subscriptions.includes(second.disposable));
+  assert.notEqual(second.disposable.disposed, true);
+  assert.equal(HOST.hoverRegistrations.length, 0);
+  for (const item of context.subscriptions) item.dispose();
+  assert.equal(second.disposable.disposed, true);
   ext.deactivate();
 });
 
-/* ================================================================== */
-/* authMode 三通道端到端（`03` §6.1）                                  */
-/* ================================================================== */
-
-/**
- * `hoverAi.authMode = configFile` 时，令牌必须来自 `~/.config/hover-ai/config.json`，
- * 且**探测与 hover 走同一条路**。
- *
- * 为什么必须端到端：单测只能证明 `core/token-source.ts` 的分派正确；「扩展入口有没有
- * 真的把两处调用收敛到那个读取器」只有跑产物才能证明。这里断言两件事：
- *   1. 激活时的网关探测带的是配置文件里的令牌（不是 SecretStorage：它是空的）；
- *   2. hover 发起的 L0 请求也带同一个令牌——若 hover 仍直读 SecretStorage，它拿不到
- *      令牌，`decide()` 会落到 offline、**一个请求都不会发**，本用例因此变红。
- *
- * `home` 用临时目录：配置文件路径由 `os.homedir()` 派生，测试里改 `HOME`
- * （Linux 上 homedir 读它）即可把默认路径指到临时文件，不碰真实用户配置。
- */
-test('authMode=configFile：探测与 hover 都使用配置文件里的令牌（不看 SecretStorage）', async (t) => {
+test('authMode=configFile：探测与面板 都使用配置文件里的令牌（不看 SecretStorage）', async (t) => {
   freshHost();
   const home = mkdtempSync(join(tmpdir(), 'hover-ai-home-'));
   const savedHome = process.env['HOME'];
@@ -2359,14 +1959,13 @@ test('authMode=configFile：探测与 hover 都使用配置文件里的令牌（
   const document = createDemoDocument(HOST.api);
   (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
   const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(contentProvider, '启用时应注册内容块 provider');
-  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
+  mountSidebar();
+  await explainInSidebar(document);
   await tick(50);
 
   const chat = seen.find((s) => s.url.endsWith('/v1/chat/completions'));
-  assert.ok(chat !== undefined, `hover 必须发起请求（同源的读取器拿得到令牌），实际：${JSON.stringify(seen)}`);
-  assert.equal(chat.authorization, `Bearer ${FILE_TOKEN_E2E}`, 'hover 请求必须带同一个令牌来源');
+  assert.ok(chat !== undefined, `面板必须发起请求（同源的读取器拿得到令牌），实际：${JSON.stringify(seen)}`);
+  assert.equal(chat.authorization, `Bearer ${FILE_TOKEN_E2E}`, '面板请求必须带同一个令牌来源');
 
   ext.deactivate();
 });
@@ -2403,9 +2002,8 @@ test('authMode 默认 secretStorage：有配置文件、SecretStorage 为空时�
   const document = createDemoDocument(HOST.api);
   (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
   const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(contentProvider, '启用时应注册内容块 provider');
-  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
+  mountSidebar();
+  await explainInSidebar(document);
   await tick(50);
 
   ext.deactivate();
@@ -2419,7 +2017,7 @@ test('authMode 默认 secretStorage：有配置文件、SecretStorage 为空时�
  * 这条专门打「把 authMode 在 activate 时闭包成常量」的错法：那种实现下配置事件
  * 改了快照，但读取器仍看旧值，本用例的第二次 hover 会继续用 SecretStorage 的令牌。
  */
-test('authMode 运行中从 secretStorage 切到 configFile：下一次 hover 使用配置文件令牌', async (t) => {
+test('authMode 运行中从 secretStorage 切到 configFile：下一次面板请求 使用配置文件令牌', async (t) => {
   freshHost();
   const home = mkdtempSync(join(tmpdir(), 'hover-ai-home-'));
   const savedHome = process.env['HOME'];
@@ -2480,8 +2078,7 @@ test('authMode 运行中从 secretStorage 切到 configFile：下一次 hover �
   const document = createDemoDocument(HOST.api);
   (HOST.api['workspace'] as { textDocuments: unknown[] }).textDocuments.push(document);
   const Position = HOST.api['Position'] as new (line: number, character: number) => unknown;
-  const contentProvider = HOST.hoverRegistrations[1]?.provider;
-  assert.ok(contentProvider, '启用时应注册内容块 provider');
+  mountSidebar();
 
   /** 等到至少一条请求到达（最多 1.5s），返回本窗口内的全部 Authorization。 */
   const waitForRequests = async (): Promise<(string | undefined)[]> => {
@@ -2491,9 +2088,9 @@ test('authMode 运行中从 secretStorage 切到 configFile：下一次 hover �
   };
 
   // 第一次 hover：authMode=secretStorage（默认），必须用 SecretStorage 的令牌。
-  await contentProvider.provideHover(document, new Position(4, 7), createCancellationToken());
+  await explainInSidebar(document);
   const before = await waitForRequests();
-  assert.ok(before.length >= 1, '第一次 hover 必须发起请求（SecretStorage 里有令牌）');
+  assert.ok(before.length >= 1, '第一次 面板必须发起请求（SecretStorage 里有令牌）');
   assert.deepEqual(
     before.filter((a) => a !== `Bearer ${SECRET_TOKEN_E2E}`),
     [],
@@ -2511,13 +2108,13 @@ test('authMode 运行中从 secretStorage 切到 configFile：下一次 hover �
   // 第二次 hover：必须换成配置文件里的令牌（同一份快照被替换，读取器现读现用）。
   // 换一个符号（`g_counter`，第 3 行）避开进程内镜像缓存——同一符号第二次悬停会命中
   // `memoryKeyOf`（relPath#word）缓存而不发请求，那样就测不到令牌来源了。
-  await contentProvider.provideHover(document, new Position(2, 11), createCancellationToken());
+  await explainInSidebar(document, 2, 11);
   const after = await waitForRequests();
-  assert.ok(after.length >= 1, '切换后 hover 必须发起请求（配置文件和 SecretStorage 都有令牌，不发即为回归）');
+  assert.ok(after.length >= 1, '切换后 面板必须发起请求（配置文件和 SecretStorage 都有令牌，不发即为回归）');
   assert.deepEqual(
     after.filter((a) => a !== `Bearer ${FILE_TOKEN_E2E}`),
     [],
-    `切换 authMode 后，下一次 hover 必须全部使用配置文件令牌（闭包捕获旧值时会仍是 SecretStorage 的令牌），实际：${JSON.stringify(after)}`,
+    `切换 authMode 后，下一次面板请求 必须全部使用配置文件令牌（闭包捕获旧值时会仍是 SecretStorage 的令牌），实际：${JSON.stringify(after)}`,
   );
 
   ext.deactivate();
@@ -2649,4 +2246,5 @@ test('globalStorageUri 是 vscode-userdata（本地桌面窗口）：问项目�
 /* 钩子只在进程内注册一次；测试结束注销，避免影响同进程后续加载。 */
 test.after(() => {
   syncHooks.deregister();
+  for (const directory of connectionTestDirs) rmSync(directory, { recursive: true, force: true });
 });

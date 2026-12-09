@@ -20,7 +20,9 @@
 import * as vscode from 'vscode';
 
 import { presetsForSymbol } from '../core/prompt/presets.ts';
+import type { CallUsageInput } from '../core/call-usage.ts';
 import type { CodeAnalysisInput, CodeAnalysisResult } from '../core/code-analysis.ts';
+import type { SelectionNoteAnchor, SelectionNoteSnapshot, SelectionNotesStore } from '../core/selection-notes.ts';
 import type { CallLocation, CallQuerySource, CallRelationships } from './call-hierarchy.ts';
 import { toReadingGraph } from '../core/project/graph.ts';
 import type { GraphCallSite } from '../core/project/graph.ts';
@@ -51,6 +53,7 @@ import {
   type PanelOutboundMessage,
   type PanelState,
   type PanelSymbol,
+  type ProposalItem,
 } from '../core/panel-model.ts';
 
 /**
@@ -98,10 +101,13 @@ const DEFAULT_PANEL_TIMEOUT_MS = 8000;
 const CODE_ANALYSIS_TIMEOUT_MS = 20_000;
 
 interface CodeAnalysisActions {
+  findDefinition?(): Promise<void>;
   navigate?(line: number): Promise<void>;
   retry?(): Promise<void>;
   canShowCalls?(): boolean;
   findCalls?(signal: AbortSignal): Promise<CallRelationships>;
+  getCallUsages?(calls: CallRelationships, signal: AbortSignal): Promise<readonly CallUsageInput[]>;
+  explainCallUsages?(usages: readonly CallUsageInput[], signal: AbortSignal): Promise<Record<string, string>>;
   ask?(explanation: CodeAnalysisResult, question: string, history: readonly ChatTurn[], signal: AbortSignal): Promise<string>;
 }
 
@@ -158,6 +164,32 @@ interface InFlight {
 const LAYER_TITLE: Readonly<Record<PanelLayer, string>> = SECTION_TITLE;
 
 export interface PanelDeps {
+  notesChanged?: () => void | Promise<void>;
+  onUnpin?: () => void | Promise<void>;
+  configureConnection?: () => Promise<void>;
+  notes?: Pick<SelectionNotesStore, 'list' | 'save' | 'remove'> & Partial<Pick<SelectionNotesStore, 'syncDocument' | 'trackedDocuments'>>;
+  findDefinition?: () => Promise<void>;
+  /**
+   * 面板常驻输入框的「查找定义」：按**用户手输的查询**跳转，不依赖编辑器选区。
+   *
+   * 为什么不复用 `findDefinition`：那条走 `hoverAi.gotoFuzzy`，查询取自活动编辑器
+   * 的选区/光标词——面板没选中任何代码时它只会提示「请先选中一个符号」。
+   * 这里把查询原样交给扩展层（`gotoDefinitionForQuery`），由它收集候选并 QuickPick。
+   *
+   * 可选：不传时 webview 仍显示常驻输入框（骨架是固定的），但点击只会有
+   * 「当前面板未接入按名字查找定义」的提示——不给旧调用方新增崩溃面。
+   */
+  findDefinitionInPanel?: (query: string) => Promise<void>;
+  /**
+   * 相关跳转输入框的「边输入边搜」：把查询交给扩展层搜一次，候选经
+   * `find-proposals` 出站消息推回面板。
+   *
+   * 返回的句柄用于取消（用户继续输入时 abort 上一次搜索，`runLiveSearch` 据此
+   * SIGTERM 子进程）。可选：不传时面板的输入框只保留「按一次查一次」的旧行为。
+   */
+  findProposals?: (query: string) => { abort(): void };
+  /** 点了候选列表里的一条：打开该文件并定位。可选，不传时提示未接入。 */
+  openProposal?: (path: string, line: number) => Promise<void>;
   /** 深层解释 / 相关调用 / 追问的请求入口（由 extension.ts 注入，内部走 explain / followup） */
   requestLayer: (symbol: PanelSymbol, layer: PanelLayer, signal: AbortSignal) => Promise<LayerState>;
   requestFollowup: (
@@ -239,6 +271,8 @@ function makeNonce(): string {
  * 两个视图共用一份状态和请求。每个 webview 独立握手，准备好后收到当前状态。
  */
 export class PanelController {
+  private noteSnapshot: SelectionNoteSnapshot | undefined;
+  private notesGeneration = 0;
   /** 供 `contributes.views` 的 `hoverAi-panel` 用；`registerWebviewViewProvider` 需要它。 */
   readonly viewType: typeof PANEL_VIEW_TYPE = PANEL_VIEW_TYPE;
 
@@ -273,7 +307,10 @@ export class PanelController {
   private codeAnalysisSourceUris: readonly string[] = [];
   private codeAnalysisActions: CodeAnalysisActions = {};
   private callRequest?: CallRequest;
+  private callUsageRequest?: AbortController;
   private callNavigation?: AbortController;
+  /** 在跑的「边输入边搜」。新搜索开始前必须 abort，否则会同时挂多个 ripgrep。 */
+  private proposalSearch?: { abort(): void };
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
   private readonly views = new Map<PanelViewType, AttachedPanelView>();
@@ -482,8 +519,12 @@ export class PanelController {
     // 继续跑完，也不要因为侧栏被收起而把编辑器区的内容截断成「已停止解释」。
     if (this.editor !== null) return;
     if ([...this.views.values()].some(({ view }) => view.visible !== false)) return;
-    if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。');
+    if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。', true);
     this.stopCodeAnalysisFollowup();
+    this.cancelCallUsages(true);
+    // 候选搜索是子进程：面板全部收起后没人会看结果，留着它只会跑到预算上限。
+    this.proposalSearch?.abort();
+    this.proposalSearch = undefined;
   }
 
   /* ---------------------------------------------------------------- */
@@ -512,7 +553,7 @@ export class PanelController {
       focusInput?: boolean;
     }
   ): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.isPinned()) return;
     this.resetCodeAnalysis();
     this.enterSymbol(symbol, opts.presets);
     this.deps.log('panel.showSymbol', {
@@ -607,10 +648,10 @@ export class PanelController {
   async showCodeAnalysis(
     input: Pick<CodeAnalysisInput, 'kind' | 'subtitle'> & { sourceLine?: number },
     sourceUris: readonly string[],
-    explain: (signal: AbortSignal) => Promise<CodeAnalysisResult>,
-    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions; selection?: string } = {},
+    explain: (signal: AbortSignal, progress: (update: { canShowCalls?: boolean }) => void) => Promise<CodeAnalysisResult>,
+    options: { preserveFocus?: boolean; actions?: CodeAnalysisActions; selection?: string; noteAnchor?: SelectionNoteAnchor; noteSnapshot?: SelectionNoteSnapshot } = {},
   ): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.isPinned()) return;
     this.resetCodeAnalysis();
     this.resetCalls();
     this.abortSymbolRequests(this.state.symbol?.symbolId ?? null);
@@ -622,13 +663,26 @@ export class PanelController {
     this.codeAnalysisActions = options.actions ?? {};
     const header = { ...input, id: ++this.nextCodeAnalysisId };
     this.state = { ...this.state, codeAnalysis: { ...header, status: 'loading' } };
+    this.noteSnapshot = options.noteSnapshot;
+    if (options.noteAnchor !== undefined && this.deps.notes !== undefined) {
+      void this.loadSelectionNotes(options.noteAnchor, options.noteSnapshot);
+    }
     const preserveFocus = options.preserveFocus ?? false;
     if (!this.views.has(PANEL_VIEW_TYPE)) await this.focusView(preserveFocus);
     if (this.codeAnalysisRequest !== controller) return;
     this.reveal(preserveFocus);
     this.pushState();
     try {
-      const result = await this.withTimeout(explain(controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      const result = await this.withTimeout(explain(controller.signal, (update) => {
+        const review = this.state.codeAnalysis;
+        if (this.codeAnalysisRequest !== controller || controller.signal.aborted || review?.id !== header.id) return;
+        if (typeof update.canShowCalls !== 'boolean') return;
+        this.state = { ...this.state, codeAnalysis: { ...review, canShowCalls: update.canShowCalls } };
+        this.pushState();
+        if (update.canShowCalls && this.state.incomingCalls === undefined) {
+          void this.loadCalls();
+        }
+      }), controller, CODE_ANALYSIS_TIMEOUT_MS);
       if (this.codeAnalysisRequest === controller) {
         const canAsk = options.actions?.ask !== undefined && (result.reading || result.sections || result.commits?.length);
         this.state = { ...this.state, codeAnalysis: {
@@ -649,6 +703,59 @@ export class PanelController {
     }
   }
 
+  isPinned(): boolean {
+    return this.state.pinned;
+  }
+
+  async refreshNotesForDocument(uri: string): Promise<void> {
+    const notes = this.state.notes;
+    if (notes?.anchor.uri === uri) await this.loadSelectionNotes(notes.anchor);
+  }
+
+  private async loadSelectionNotes(anchor: SelectionNoteAnchor, snapshot?: SelectionNoteSnapshot): Promise<void> {
+    const store = this.deps.notes;
+    if (store === undefined) return;
+    const generation = this.notesGeneration;
+    this.state = { ...this.state, notes: { anchor, items: [], status: 'loading' } };
+    this.pushState();
+    try {
+      if (snapshot !== undefined) await store.syncDocument?.(snapshot);
+      const items = await store.list(anchor);
+      if (this.disposed || generation !== this.notesGeneration) return;
+      this.state = { ...this.state, notes: { anchor, items, status: 'ready' } };
+    } catch (error) {
+      if (this.disposed || generation !== this.notesGeneration) return;
+      this.state = { ...this.state, notes: { anchor, items: [], status: 'error', error: '读取笔记失败：' + errorText(error) } };
+    }
+    this.pushState();
+  }
+
+  private async changeSelectionNote(message: Extract<PanelInboundMessage, { type: 'save-note' | 'delete-note' }>): Promise<void> {
+    const notes = this.state.notes;
+    const store = this.deps.notes;
+    if (notes === undefined || store === undefined || notes.status === 'loading' || notes.status === 'saving'
+      || message.anchorKey !== JSON.stringify([notes.anchor.uri, notes.anchor.startLine, notes.anchor.endLine, notes.anchor.code])) return;
+    const existing = message.id === undefined ? undefined : notes.items.find((item) => item.id === message.id);
+    // An opaque ID received from an old selection must not edit or delete another selection's note.
+    if (message.id !== undefined && existing === undefined) return;
+    const generation = this.notesGeneration;
+    this.state = { ...this.state, notes: { ...notes, status: 'saving', error: undefined } };
+    this.pushState();
+    try {
+      if (message.type === 'save-note') await store.save(existing?.anchor ?? notes.anchor, message.text, message.id, this.noteSnapshot);
+      else await store.remove(message.id);
+      void Promise.resolve().then(() => this.deps.notesChanged?.())
+        .catch((error: unknown) => this.deps.log('notes.refreshTracking.failed', { error: errorText(error) }));
+      const items = await store.list(notes.anchor);
+      if (this.disposed || generation !== this.notesGeneration) return;
+      this.state = { ...this.state, notes: { anchor: notes.anchor, items, status: 'ready' } };
+    } catch (error) {
+      if (this.disposed || generation !== this.notesGeneration) return;
+      this.state = { ...this.state, notes: { ...notes, status: 'error', error: '保存笔记失败：' + errorText(error) } };
+    }
+    this.pushState();
+  }
+
   private async focusView(preserveFocus = false): Promise<void> {
     try {
       await vscode.commands.executeCommand(`${this.viewType}.focus`, { preserveFocus });
@@ -657,14 +764,21 @@ export class PanelController {
     }
   }
 
-  protected resetCodeAnalysis(): void {
+  protected resetCodeAnalysis(preserveNotes = false): void {
+    if (!preserveNotes) {
+      this.noteSnapshot = undefined;
+      this.notesGeneration += 1;
+      this.state = { ...this.state, notes: undefined };
+    }
     this.codeAnalysisRequest?.abort();
     this.codeAnalysisRequest = undefined;
     this.codeAnalysisFollowup?.abort();
     this.codeAnalysisFollowup = undefined;
-    this.codeAnalysisSelection = undefined;
-    this.codeAnalysisSourceUris = [];
-    this.codeAnalysisActions = {};
+    if (!preserveNotes) {
+      this.codeAnalysisSelection = undefined;
+      this.codeAnalysisSourceUris = [];
+      this.codeAnalysisActions = {};
+    }
     if (this.state.codeAnalysis !== undefined) {
       this.resetCalls();
       this.state = { ...this.state, codeAnalysis: undefined };
@@ -672,8 +786,9 @@ export class PanelController {
   }
 
   selectionChanged(selection: string): void {
+    if (this.isPinned()) return;
     if (this.codeAnalysisSelection !== undefined && this.codeAnalysisSelection !== selection
-      && (this.codeAnalysisRequest !== undefined || this.codeAnalysisFollowup !== undefined)) {
+      && (this.codeAnalysisRequest !== undefined || this.codeAnalysisFollowup !== undefined || this.callUsageRequest !== undefined)) {
       this.endCodeAnalysis('选区已更改，请重新解释。');
     }
   }
@@ -683,11 +798,12 @@ export class PanelController {
     this.endCodeAnalysis('源码已变更，请重新选择要解释的代码。');
   }
 
-  private endCodeAnalysis(message: string): void {
+  private endCodeAnalysis(message: string, preserveNotes = false): void {
     const review = this.state.codeAnalysis;
     if (review === undefined) return;
-    this.resetCodeAnalysis();
-    this.state = { ...this.state, codeAnalysis: { id: review.id, kind: review.kind, subtitle: review.subtitle, status: 'failed', message } };
+    this.resetCodeAnalysis(preserveNotes);
+    this.state = { ...this.state, codeAnalysis: { id: review.id, kind: review.kind, subtitle: review.subtitle,
+      sourceLine: review.sourceLine, status: 'failed', message } };
     this.pushState();
   }
 
@@ -729,6 +845,7 @@ export class PanelController {
   }
 
   private resetCalls(): void {
+    this.cancelCallUsages();
     this.callRequest?.controller.abort();
     this.callRequest = undefined;
     this.callNavigation?.abort();
@@ -778,6 +895,7 @@ export class PanelController {
     // `withTimeout` 的定时器会继续跑满（最长 8s）。同 symbolId 仅版本变化时尤其容易
     // 踩到——那条路径不经过 `enterSymbol`/`resetCalls`，没有别的地方替你 abort。
     this.callRequest?.controller.abort();
+    this.cancelCallUsages();
     const controller = new AbortController();
     this.callRequest = { controller, key };
     this.callLocations = new Map();
@@ -795,6 +913,9 @@ export class PanelController {
         outgoingCalls: result.outgoing,
         callGraph: this.buildCallGraph(result),
       };
+      // Deliver real locations first; source previews and AI usage are independent updates.
+      this.pushState();
+      if (source === 'code-analysis') void this.loadCallUsages(result, this.codeAnalysisActions);
       this.deps.log('panel.calls.loaded', {
         count: this.callLocations.size,
         subjectId: result.subject?.symbolId ?? '',
@@ -816,6 +937,75 @@ export class PanelController {
         this.callRequest = undefined;
         this.pushState();
       }
+    }
+  }
+
+  private cancelCallUsages(markStopped = false): void {
+    if (this.callUsageRequest === undefined) return;
+    this.callUsageRequest.abort();
+    this.callUsageRequest = undefined;
+    const incoming = this.state.incomingCalls;
+    if (markStopped && incoming?.kind === 'ready') {
+      this.state = { ...this.state, incomingCalls: { ...incoming,
+        explanationStatus: 'failed', explanationMessage: '已停止用途解释，仍可点击位置查看源码。',
+      } };
+      this.pushState();
+    }
+  }
+
+  private async loadCallUsages(calls: CallRelationships, actions: CodeAnalysisActions): Promise<void> {
+    if (calls.incoming.kind !== 'ready' || actions.getCallUsages === undefined) return;
+    const controller = new AbortController();
+    this.callUsageRequest = controller;
+    const analysisId = this.state.codeAnalysis?.id;
+    const current = () => !this.disposed
+      && this.callUsageRequest === controller && this.state.codeAnalysis?.id === analysisId;
+    try {
+      const supplied = await this.withTimeout(actions.getCallUsages(calls, controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
+      if (!current()) return;
+      const issuedIds = new Set(calls.incoming.groups.flatMap((group) => group.sites.map((site) => site.id)));
+      const selected = new Map<string, CallUsageInput>();
+      for (const usage of supplied) {
+        if (selected.size === 5) break;
+        if (issuedIds.has(usage.id) && !selected.has(usage.id) && usage.source.trim()) selected.set(usage.id, usage);
+      }
+      if (!selected.size) return;
+      const incoming = this.state.incomingCalls;
+      if (incoming?.kind !== 'ready') return;
+      this.state = { ...this.state, incomingCalls: { ...incoming,
+        groups: incoming.groups.map((group) => ({ ...group, sites: group.sites.map((site) => {
+          const usage = selected.get(site.id);
+          return usage === undefined ? site : { ...site, preview: usage.source };
+        }) })),
+        explanationStatus: actions.explainCallUsages === undefined ? 'ready' : 'loading', explanationMessage: undefined,
+      } };
+      this.pushState();
+      if (actions.explainCallUsages === undefined) return;
+      const explanations = await this.withTimeout(actions.explainCallUsages([...selected.values()], controller.signal),
+        controller, 45_000);
+      if (!current()) return;
+      const ready = this.state.incomingCalls;
+      if (ready?.kind !== 'ready') return;
+      this.state = { ...this.state, incomingCalls: { ...ready,
+        groups: ready.groups.map((group) => ({ ...group, sites: group.sites.map((site) => {
+          const explanation = selected.has(site.id) && Object.prototype.hasOwnProperty.call(explanations, site.id)
+            ? explanations[site.id] : undefined;
+          return typeof explanation === 'string' && explanation.trim() ? { ...site, explanation } : site;
+        }) })), explanationStatus: 'ready', explanationMessage: undefined,
+      } };
+      this.pushState();
+    } catch (error) {
+      if (!current()) return;
+      const incoming = this.state.incomingCalls;
+      if (incoming?.kind === 'ready') {
+        this.state = { ...this.state, incomingCalls: { ...incoming,
+          explanationStatus: 'failed', explanationMessage: '调用用途解释暂不可用，仍可点击位置查看源码。',
+        } };
+        this.pushState();
+      }
+      this.deps.log('panel.calls.usage-failed', { errorName: error instanceof Error ? error.name : 'unknown' });
+    } finally {
+      if (this.callUsageRequest === controller) this.callUsageRequest = undefined;
     }
   }
 
@@ -1056,13 +1246,54 @@ export class PanelController {
 
   /** 消息分发。异步动作一律 `void` 调用，避免未处理的 rejection。 */
   private dispatch(message: Exclude<PanelInboundMessage, { type: 'ready' }>): void {
+    if (message.type === 'configure-connection') {
+      void this.deps.configureConnection?.().catch((error: unknown) => this.deps.notify?.('配置连接失败：' + errorText(error), 'warning'));
+      return;
+    }
+    if (message.type === 'toggle-pin') {
+      if (this.state.codeAnalysis === undefined) return;
+      this.state = { ...this.state, pinned: !this.state.pinned };
+      this.pushState();
+      if (!this.state.pinned) {
+        void Promise.resolve().then(() => this.deps.onUnpin?.())
+          .catch((error: unknown) => this.deps.log('panel.unpin.failed', { error: errorText(error) }));
+      }
+      return;
+    }
+    if (message.type === 'find-related-definition') {
+      const action = this.state.codeAnalysis === undefined ? this.deps.findDefinition : this.codeAnalysisActions.findDefinition;
+      void action?.().catch((error: unknown) => this.deps.notify?.('查找定义失败：' + errorText(error), 'warning'));
+      return;
+    }
+    if (message.type === 'find-definition') {
+      // 常驻输入框：查询来自 webview，已由 `parseInboundMessage` 校验并截断。
+      // 它独立于当前选区的状态，所以在「代码解读」与普通模式两条分支之前处理。
+      void this.findDefinitionByQuery(message.query);
+      return;
+    }
+    if (message.type === 'find-proposals') {
+      // 相关跳转里的输入框：边输入边搜，候选推回面板而不是弹 QuickPick。
+      // 同样独立于当前选区，放在两条主分支之前。
+      this.findProposals(message.query);
+      return;
+    }
+    if (message.type === 'open-proposal') {
+      void this.openProposalAt(message.path, message.line);
+      return;
+    }
+    if (message.type === 'save-note' || message.type === 'delete-note') {
+      void this.changeSelectionNote(message);
+      return;
+    }
     if (this.state.codeAnalysis !== undefined) {
       if (message.type === 'close-code-analysis') {
+        this.state = { ...this.state, pinned: false, symbol: null };
         this.resetCodeAnalysis();
         this.pushState();
       }
       if (message.type === 'stop') {
-        if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。');
+        this.cancelCallUsages(true);
+        if (this.codeAnalysisRequest !== undefined) this.endCodeAnalysis('已停止解释。', true);
         else this.stopCodeAnalysisFollowup();
       }
       if (message.type === 'ask') void this.askAboutCodeAnalysis(message.question);
@@ -1405,6 +1636,70 @@ export class PanelController {
   }
 
   /**
+   * 常驻输入框发起的「查找定义」。
+   *
+   * 与 `locate` / `copyAll` 一样，成败都落到 `notifyUser`：
+   * - 没注入 `findDefinitionInPanel`（旧调用方 / 单测）时给一句说明，不静默；
+   * - 注入后把查询原样交给扩展层，异常只记日志并提示。
+   *
+   * 这里**不判断面板有没有符号**：常驻输入框的意义正是「面板空着也能查」。
+   */
+  private async findDefinitionByQuery(query: string): Promise<void> {
+    const action = this.deps.findDefinitionInPanel;
+    if (action === undefined) {
+      this.notifyUser('当前面板未接入按名字查找定义。', 'warning');
+      return;
+    }
+    try {
+      await action(query);
+    } catch (err) {
+      this.deps.log('panel.findDefinition.failed', { error: errorText(err) });
+      this.notifyUser(`查找定义失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  /**
+   * 相关跳转输入框的「边输入边搜」。
+   *
+   * 每次调用先 abort 上一次（不留孤儿 ripgrep），再交给 `deps.findProposals`。
+   * 面板侧只管推消息，不在这里 await——搜索是流式的，候选会分两批推回来。
+   *
+   * `query === ''` 也要执行：用户清空输入时要把列表撤掉，而撤销同样走这一条
+   * （`searchProposals` 会立刻 emit 一个空列表）。
+   */
+  private findProposals(query: string): void {
+    this.proposalSearch?.abort();
+    this.proposalSearch = undefined;
+    const action = this.deps.findProposals;
+    if (action === undefined) {
+      this.notifyUser('当前面板未接入边输入边搜。', 'warning');
+      return;
+    }
+    try {
+      this.proposalSearch = action(query);
+    } catch (err) {
+      this.deps.log('panel.proposals.failed', { error: errorText(err) });
+      this.notifyUser(`搜索失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  /** 点了候选：打开文件并定位；失败落 `notifyUser`，不静默。 */
+  private async openProposalAt(path: string, line: number): Promise<void> {
+    const action = this.deps.openProposal;
+    if (action === undefined) {
+      this.notifyUser('当前面板未接入候选跳转。', 'warning');
+      return;
+    }
+    try {
+      await action(path, line);
+      this.deps.log('panel.proposal.open', { path, line });
+    } catch (err) {
+      this.deps.log('panel.proposal.open-failed', { path, line, error: errorText(err) });
+      this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
+    }
+  }
+
+  /**
    * 复制整份讲解（头部 + 各层 + 对话）到剪贴板。
    *
    * 缺陷 4：成功也要有反馈。剪贴板写入没有可见效果，用户只能靠「再粘贴一次」自证；
@@ -1420,6 +1715,33 @@ export class PanelController {
       this.deps.log('panel.copy.failed', { error: errorText(err) });
       this.notifyUser(`复制失败：${errorText(err)}`, 'warning');
     }
+  }
+
+  /**
+   * 把一条提示显示到面板底部的错误条。
+   *
+   * 供扩展层在「面板发起的动作」里复用（例如常驻输入框查不到定义），让提示与追问
+   * 失败走同一个出口：阅读面板里的提示应留在面板里，而不是再弹一条系统 toast。
+   * 消息是纯文本，webview 用 `textContent` 写入。
+   */
+  notifyError(message: string): void {
+    if (message.trim() === '') return;
+    this.post({ type: 'error', message });
+  }
+
+  /**
+   * 把一批候选推回面板（`find-proposals` 出站消息）。
+   *
+   * 供扩展层在边输入边搜时调用，与 `notifyError` 同一类「面板发起的动作 → 面板
+   * 内反馈」的通道。这里是**唯一**允许扩展层主动推候选的入口：`post` 保持私有，
+   * 免得别处绕过协议形状直接发消息。
+   */
+  postProposals(payload: {
+    query: string;
+    status: 'loading' | 'ready' | 'failed' | 'no-scope';
+    items: readonly ProposalItem[];
+  }): void {
+    this.post({ type: 'find-proposals', ...payload });
   }
 
   /**
@@ -1604,6 +1926,10 @@ export class PanelController {
    * abort 全部在途请求并清空表（`dispose` / view 销毁 / 扩展停用时）。
    */
   private abortAll(): void {
+    this.cancelCallUsages();
+    // 候选搜索也要停：它是子进程，留着不在面板里显示的结果只会白烧 CPU。
+    this.proposalSearch?.abort();
+    this.proposalSearch = undefined;
     for (const { controller } of this.inFlight.values()) {
       try {
         controller.abort();
@@ -1631,6 +1957,10 @@ export class PanelController {
    * 幂等：没有在途请求时也只是把骨架收尾一次，重复点「停止」不会报错。
    */
   private stopAll(): void {
+    this.cancelCallUsages(true);
+    // 用户点「停止」就是要一切安静下来：候选搜索的子进程也停。
+    this.proposalSearch?.abort();
+    this.proposalSearch = undefined;
     const aborted = this.inFlight.size;
     for (const { controller } of this.inFlight.values()) {
       try {
