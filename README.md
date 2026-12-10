@@ -2,6 +2,8 @@
 
 面向 C/C++ 项目的 VS Code 扩展。围绕选中的代码，在一个讲解面板中阅读解释、跳转源码、记录笔记和继续追问。
 
+[使用 Wiki：功能、搜索原理与 clangd 排查](docs/wiki.md)
+
 ## 一个面板读代码
 
 1. 在源码中选中几行代码，面板自动显示讲解；也可以右键「解释选中代码」或按 `Ctrl+Alt+H`。关闭 `hoverAi.autoExplainSelection` 后使用手动入口。
