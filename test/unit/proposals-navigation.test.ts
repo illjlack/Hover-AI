@@ -69,7 +69,9 @@ test('输入 → 真实 rg 两阶段 → 点定义：十几个邻近调用不遮
   const job = searchProposals('Engine::ReadConfig(0)', {scope,targets,logger:{warn(){}},
     emit: msg => { if (msg.status === 'ready') batches.push(msg.items); }});
   await job.done;
-  assert.deepEqual(batches[0], [], '初始模糊搜索不显示附近调用');
+  assert.ok(batches.length > 0 && batches.every(batch => batch.length > 0 &&
+    batch.every(row => !row.usage && row.kind !== 'declaration' && row.kind !== 'text')),
+  '等待扩大搜索时不提前显示空结果，且初始模糊搜索不显示调用');
   const top = batches.at(-1)![0]!;
   assert.equal(top.path, rel);
   assert.equal(top.usage, false);

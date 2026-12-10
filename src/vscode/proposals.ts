@@ -31,7 +31,7 @@ import * as vscode from 'vscode';
 
 import {
   LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern, typoLiveSearchPattern,
+  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern, typoLiveSearchPattern, componentLiveSearchPattern,
 } from '../core/live-search.ts';
 import { exactProposalName, normalizeProposalQuery } from '../core/proposal-query.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
@@ -407,11 +407,11 @@ export function searchProposals(
   const phase2Budget = options.budgets?.phase2 ?? LIVE_PHASE2_BUDGET_MS;
   const signal = controller.signal;
 
-  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri, pattern?: string): Promise<LiveSearchResult> => {
+  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri, pattern?: string, retainBest = false): Promise<LiveSearchResult> => {
     const result = await runLiveSearch(
     binary,
     buildLiveSearchArgs(query, target, definitionsOnly ? null : perFile, pattern),
-    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal, definitionsOnly },
+    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal, definitionsOnly, retainBest },
     options.logger,
     );
     return {...result, candidates: result.candidates.map(c => ({...c, searchRoot: root.toString(), id: JSON.stringify([root.toString(),c.id])}))};
@@ -435,8 +435,12 @@ export function searchProposals(
     }
 
     const localOnly = definitionsOnly && query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
-    const extraPatterns = [typoLiveSearchPattern(query),fuzzyLiveSearchPattern(query)]
-      .filter((pattern): pattern is string => pattern !== undefined);
+    const extraPatterns = [
+      {pattern: componentLiveSearchPattern(query), weight: 3, retainBest: true},
+      {pattern: typoLiveSearchPattern(query), weight: 1, retainBest: false},
+      {pattern: fuzzyLiveSearchPattern(query), weight: 1, retainBest: false},
+    ].filter((pass): pass is {pattern: string; weight: number; retainBest: boolean} => pass.pattern !== undefined);
+    const hasPriorityPass = extraPatterns.some(pass => pass.retainBest);
     const definitions = phase1.candidates.filter(isLiveDefinition).length;
     // rg's per-file max can hide a definition after six calls, even at the workspace root.
     const counts = new Map<string, number>();
@@ -445,7 +449,7 @@ export function searchProposals(
     const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
     const roots = localOnly ? [] : [...(expand || extraPatterns.length ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
     // Literal matches are shown before the broader, bounded fuzzy pass.
-    emitIfLive('ready', phase1.candidates, roots.length === 0);
+    if (phase1.candidates.length || !roots.length) emitIfLive('ready', phase1.candidates, roots.length === 0);
     if (!roots.length) return;
     const deadline = Date.now() + phase2Budget;
     const merged = new Map(phase1.candidates.map(c => [c.id,c]));
@@ -456,20 +460,23 @@ export function searchProposals(
         const root = roots[cursor++]!, remaining = deadline - Date.now();
         if (remaining <= 0) return;
         const budget = Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length)));
-        const extra = extraPatterns.length ? Math.min(1200, Math.floor(budget / 3)) : 0;
+        const extra = extraPatterns.length ? Math.min(hasPriorityPass ? 3000 : 1200,
+          Math.floor(budget / (hasPriorityPass ? 2 : 3))) : 0;
         if (expand || root !== scope.rootUri) {
           const batch = await run('.', Math.max(1, budget - extra), LIVE_PER_FILE_MATCHES * 8, root);
           if (batch.failed) options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length});
           else for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
         }
-        // Isolate typo and abbreviation candidate caps; keep their combined wall-clock
-        // allowance within the existing per-root supplemental budget.
+        // The remembered-component pass gets its own higher-priority budget and
+        // candidate pool, so broad character matches cannot crowd it out.
         const extraDeadline = Math.min(deadline, Date.now() + extra);
         for (let i = 0; i < extraPatterns.length && !signal.aborted; i++) {
           const left = extraDeadline - Date.now();
           if (left <= 0) break;
-          const batch = await run('.', Math.max(1, Math.ceil(left / (extraPatterns.length - i))),
-            LIVE_PER_FILE_MATCHES, root, extraPatterns[i]!);
+          const {pattern, retainBest, weight} = extraPatterns[i]!;
+          const totalWeight = extraPatterns.slice(i).reduce((sum, pass) => sum + pass.weight, 0);
+          const batch = await run('.', Math.max(1, Math.ceil(left * weight / totalWeight)),
+            LIVE_PER_FILE_MATCHES, root, pattern, retainBest);
           if (!batch.failed) for (const candidate of batch.candidates) if (!merged.has(candidate.id)) merged.set(candidate.id,candidate);
         }
       }

@@ -97,6 +97,8 @@ export interface LiveSearchRequest {
   definitionsOnly?: boolean;
   /** Selected-symbol fallback retains declaration/reference-shaped rows only. */
   relatedOnly?: boolean;
+  /** For the focused component scan, retain the best rows instead of the first. */
+  retainBest?: boolean;
 }
 
 /** 一次搜索的结果。 */
@@ -110,6 +112,7 @@ export interface LiveSearchResult {
 
 /** 累积 stdout 的缓冲上限：超了就直接砍断，避免异常输出把内存吃满。 */
 const STDOUT_BUFFER_LIMIT = 8 * 1024 * 1024;
+const RETAIN_BEST_MAX_ROWS = 80_000;
 
 /**
  * 跑一次 ripgrep，把命中喂给 `LiveHitCollector`。
@@ -132,7 +135,7 @@ export async function runLiveSearch(
   request: LiveSearchRequest,
   logger?: Pick<Logger, 'warn'>,
 ): Promise<LiveSearchResult> {
-  const collector = new LiveHitCollector();
+  const collector = new LiveHitCollector(request.retainBest ? request.query : undefined);
   // 已经取消过就不必起进程了：调用方紧接着会检查 `signal.aborted` 并丢弃结果。
   if (request.signal.aborted) return { candidates: [], truncated: true, failed: false };
   return await new Promise<LiveSearchResult>((resolve) => {
@@ -141,6 +144,7 @@ export async function runLiveSearch(
     let failed = false;
     let buffer = '';
     let stderr = '';
+    let inputRows = 0;
     const child = spawn(binary.path, [...args], {
       cwd: request.cwd,
       windowsHide: true,
@@ -187,7 +191,7 @@ export async function runLiveSearch(
         newline = buffer.indexOf('\n');
         if (line === '') continue;
         rows.accept(line);
-        if (collector.size >= LIVE_MAX_MATCHES) {
+        if (request.retainBest ? ++inputRows >= RETAIN_BEST_MAX_ROWS : collector.size >= LIVE_MAX_MATCHES) {
           truncated = true;
           finish();
           return;

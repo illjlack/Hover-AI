@@ -295,8 +295,16 @@ function displayProposalRanking(rows: readonly ProposalItem[], result: SearchFil
   const { items, annotations } = displayRanking(rows, result);
   const tier = (row: ProposalItem) => row.kind === 'text' ? 3 : row.kind === 'declaration' ? 1 : row.usage ? 2 : 0;
   const name = query.trim();
-  const isExactName = (row: ProposalItem) => row.name === name || row.name.split('::').at(-1) === name;
-  items.sort((a, b) => tier(a) - tier(b) || Number(isExactName(b)) - Number(isExactName(a)));
+  const exactLock = / $/u.test(query);
+  const foldedName = name.toLowerCase();
+  const namePriority = (row: ProposalItem): number => {
+    const leaf = row.name.split('::').at(-1) ?? row.name;
+    if (row.name === name) return 4;
+    if (!exactLock && row.name.toLowerCase() === foldedName) return 3;
+    if (leaf === name) return 2;
+    return !exactLock && leaf.toLowerCase() === foldedName ? 1 : 0;
+  };
+  items.sort((a, b) => tier(a) - tier(b) || namePriority(b) - namePriority(a));
   for (const row of rows) if (!result.reasons?.[row.targetId]) delete annotations[row.targetId];
   return {items, annotations};
 }

@@ -2,7 +2,7 @@
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
   "description": "在同一面板解释选中代码、跳转源码、记录代码笔记并追问",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,

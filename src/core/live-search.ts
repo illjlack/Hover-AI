@@ -134,6 +134,39 @@ export function fuzzyLiveSearchPattern(query: string): string | undefined {
   return '\\b(?i:(?:[A-Za-z_]\\w{0,40}?)?' + needle.split('').join('\\w{0,24}?') + '\\w*)\\b';
 }
 
+const LIVE_MAX_COMPONENT_GAP = 96;
+
+// Search two remembered chunks (e.g. RS + Node) ahead of a loose character subsequence.
+function rememberedNeedle(query: string): string | undefined {
+  const term = query.trim();
+  if (exactProposalName(query) !== undefined || !/^[A-Za-z_][A-Za-z0-9_]{3,47}$/u.test(term)) return;
+  const compact = term.replace(/_/gu, '').toLowerCase();
+  return compact.length >= 4 ? compact : undefined;
+}
+
+export function componentLiveSearchPattern(query: string): string | undefined {
+  const needle = rememberedNeedle(query);
+  if (!needle) return;
+  const parts: string[] = [];
+  const spelling = (piece: string) => piece.split('').join('_{0,4}');
+  for (let i = 2; i <= needle.length - 2; i++) {
+    parts.push(spelling(needle.slice(0,i)) + '[A-Za-z0-9_]{0,' + LIVE_MAX_COMPONENT_GAP + '}' + spelling(needle.slice(i)));
+  }
+  return '\\b(?i:_{0,4}(?:' + parts.join('|') + ')_{0,4})\\b';
+}
+
+function rememberedScore(needle: string, name: string): number {
+  const text = name.toLowerCase().replace(/_/gu, '');
+  const gap = text.length - needle.length;
+  if (gap < 0 || gap > LIVE_MAX_COMPONENT_GAP) return 0;
+  for (let i = 2; i <= needle.length - 2; i++) {
+    if (text.startsWith(needle.slice(0,i)) && text.endsWith(needle.slice(i))) {
+      return 0.762 - gap * (0.016 / LIVE_MAX_COMPONENT_GAP);
+    }
+  }
+  return 0;
+}
+
 // Keep one-edit search bounded and anchored to full identifier tokens. Short
 // queries are often initials; allowing a wildcard there produces too much noise.
 function typoNeedle(query: string): string | undefined {
@@ -496,10 +529,15 @@ export function liveWitnessDigest(before: readonly string[], after: readonly str
 export class LiveHitCollector {
   private readonly byKey = new Map<string, FuzzyCandidate>();
   private relatedDeclarationCount = 0;
+  private readonly scores = new Map<string, number>();
+
+  private readonly retainBestFor: string | undefined;
+
+  constructor(retainBestFor?: string) { this.retainBestFor = retainBestFor; }
 
   /** 加一条命中；返回是否新增（用于调用方判断是否达到 `LIVE_MAX_MATCHES`）。 */
   add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string; definitionsOnly?: boolean; relatedOnly?: boolean } = {}): boolean {
-    if (this.byKey.size >= LIVE_MAX_MATCHES) return false;
+    if (this.byKey.size >= LIVE_MAX_MATCHES && this.retainBestFor === undefined) return false;
     const classified = classifyHit(hit);
     if (classified === null || (options.definitionsOnly && !isLiveDefinition(classified)) ||
       (options.relatedOnly && (classified.kind === 'text' || isLiveDefinition(classified)))) return false;
@@ -516,20 +554,35 @@ export class LiveHitCollector {
     const absolute = options.rootPath === undefined
       ? hit.path
       : `${options.rootPath.replace(/[/\\]+$/, '')}/${hit.path}`;
-    this.byKey.set(key, {
+    const candidate: FuzzyCandidate = {
       id: key,
       name: classified.name,
       kind: classified.kind,
       path: hit.path,
       line: hit.line,
       column,
-      declaratorSnapshot: witness(hit, classified.kind),
-      sourceDigest: liveLineDigest(hit.text),
       signature: hit.text.trim().slice(0, 200),
       sameFile: options.currentPath !== undefined && options.currentPath === hit.path,
       fsPath: absolute,
       usage: classified.usage,
-    });
+    };
+    if (this.retainBestFor !== undefined) {
+      const score = scoreLiveCandidate(candidate, this.retainBestFor);
+      if (!existing && this.byKey.size >= LIVE_MAX_MATCHES) {
+        let weakest: string | undefined;
+        let weakestScore = Number.POSITIVE_INFINITY;
+        for (const [id, current] of this.scores) {
+          if (current <= weakestScore) { weakest = id; weakestScore = current; }
+        }
+        if (weakest === undefined || score <= weakestScore) return false;
+        this.byKey.delete(weakest);
+        this.scores.delete(weakest);
+      }
+      this.scores.set(key, score);
+    }
+    candidate.declaratorSnapshot = witness(hit, classified.kind);
+    candidate.sourceDigest = liveLineDigest(hit.text);
+    this.byKey.set(key, candidate);
     return !existing;
   }
 
@@ -554,6 +607,18 @@ function liveTier(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): number { return c.
 
 export function isLiveDefinition(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): boolean { return liveTier(c) === 0; }
 
+function scoreLiveCandidate(candidate: FuzzyCandidate, query: string): number {
+  const term = query.trim();
+  // A bare query must not treat every method of RSNode as a full-prefix hit.
+  const bare = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(term);
+  const leaf = bare ? candidate.name.split('::').at(-1) ?? candidate.name : candidate.name;
+  const needle = rememberedNeedle(query);
+  const typo = typoNeedle(query);
+  return Math.max(scoreCandidate(leaf === candidate.name ? candidate : {...candidate, name:leaf}, query),
+    needle ? rememberedScore(needle, leaf) : 0,
+    typo && isOneEditApart(typo, leaf.toLowerCase()) ? 0.58 : 0);
+}
+
 export function rankLiveCandidates(
   candidates: readonly FuzzyCandidate[],
   query: string,
@@ -566,12 +631,9 @@ export function rankLiveCandidates(
     (!exact.startsWith('~') && !exact.includes('::') && !exact.includes('.')
       ? candidate.name.split('::').at(-1) === exact
       : candidate.name === exact));
-  const typo = typoNeedle(query);
   const scored = matches.map((candidate, index) => ({
     candidate,
-    // A single typo beats a weak subsequence, but remains below prefix/initials/substring.
-    score: Math.max(scoreCandidate(candidate, query), typo &&
-      isOneEditApart(typo, candidate.name.split('::').at(-1)?.toLowerCase() ?? '') ? 0.58 : 0),
+    score: scoreLiveCandidate(candidate, query),
     index,
   }));
   scored.sort((a, b) => {
