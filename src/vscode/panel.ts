@@ -1738,6 +1738,7 @@ export class PanelController {
    * （`searchProposals` 会立刻 emit 一个空列表）。
    */
   private findProposals(query: string, lockedTargetId?: string): void {
+    this.definitionSearch?.abort();
     this.suppressProposalAuto = false;
     this.proposalFilter?.abort();
     this.proposalSnapshot = undefined;
@@ -1911,7 +1912,8 @@ export class PanelController {
   }): void {
     this.proposalFilter?.abort();
     this.proposalSnapshot = payload.status === 'ready' ? { query: payload.query, items: payload.items } : undefined;
-    this.post({ type: 'find-proposals', query: payload.query, status: payload.status, items: payload.items });
+    this.post({ type: 'find-proposals', query: payload.query, status: payload.status, items: payload.items,
+      ...(payload.final ? { final: true } : {}) });
     if (payload.final && !this.suppressProposalAuto && mayAutoRecommendProposal(payload.query)
       && this.deps.autoRecommendProposals?.()) void this.filterProposalSnapshot(payload.query);
   }

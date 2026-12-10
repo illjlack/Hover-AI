@@ -903,48 +903,29 @@ test('按名字实时搜：三种空结果的状态文案互不混用', async ()
   assert.doesNotMatch(status.textContent, /搜索工具/);
 });
 
-test('手动名称查找仍然可用', async () => {
+test('限定名只有实时搜索结束且没有结果时，才在同框按回车查语义定义', async () => {
   const h = await startPanel();
-  // 骨架建好、还没收到任何 state 时，常驻输入区就在：它不依赖面板状态。
-  assert.equal(h.byId('find').hidden, false, '未加载时也可手动查找');
-  // 空态：`#empty-selection` 显示、底部追问框隐藏，常驻输入区仍然可见——这正是它与
-  // 底部追问框分开的理由。
-  await h.pushState();
-  assert.equal(h.byId('empty-selection').hidden, false, '前提：空态提示应可见');
-  assert.equal(h.byId('composer').hidden, true, '前提：底部追问框在空态是隐藏的');
-  assert.equal(h.byId('find').hidden, false, '空态仍可手动查找');
-
-  const input = h.byId('find-input');
-  const go = h.byId('find-go');
-  const found = () => h.env.posted.filter((m) => m.type === 'find-definition');
-  const pressEnter = (extra: Record<string, unknown> = {}) =>
-    input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, preventDefault() {}, ...extra });
-
-  assert.equal(go.disabled, true, '空输入时按钮禁用');
-
-  input.value = '   ';
+  const input = h.byId('propose-input');
+  const query = 'UIAbility::OnBackground';
+  const enter = () => input.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  input.value = query;
   input.dispatchEvent({ type: 'input' });
-  pressEnter();
-  go.click();
-  assert.equal(found().length, 0, '纯空白不发消息');
+  await waitDebounce();
+  const ready = { type: 'find-proposals', query, status: 'ready', items: [] };
+  await h.panel.post(ready);
+  enter();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-proposals', query });
+  await h.panel.post({ ...ready, final: true });
+  assert.equal(h.env.posted.some(m => m.type === 'find-definition'), false);
+  enter();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-definition', query });
 
-  input.value = ' UIAbility::OnBackground ';
+  input.value = query + ' ';
   input.dispatchEvent({ type: 'input' });
-  assert.equal(go.disabled, false, '输入非空后按钮可用');
-  pressEnter();
-  assert.deepEqual(found().at(-1), { type: 'find-definition', query: 'UIAbility::OnBackground' });
-  assert.equal(input.value, ' UIAbility::OnBackground ', '查询保留在输入框里，方便改一个字符再查');
-
-  // 组字中的 Enter（确认候选词）不发；按钮点击任何时候都能发。
-  pressEnter({ isComposing: true });
-  assert.equal(found().length, 1, '组字中的 Enter 不该发消息');
-  go.click();
-  assert.equal(found().length, 2, '按钮点击应发出查询');
-  assert.equal(found().at(-1)?.query, 'UIAbility::OnBackground');
-
-  // 空态收到的 state 推送也不该把它藏起来。
-  await h.pushState({ symbol: sym() });
-  assert.equal(h.byId('find').hidden, false, '解释时手动查找仍可使用');
+  await waitDebounce();
+  await h.panel.post({ ...ready, final: true, query: query + ' ' });
+  enter();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-proposals', query: query + ' ' });
 });
 
 test('协议：面板发出的全部消息都能被 parseInboundMessage 接受', async () => {
@@ -954,8 +935,10 @@ test('协议：面板发出的全部消息都能被 parseInboundMessage 接受',
   h.byId('tools').children.find((b) => b.getAttribute('data-tool') === 'locate')?.click();
   h.byId('stop').click();
   sectionOf(h, 'L0').querySelector('.panel-retry')?.click();
-  h.byId('find-input').value = 'UIAbility::OnBackground';
-  h.byId('find-go').click();
+  const input = h.byId('propose-input');
+  input.value = 'UIAbility::OnBackground';
+  input.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  assert.deepEqual(h.env.posted.at(-1), { type: 'find-proposals', query: 'UIAbility::OnBackground' });
 
   for (const [index, message] of h.env.posted.entries()) {
     assert.ok(

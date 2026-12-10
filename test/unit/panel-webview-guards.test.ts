@@ -192,25 +192,10 @@ test('折叠按钮：只给需要折叠的层（默认折叠的 L3 或已被用�
 });
 
 /* ------------------------------------------------------------------ */
-/* 常驻「按名字找定义」：结构与样式必须成套                             */
-/* ------------------------------------------------------------------ */
-
-test('常驻找定义：骨架里有输入框与按钮，且 render 不隐藏该区块', () => {
-  // 骨架固定存在（webview 唯一写 innerHTML 的地方），空面板时也因此可见。
-  assert.match(PANEL_JS_SOURCE, /id="find-input"/, `骨架里没有 #find-input。${EXTRACT_HINT}`);
-  assert.match(PANEL_JS_SOURCE, /id="find-go"/, `骨架里没有 #find-go。${EXTRACT_HINT}`);
-  assert.match(PANEL_JS_SOURCE, /query:\s*query\s*\}\s*\);/, `没有按名字找定义的出站消息。${EXTRACT_HINT}`);
-  // 不能被并进底部 composer：那个区块在 idle 时整体 hidden（见 render()），
-  // 挪进去就等于「面板空着时看不到输入框」，正好废掉这个功能。
-  const findBlock = /id="find"[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
-  assert.ok(findBlock.length > 0, '找不到常驻输入区的骨架');
-  assert.ok(!findBlock.includes('id="composer"'), '常驻输入区不该嵌进底部 composer');
-});
-
-test('常驻找定义：样式走 VS Code 主题变量，不写死颜色', () => {
+test('唯一搜索框：样式走 VS Code 主题变量，不写死颜色', () => {
   assert.match(PANEL_CSS_SOURCE, /\.panel-find-input\s*\{[^}]*var\(--vscode-input-background\)/, '输入框底色要取主题变量');
   assert.match(PANEL_CSS_SOURCE, /\.panel-find-input\s*\{[^}]*var\(--vscode-input-foreground\)/, '输入框文字色要取主题变量');
-  assert.match(PANEL_CSS_SOURCE, /\.panel-find-row\s*\{[^}]*flex-wrap:\s*wrap/, '窄侧栏里输入框与按钮要能换行');
+  assert.match(PANEL_CSS_SOURCE, /\.panel-find-input\s*\{[^}]*min-width:\s*0/, '搜索输入框应适应窄侧栏');
   assert.doesNotMatch(
     PANEL_CSS_SOURCE,
     /\.panel-find[^{]*\{[^}]*#[0-9a-fA-F]{3,8}\b/,
@@ -219,7 +204,7 @@ test('常驻找定义：样式走 VS Code 主题变量，不写死颜色', () =>
 });
 
 /* ------------------------------------------------------------------ */
-/* 相关跳转里的按名字实时搜索：结构、样式与协议成套                     */
+/* 智能搜索与跳转：结构、样式与协议成套                                 */
 /* ------------------------------------------------------------------ */
 
 test('按名字实时搜：骨架里有常驻输入框、状态行与列表', () => {
@@ -230,7 +215,7 @@ test('按名字实时搜：骨架里有常驻输入框、状态行与列表', ()
   const search = /<section class="panel-proposals"[^>]*>[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
   assert.ok(search.includes('id="propose-input"'), '常驻智能搜索区必须有输入框');
   assert.doesNotMatch(search.split('>')[0]!, /\bhidden\b/);
-  assert.doesNotMatch(PANEL_JS_SOURCE, /id="(?:related|propose-filter|propose-restore)"/);
+  assert.doesNotMatch(PANEL_JS_SOURCE, /id="(?:find|find-input|find-go|related|propose-filter|propose-restore)"/);
 });
 
 test('按名字实时搜：候选行同时渲染名字与 `path:line`，不许只给名字', () => {

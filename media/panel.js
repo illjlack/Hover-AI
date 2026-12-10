@@ -126,15 +126,6 @@
       '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
       '      <ul class="panel-proposal-list" id="propose-list" role="listbox" hidden aria-label="跳转候选"></ul>' +
       '  </section>' +
-      // 可选的手动名称查找，也可从下面的搜索结果中锁定符号。
-      '  <section class="panel-find" id="find" aria-labelledby="find-title">' +
-      '    <h2 class="panel-section-title" id="find-title">按名字找定义</h2>' +
-      '    <div class="panel-find-row">' +
-      '      <input class="panel-find-input" id="find-input" type="text" autocomplete="off" spellcheck="false"' +
-      ' aria-label="输入符号名或限定名，回车查找定义" placeholder="例如 UIAbility::OnBackground">' +
-      '      <button class="panel-button panel-find-go" id="find-go" type="button" disabled>查找定义</button>' +
-      '    </div>' +
-      '  </section>' +
       '  <section class="panel-sections" id="sections"></section>' +
       '  <section class="panel-notes" id="notes" hidden aria-label="这段代码的笔记"></section>' +
       '  <section class="panel-chat" aria-labelledby="chat-title">' +
@@ -175,9 +166,6 @@
       sections: root.querySelector('#sections'),
       codeAnalysis: root.querySelector('#code-analysis'),
       emptySelection: root.querySelector('#empty-selection'),
-      find: root.querySelector('#find'),
-      findInput: root.querySelector('#find-input'),
-      findGo: root.querySelector('#find-go'),
       proposeInput: root.querySelector('#propose-input'),
       proposeStatus: root.querySelector('#propose-status'),
       proposeList: root.querySelector('#propose-list'),
@@ -1159,23 +1147,6 @@
     askQuestion(dom.input.value);
   }
 
-  /** 「查找定义」按钮的可用态：只要求输入非空，与面板当前有没有符号无关。 */
-  function updateFindButton() {
-    dom.findGo.disabled = dom.findInput.value.trim() === '';
-  }
-
-  /**
-   * 把常驻输入框里的查询发给扩展侧去查找定义。
-   *
-   * 空内容不发；也不清空输入（用户常改一个字符再查一次，清掉反而碍事）。
-   * 这里**不**碰 `state`：输入框是独立入口，面板处于空态时同样可用。
-   */
-  function findDefinition() {
-    var query = dom.findInput.value.trim();
-    if (query === '') return;
-    postAction({ type: 'find-definition', query: query });
-  }
-
   /* ---------------------------------------------------------------- */
   /* 五、消息接收                                                      */
   /* ---------------------------------------------------------------- */
@@ -1241,17 +1212,7 @@
       }
     });
 
-    // 常驻「按名字找定义」：单行输入，Enter 即查（组字中的 Enter 不查）。
-    dom.findInput.addEventListener('input', updateFindButton);
-    dom.findGo.addEventListener('click', findDefinition);
-    dom.findInput.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) {
-        event.preventDefault();
-        findDefinition();
-      }
-    });
-
-    // 相关跳转输入框：输入即搜（防抖在下面 requestProposals 里），Enter 立刻搜。
+    // 智能搜索输入框：输入即搜（防抖在下面 requestProposals 里），Enter 立刻搜。
     // 组字中的 Enter 不触发——输入法确认候选词不该发起搜索。
     dom.proposeInput.addEventListener('input', function (event) {
       if (!event.isComposing) requestProposals();
@@ -1272,7 +1233,9 @@
         if (event.repeat) return;
         var entry = liveProposalRows() && proposalRows.find(function (option) { return option.item.targetId === proposalActive; });
         if (entry) activateProposal(entry.item);
-        else requestProposalsNow();
+        else if (qualifiedLookupQuery && qualifiedLookupQuery === currentProposalQuery()) {
+          postAction({ type: 'find-definition', query: qualifiedLookupQuery });
+        } else requestProposalsNow();
       }
       if (event.key === 'Escape' && !event.isComposing) {
         event.preventDefault();
@@ -1280,11 +1243,10 @@
         requestProposals();
       }
     });
-    updateFindButton();
   }
 
   /* ---------------------------------------------------------------- */
-  /* 相关跳转里的按名字搜                                              */
+  /* 智能搜索与跳转                                                   */
   /* ---------------------------------------------------------------- */
 
   /**
@@ -1294,6 +1256,7 @@
   var PROPOSE_DEBOUNCE_MS = 200;
   /** 产生当前列表的查询：用来丢弃迟到的旧结果。 */
   var proposeQuery = '';
+  var qualifiedLookupQuery = '';
   var proposeTimer = null;
   var proposalRows = [];
   var proposalActive = null;
@@ -1332,6 +1295,7 @@
   }
 
   function resetProposalSelection() {
+    qualifiedLookupQuery = '';
     proposalRows = [];
     proposalActivation = null;
     selectProposal(null, false);
@@ -1394,6 +1358,7 @@
     if (!payload || typeof payload !== 'object') return;
     if (proposeTimer !== null || payload.query !== proposeQuery || payload.query !== currentProposalQuery()) return;
 
+    qualifiedLookupQuery = '';
     var status = payload.status;
     var items = Array.isArray(payload.items) ? payload.items : [];
 
@@ -1422,7 +1387,13 @@
     }
     if (!items.length) {
       clearProposals();
-      dom.proposeStatus.textContent = proposeQuery === '' ? '' : (/ $/.test(proposeQuery) ? '没有完全匹配的符号；移除末尾空格可重新模糊匹配。' : '没有匹配的符号，试试缩短名称或输入首字母。');
+      // A class-inline definition may not spell its qualifier on the definition line.
+      // Offer the existing semantic/name lookup only on explicit Enter after live search finishes.
+      if (payload.final === true && proposeQuery.includes('::') && isProposalName(proposeQuery)) {
+        qualifiedLookupQuery = proposeQuery;
+      }
+      dom.proposeStatus.textContent = qualifiedLookupQuery ? '没有匹配的定义；按回车尝试按限定名查找。'
+        : proposeQuery === '' ? '' : (/ $/.test(proposeQuery) ? '没有完全匹配的符号；移除末尾空格可重新模糊匹配。' : '没有匹配的符号，试试缩短名称或输入首字母。');
       dom.proposeStatus.hidden = dom.proposeStatus.textContent === '';
       return;
     }

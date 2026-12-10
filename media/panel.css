@@ -304,23 +304,8 @@ body {
   padding-top: 8px;
 }
 
-/* 常驻「按名字找定义」：空面板时也可见，所以样式独立于 `.panel-related`。 */
-.panel-find {
-  padding: 8px 0 12px;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border));
-}
-
-.panel-find > .panel-section-title {
-  margin: 0;
-  color: var(--vscode-descriptionForeground);
-  font-weight: 600;
-}
-
 .panel-find-row {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
   padding-top: 6px;
 }
 
@@ -342,12 +327,6 @@ body {
   outline-offset: -1px;
 }
 
-.panel-find-go {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-/* 相关跳转里的「按名字搜」：输入即列候选，跳转不离开面板。 */
 .panel-proposals {
   padding-top: 6px;
 }

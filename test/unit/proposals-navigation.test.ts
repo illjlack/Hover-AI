@@ -260,3 +260,38 @@ test('初始模糊搜索：同文件超过总候选上限的引用也不挤掉�
   await searchProposals('Lo',{scope,targets,logger:{warn(){}},emit:p=>{if (p.status==='ready') batches.push(p.items);}}).done;
   assert.deepEqual(batches.flat().map(x=>[x.name,x.kind,x.line]), [['LoadCfg','function',454]]);
 });
+
+test('单一搜索入口：真实 rg 按限定名找到对应实现，不混入其他类的同名方法', {skip: !hasRg}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'hover-qualified-input-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'ability.cpp');
+  const lines = [
+    'void AnotherAbility::OnBackground() {}',
+    'void UIAbility::OnBackground() {}',
+    'void UIAbility::OnBackgrounded() {}',
+    'void caller() { UIAbility::OnBackground(); }',
+  ];
+  await writeFile(file, lines.join('\n'));
+  const state = stateFor([uri(root)], f => readFile(f, 'utf8'));
+  const { searchProposals, ProposalTargets } = await library;
+  const targets = new ProposalTargets();
+  const scope = { rootUri: uri(root), cwd: root, localTarget: '.' };
+  const query = 'UIAbility::OnBackground';
+  const search = async (text: string) => {
+    let result: readonly ProposalItem[] = [];
+    await searchProposals(text, { scope, targets, logger: { warn() {} },
+      emit: msg => { if (msg.status === 'ready') result = msg.items; },
+    }).done;
+    return result;
+  };
+
+  const fuzzy = await search(query);
+  assert.equal(fuzzy[0]?.name, query);
+  assert.ok(fuzzy.every(item => !item.usage && item.name.startsWith(query)));
+  await targets.open(fuzzy[0]!.targetId);
+  assert.deepEqual(state.opened[0]?.range.start, { line: 1, character: 5 });
+
+  const lockedByName = await search(query + ' ');
+  assert.ok(lockedByName.length > 0);
+  assert.ok(lockedByName.every(item => item.name === query));
+});

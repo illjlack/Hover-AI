@@ -778,6 +778,7 @@ export type PanelOutboundMessage =
     query: string;
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
+    final?: true;
     filter?: 'running' | 'applied';
     filterNote?: string;
     filterReasons?: Readonly<Record<string, string>>;
