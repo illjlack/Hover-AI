@@ -116,7 +116,9 @@ export function liveSearchPattern(query: string): string {
   if (looksShort) {
     const leading = /^[A-Za-z0-9_]/.test(trimmed) ? '\\b' : '';
     const trailing = /[A-Za-z0-9_]$/.test(trimmed) ? '[A-Za-z0-9_]*' : '';
-    return `${leading}${escape(trimmed)}${trailing}`;
+    const symbolName = /^~?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/u.test(trimmed);
+    const literal = escape(trimmed);
+    return `${leading}${symbolName ? `(?i:${literal})` : literal}${trailing}`;
   }
   const tokens = identifierTokens(trimmed).slice(0, 4).map(escape);
   if (tokens.length === 0) return escape(trimmed);
@@ -130,6 +132,40 @@ export function fuzzyLiveSearchPattern(query: string): string | undefined {
   const needle = query.trim();
   if (exactProposalName(query) !== undefined || !/^[A-Za-z_][A-Za-z0-9_]{2,23}$/u.test(needle)) return;
   return '\\b(?i:(?:[A-Za-z_]\\w{0,40}?)?' + needle.split('').join('\\w{0,24}?') + '\\w*)\\b';
+}
+
+// Keep one-edit search bounded and anchored to full identifier tokens. Short
+// queries are often initials; allowing a wildcard there produces too much noise.
+function typoNeedle(query: string): string | undefined {
+  const term = query.trim();
+  return exactProposalName(query) === undefined && /^[A-Za-z_][A-Za-z0-9_]{3,47}$/u.test(term)
+    ? term.toLowerCase() : undefined;
+}
+
+export function typoLiveSearchPattern(query: string): string | undefined {
+  const needle = typoNeedle(query);
+  if (!needle) return;
+  const options = new Set<string>();
+  const atom = '[A-Za-z0-9_]';
+  for (let i = 0; i <= needle.length; i++) {
+    const left = needle.slice(0,i), right = needle.slice(i);
+    options.add(left + atom + right); // source has one extra character
+    if (i < needle.length) {
+      options.add(left + right.slice(1)); // query has one extra character
+      options.add(left + atom + right.slice(1)); // substitution
+    }
+  }
+  return '\\b(?i:' + [...options].join('|') + ')\\b';
+}
+
+function isOneEditApart(a: string, b: string): boolean {
+  if (a === b || Math.abs(a.length-b.length) > 1) return false;
+  const [shorter, longer] = a.length <= b.length ? [a,b] : [b,a];
+  let first = 0;
+  while (first < shorter.length && shorter[first] === longer[first]) first++;
+  return shorter.length === longer.length
+    ? shorter.slice(first+1) === longer.slice(first+1)
+    : shorter.slice(first) === longer.slice(first+1);
 }
 
 /**
@@ -459,17 +495,23 @@ export function liveWitnessDigest(before: readonly string[], after: readonly str
  */
 export class LiveHitCollector {
   private readonly byKey = new Map<string, FuzzyCandidate>();
+  private relatedDeclarationCount = 0;
 
   /** 加一条命中；返回是否新增（用于调用方判断是否达到 `LIVE_MAX_MATCHES`）。 */
-  add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string; definitionsOnly?: boolean } = {}): boolean {
+  add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string; definitionsOnly?: boolean; relatedOnly?: boolean } = {}): boolean {
     if (this.byKey.size >= LIVE_MAX_MATCHES) return false;
     const classified = classifyHit(hit);
-    if (classified === null || (options.definitionsOnly && !isLiveDefinition(classified))) return false;
+    if (classified === null || (options.definitionsOnly && !isLiveDefinition(classified)) ||
+      (options.relatedOnly && (classified.kind === 'text' || isLiveDefinition(classified)))) return false;
     const column = hit.text.lastIndexOf(classified.name, hit.start ?? hit.text.indexOf(hit.matchText)) + 1;
     const key = JSON.stringify([options.rootPath ?? '', hit.path, hit.line, column, classified.name]);
     const existing = this.byKey.get(key);
     if (existing !== undefined) {
       if (liveTier(existing) <= liveTier(classified)) return false;
+    }
+    if (options.relatedOnly && classified.kind === 'declaration' && existing?.kind !== 'declaration') {
+      if (this.relatedDeclarationCount >= 10) return false;
+      this.relatedDeclarationCount++;
     }
     const absolute = options.rootPath === undefined
       ? hit.path
@@ -524,9 +566,12 @@ export function rankLiveCandidates(
     (!exact.startsWith('~') && !exact.includes('::') && !exact.includes('.')
       ? candidate.name.split('::').at(-1) === exact
       : candidate.name === exact));
+  const typo = typoNeedle(query);
   const scored = matches.map((candidate, index) => ({
     candidate,
-    score: scoreCandidate(candidate, query),
+    // A single typo beats a weak subsequence, but remains below prefix/initials/substring.
+    score: Math.max(scoreCandidate(candidate, query), typo &&
+      isOneEditApart(typo, candidate.name.split('::').at(-1)?.toLowerCase() ?? '') ? 0.58 : 0),
     index,
   }));
   scored.sort((a, b) => {

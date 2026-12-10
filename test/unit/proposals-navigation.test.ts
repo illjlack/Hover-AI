@@ -295,3 +295,39 @@ test('单一搜索入口：真实 rg 按限定名找到对应实现，不混入�
   assert.ok(lockedByName.length > 0);
   assert.ok(lockedByName.every(item => item.name === query));
 });
+
+
+test('模糊查询：真实 rg 获取大小写、错字、漏字和多字的实现；短词不扩展编辑距离', {skip:!hasRg}, async t => {
+  const root=await mkdtemp(path.join(os.tmpdir(),'hover-one-edit-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  await writeFile(path.join(root,'example.cpp'), [
+    'void ReadConfig();',
+    'void ReadConfig() {}',
+    'void ReadConfigLater() {}',
+    'void RealConfig() {}',
+    'void Pay() {}',
+    'void caller() { ReadConfig(); }',
+  ].join('\n'));
+  stateFor([uri(root)], f=>readFile(f,'utf8'));
+  const {ProposalTargets,searchProposals}=await library;
+  const targets=new ProposalTargets(), scope={rootUri:uri(root),cwd:root,localTarget:'.'};
+  const run=async (query:string) => {
+    let items:readonly ProposalItem[]=[];
+    await searchProposals(query,{scope,targets,logger:{warn(){}},emit:p=>{if (p.final) items=p.items;}}).done;
+    return items;
+  };
+  for (const query of ['readconfig','rE','ReadXonfig','ReadCnfig','ReadCoonfig','rcg']) {
+    const items=await run(query);
+    assert.ok(items.some(x=>x.name==='ReadConfig' && x.kind==='function' && x.line===2),query);
+    assert.ok(items.every(x=>!x.usage && x.kind!=='declaration' && x.kind!=='text'),query);
+  }
+  const exact=await run('ReadConfig');
+  assert.equal(exact[0]?.name,'ReadConfig');
+  assert.ok(exact.findIndex(x=>x.name==='ReadConfigLater') < exact.findIndex(x=>x.name==='RealConfig'));
+  assert.ok((await run('Pry')).every(x=>x.name!=='Pay'));
+  assert.deepEqual(await run('readconfig '),[]);
+  const locked=await run('ReadConfig ');
+  assert.deepEqual(locked.map(x=>[x.name,x.kind]),[
+    ['ReadConfig','function'],['ReadConfig','declaration'],['ReadConfig','usage'],
+  ]);
+});

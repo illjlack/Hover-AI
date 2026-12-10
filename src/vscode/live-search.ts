@@ -95,6 +95,8 @@ export interface LiveSearchRequest {
   signal: AbortSignal;
   /** Keep only definitions before collector result limits are charged. */
   definitionsOnly?: boolean;
+  /** Selected-symbol fallback retains declaration/reference-shaped rows only. */
+  relatedOnly?: boolean;
 }
 
 /** 一次搜索的结果。 */
@@ -146,7 +148,7 @@ export async function runLiveSearch(
     });
 
     const rows = new ContextualRipgrepRows(hit => {
-      collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath, definitionsOnly: request.definitionsOnly });
+      collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath, definitionsOnly: request.definitionsOnly, relatedOnly: request.relatedOnly });
     });
     const finish = (): void => {
       if (settled) return;

@@ -31,7 +31,7 @@ import * as vscode from 'vscode';
 
 import {
   LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern,
+  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern, typoLiveSearchPattern,
 } from '../core/live-search.ts';
 import { exactProposalName, normalizeProposalQuery } from '../core/proposal-query.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
@@ -108,7 +108,7 @@ export class ProposalTargets {
       return [u.toString(), collision ? `${basename} [${i+1}]` : basename];
     }));
     return {
-      bind: (candidates: readonly FuzzyCandidate[]): ProposalItem[] => {
+      bind: (candidates: readonly FuzzyCandidate[], sameNameIds?: ReadonlySet<string>): ProposalItem[] => {
         if (!scope || epoch !== this.epoch) return [];
         const visible = new Map<string, ProposalTarget>();
         const items: ProposalItem[] = [];
@@ -126,7 +126,8 @@ export class ProposalTargets {
           const { name, path: displayPath, line, column, signature, kind, usage } = candidate;
           const label = candidate.searchRoot && (scope.otherRoots?.length ?? 0) > 0 ? `${rootLabels.get(root.toString())}/${displayPath}` : displayPath;
           const rootKey = root.toString();
-          items.push({ targetId, scopeId: scopeIds.get(rootKey), name, path: label, line, column, signature, kind, usage: usage === true });
+          items.push({ targetId, scopeId: scopeIds.get(rootKey), name, path: label, line, column, signature, kind, usage: usage === true,
+            ...(sameNameIds?.has(candidate.id) ? { sameNameMatch: true } : {}) });
         }
         this.targets = visible;
         return items;
@@ -196,11 +197,17 @@ function locateProposal(document: vscode.TextDocument, candidate: FuzzyCandidate
 }
 
 const LOCK_LOOKUP_TIMEOUT_MS = 3000;
+const LOCK_LOCAL_BUDGET_MS = 1500;
+interface SemanticLockResult {
+  candidates: FuzzyCandidate[];
+  sourceRoot: vscode.Uri;
+  isCurrent(): boolean;
+}
 
-async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScope, signal: AbortSignal): Promise<FuzzyCandidate[]> {
+async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScope, signal: AbortSignal): Promise<SemanticLockResult | undefined> {
   const document = await vscode.workspace.openTextDocument(entry.uri);
   const range = locateProposal(document, entry.candidate);
-  if (!range || signal.aborted) return [];
+  if (!range || signal.aborted) return;
   const version = document.version;
   const roots = [scope.rootUri, ...(scope.otherRoots ?? [])];
   const ensureRoot = (uri: vscode.Uri) => roots.flatMap(root => {
@@ -208,8 +215,11 @@ async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScop
     const relative = path.relative(root.fsPath, uri.fsPath);
     return relative && !path.isAbsolute(relative) && !relative.split(path.sep).includes('..') ? [{ root, relative }] : [];
   }).sort((a,b) => b.root.fsPath.length - a.root.fsPath.length)[0];
-  if (!ensureRoot(entry.uri)) return [];
-  const selected = { ...entry.candidate, line: range.start.line + 1, column: range.start.character + 1 };
+  const selectedScope = ensureRoot(entry.uri);
+  if (!selectedScope) return;
+  const selected = { ...entry.candidate, path: selectedScope.relative.split(path.sep).join('/'),
+    searchRoot: selectedScope.root.toString(), line: range.start.line + 1, column: range.start.character + 1 };
+  const isCurrent = () => !signal.aborted && !document.isClosed && document.version === version;
   const resolved: FuzzyCandidate[] = [selected];
   const seen = new Set([JSON.stringify([entry.uri.toString(), range.start.line, range.start.character])]);
   const shortName = entry.candidate.name.split(/::|[.]/u).at(-1)!;
@@ -229,11 +239,11 @@ async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScop
   const [declarations, references] = await Promise.all([
     lookup('vscode.executeDeclarationProvider'), lookup('vscode.executeReferenceProvider'),
   ]);
-  if (signal.aborted || document.version !== version) return [];
+  if (!isCurrent()) return;
   const documents = new Map([[entry.uri.toString(), document]]);
   for (const [kind, locations] of [['declaration', declarations], ['usage', references]] as const) {
     for (const location of locations.slice(0, LIVE_MAX_RESULTS * 2)) {
-      if (signal.aborted) return [];
+      if (signal.aborted) return;
       if (resolved.length >= LIVE_MAX_RESULTS) break;
       const target = 'targetUri' in location ? location.targetUri : location.uri;
       const at = ('targetUri' in location ? location.targetSelectionRange : location.range)?.start;
@@ -268,8 +278,49 @@ async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScop
       } catch { /* Editor/provider results can become stale while reading a document. */ }
     }
   }
-  return document.version === version ? [selected, ...resolved.slice(1)
-    .sort((a,b) => Number(b.kind === 'declaration') - Number(a.kind === 'declaration'))] : [];
+  if (!isCurrent()) return;
+  return { sourceRoot: selectedScope.root, isCurrent, candidates: [selected, ...resolved.slice(1)
+    .sort((a,b) => Number(b.kind === 'declaration') - Number(a.kind === 'declaration'))] };
+}
+
+/** When a related category has no verified result, look for explicitly marked same-name source
+ * occurrences in the selected definition's own root. The chosen definition stays first. */
+async function appendLocalLockMatches(
+  result: SemanticLockResult, signal: AbortSignal, logger: Pick<Logger, 'warn'>,
+): Promise<{ candidates: FuzzyCandidate[]; sameNameIds?: ReadonlySet<string> }> {
+  const { candidates, sourceRoot } = result;
+  const hasVerifiedReference = candidates.some(row => row.usage === true);
+  const hasVerifiedDeclaration = candidates.some(row => row.kind === 'declaration');
+  if ((hasVerifiedReference && hasVerifiedDeclaration) || candidates.length >= LIVE_MAX_RESULTS
+    || !result.isCurrent()) return { candidates };
+  const selected = candidates[0]!;
+  const shortName = selected.name.split(/::|[.]/u).at(-1)!;
+  const bareLock = shortName + ' ';
+  const search = await runLiveSearch(findRipgrep(),
+    buildLiveSearchArgs(bareLock, '.', LIVE_PER_FILE_MATCHES * 8),
+    { query: bareLock, cwd: sourceRoot.fsPath, target: '.', budgetMs: LOCK_LOCAL_BUDGET_MS,
+      currentPath: selected.path, signal, relatedOnly: true }, logger);
+  if (search.failed || !result.isCurrent()) return { candidates };
+  const occurrence = (row: FuzzyCandidate) => JSON.stringify([row.searchRoot, row.path, row.line,
+    (row.column ?? 1) + row.name.length - shortName.length]);
+  const seen = new Set(candidates.map(occurrence));
+  const local: FuzzyCandidate[] = [];
+  for (const row of search.candidates) {
+    if (row.kind === 'text' || (row.kind === 'declaration' ? hasVerifiedDeclaration : !row.usage || hasVerifiedReference)) continue;
+    // A differing explicit qualifier is evidence against a same-name hit. Bare uses (including
+    // obj.method) are still possible references, but cannot identify the selected overload.
+    if (selected.name !== shortName && row.name !== shortName && row.name !== selected.name &&
+      !selected.name.endsWith('::' + row.name) && !row.name.endsWith('::' + selected.name)) continue;
+    const source = { ...row, searchRoot: sourceRoot.toString(), id: JSON.stringify(['lock-local', sourceRoot.toString(), row.id]) };
+    const key = occurrence(source);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    local.push(source);
+    if (local.length + candidates.length >= LIVE_MAX_RESULTS) break;
+  }
+  const ordered = [...candidates.slice(1), ...local]
+    .sort((a,b) => Number(b.kind === 'declaration') - Number(a.kind === 'declaration'));
+  return { candidates: [selected, ...ordered], sameNameIds: new Set(local.map(row => row.id)) };
 }
 
 /** 一条搜索的生命周期句柄：给调用方 abort，并判断结果是否已过期。 */
@@ -334,9 +385,19 @@ export function searchProposals(
     options.emit({ query, status: 'loading', items: [] });
     const done = (async () => {
       let matches: FuzzyCandidate[] = [];
-      try { if (locked) matches = await semanticLockCandidates(locked, scope, controller.signal); }
-      catch (error) { options.logger.warn('panel.proposals.lock-failed', { error: error instanceof Error ? error.message : 'unknown' }); }
-      if (!controller.signal.aborted) options.emit({ query, status: 'ready', items: bound.bind(matches), final: true });
+      let sameNameIds: ReadonlySet<string> | undefined;
+      try {
+        const verified = locked && await semanticLockCandidates(locked, scope, controller.signal);
+        if (verified?.isCurrent()) {
+          // Keep the verified definition available if the local search itself fails.
+          const local = await appendLocalLockMatches(verified, controller.signal, options.logger)
+            .catch(() => ({ candidates: verified.candidates, sameNameIds: undefined }));
+          if (verified.isCurrent()) ({ candidates: matches, sameNameIds } = local);
+        }
+      } catch (error) {
+        options.logger.warn('panel.proposals.lock-failed', { error: error instanceof Error ? error.message : 'unknown' });
+      }
+      if (!controller.signal.aborted) options.emit({ query, status: 'ready', items: bound.bind(matches, sameNameIds), final: true });
     })();
     return {abort, done};
   }
@@ -374,14 +435,15 @@ export function searchProposals(
     }
 
     const localOnly = definitionsOnly && query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
-    const fuzzyPattern = fuzzyLiveSearchPattern(query);
+    const extraPatterns = [typoLiveSearchPattern(query),fuzzyLiveSearchPattern(query)]
+      .filter((pattern): pattern is string => pattern !== undefined);
     const definitions = phase1.candidates.filter(isLiveDefinition).length;
     // rg's per-file max can hide a definition after six calls, even at the workspace root.
     const counts = new Map<string, number>();
     for (const c of phase1.candidates) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
     const saturated = !definitionsOnly && [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
     const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
-    const roots = localOnly ? [] : [...(expand || fuzzyPattern ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
+    const roots = localOnly ? [] : [...(expand || extraPatterns.length ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
     // Literal matches are shown before the broader, bounded fuzzy pass.
     emitIfLive('ready', phase1.candidates, roots.length === 0);
     if (!roots.length) return;
@@ -394,14 +456,20 @@ export function searchProposals(
         const root = roots[cursor++]!, remaining = deadline - Date.now();
         if (remaining <= 0) return;
         const budget = Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length)));
-        const extra = fuzzyPattern ? Math.min(1200, Math.floor(budget / 3)) : 0;
+        const extra = extraPatterns.length ? Math.min(1200, Math.floor(budget / 3)) : 0;
         if (expand || root !== scope.rootUri) {
           const batch = await run('.', Math.max(1, budget - extra), LIVE_PER_FILE_MATCHES * 8, root);
           if (batch.failed) options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length});
           else for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
         }
-        if (fuzzyPattern && extra > 0 && !signal.aborted && Date.now() < deadline) {
-          const batch = await run('.', Math.max(1, Math.min(extra, deadline - Date.now())), LIVE_PER_FILE_MATCHES, root, fuzzyPattern);
+        // Isolate typo and abbreviation candidate caps; keep their combined wall-clock
+        // allowance within the existing per-root supplemental budget.
+        const extraDeadline = Math.min(deadline, Date.now() + extra);
+        for (let i = 0; i < extraPatterns.length && !signal.aborted; i++) {
+          const left = extraDeadline - Date.now();
+          if (left <= 0) break;
+          const batch = await run('.', Math.max(1, Math.ceil(left / (extraPatterns.length - i))),
+            LIVE_PER_FILE_MATCHES, root, extraPatterns[i]!);
           if (!batch.failed) for (const candidate of batch.candidates) if (!merged.has(candidate.id)) merged.set(candidate.id,candidate);
         }
       }

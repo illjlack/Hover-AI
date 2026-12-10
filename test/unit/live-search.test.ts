@@ -48,7 +48,7 @@ function hit(overrides: Partial<RipgrepHit> & Pick<RipgrepHit, 'text'>): Ripgrep
 /* ------------------------------------------------------------------ */
 
 test('liveSearchPattern: 标识符输入按前缀命中，右侧补后缀通配', () => {
-  assert.equal(liveSearchPattern('ReadConfig'), '\\bReadConfig[A-Za-z0-9_]*');
+  assert.equal(liveSearchPattern('ReadConfig'), '\\b(?i:ReadConfig)[A-Za-z0-9_]*');
 });
 
 test('liveSearchPattern: 正则元字符一律转义（用户输入不能变成语法）', () => {
@@ -58,7 +58,7 @@ test('liveSearchPattern: 正则元字符一律转义（用户输入不能变成�
 });
 
 test('liveSearchPattern: 限定名按字面量处理，`::` 不当作分组', () => {
-  assert.equal(liveSearchPattern('UIAbility::OnBackground'), '\\bUIAbility::OnBackground[A-Za-z0-9_]*');
+  assert.equal(liveSearchPattern('UIAbility::OnBackground'), '\\b(?i:UIAbility::OnBackground)[A-Za-z0-9_]*');
 });
 
 test('liveSearchPattern: 长句抽出标识符做「或」匹配', () => {

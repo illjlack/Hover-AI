@@ -812,6 +812,8 @@ export interface ProposalItem {
   kind: string;
   /** 是否是使用点（调用/引用）而非定义。 */
   usage: boolean;
+  /** Local same-name evidence does not identify a concrete overload. */
+  sameNameMatch?: true;
 }
 
 /** `typeof value === 'object' && value !== null` 且不是数组的收窄谓词。 */

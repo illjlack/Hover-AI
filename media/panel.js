@@ -1401,7 +1401,9 @@
     var running = payload.filter === 'running';
     var filtered = payload.filter === 'applied';
     var locked = / $/.test(proposeQuery);
+    var localNameMatches = items.some(function (item) { return item.sameNameMatch === true; });
     var mode = locked ? '精确符号 · ' : '';
+    if (localNameMatches) mode += '本地同名匹配，未确认到具体重载 · ';
     var instructions = locked ? ' 条结果 · ↑↓ 选择；点击或回车跳转' : ' 条定义 · ↑↓ 选择；点击或回车跳转，再操作锁定';
     dom.proposeStatus.textContent = mode + (running ? 'AI 推荐中，本地结果仍可使用…'
       : (payload.filterNote || ((filtered ? 'AI 推荐 · ' : '') + items.length + instructions)));
@@ -1438,9 +1440,10 @@
     var role = item.kind === 'declaration' ? '声明' : item.kind === 'text' ? '文本' : item.usage === true ? '引用' : '定义';
     var label = item.kind === 'function' ? '函数' : item.kind === 'method' ? '方法' :
       item.kind === 'class' ? '类' : item.kind === 'enum' ? '枚举' : item.kind === 'macro' ? '宏' : '';
-    open.appendChild(el('span', 'panel-proposal-tag', role));
+    open.appendChild(el('span', 'panel-proposal-tag', item.sameNameMatch === true ? '可能' + role : role));
     var localDescription = role === '文本' ? '源码中的文字匹配' : item.name + ' 的' + (role === '定义' ? label : '') + role + '位置';
-    var description = /^AI 推荐：/.test(reason || '') ? reason : localDescription;
+    var description = item.sameNameMatch === true ? '按同名匹配，未确认到具体重载'
+      : /^AI 推荐：/.test(reason || '') ? reason : localDescription;
     open.appendChild(el('span', 'panel-proposal-desc', description));
     if (item.signature) open.appendChild(el('span', 'panel-proposal-sig', item.signature));
     open.title = / $/.test(proposeQuery) ? '点击跳转' : '点击跳转；再次点击锁定符号';
