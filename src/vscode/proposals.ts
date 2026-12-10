@@ -10,12 +10,8 @@
  * ─────────────────────────────────────────────────────────────────────────
  * 两段式 + 防抖
  * ─────────────────────────────────────────────────────────────────────────
- * 第一阶段只在当前文件所在目录里搜（`LIVE_PHASE1_BUDGET_MS`），结果立刻推回面板；
- * 凑够 `LIVE_ENOUGH_TOTAL` 条就不再扫全仓，否则第二阶段扫整个工作区再刷一次。
- * 每次新搜索会 abort 上一次（`runLiveSearch` 据此 SIGTERM 子进程），所以连续输入
- * 不会积累一堆 ripgrep。击键防抖放在 webview 侧（`media/panel.js` 的
- * `PROPOSE_DEBOUNCE_MS`）：那里正好是「用户停下来了吗」的判断点，扩展侧只负责
- * 取消上一次搜索、合并结果。
+ * 所有搜索都以打开的工作区为范围。先在同宿主各根查确切名称和首尾匹配，
+ * 再进行更宽的查询；达到时间或输出预算时报告部分完成。输入变动会撤销旧搜索。
  *
  * ─────────────────────────────────────────────────────────────────────────
  * 没有 ripgrep 时
@@ -30,63 +26,46 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 
 import {
-  LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern, typoLiveSearchPattern, componentLiveSearchPattern,
+  LIVE_MAX_RESULTS, LIVE_MAX_WORKSPACE_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_WORKSPACE_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern, typoLiveSearchPattern, focusedLiveSearchPattern, liveSearchPattern,
 } from '../core/live-search.ts';
 import { exactProposalName, normalizeProposalQuery } from '../core/proposal-query.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
 import type { Logger } from '../core/log.ts';
-import type { ProposalItem } from '../core/panel-model.ts';
+import type { ProposalCoverage, ProposalItem } from '../core/panel-model.ts';
 import { findRipgrep, runLiveSearch } from './live-search.ts';
-import type { LiveSearchResult } from './live-search.ts';
 import { workspaceFolderForUri, workspaceRelativePath } from './fuzzy.ts';
 
-/** 一次搜索的范围：cwd 是 ripgrep 的工作目录，`localTarget` 是第一阶段的子目录。 */
+/** Search roots are the configured workspace folders on one extension host. */
 export interface ProposalScope {
-  /** Keep scheme, authority and root identity for exact navigation. */
   rootUri: vscode.Uri;
-  /** 绝对路径，作为 ripgrep 的 cwd。 */
   cwd: string;
-  /** 第一阶段目标（当前文件所在目录，相对 cwd）；没有子目录时为 `.`。 */
+  /** Compatibility for earlier callers; all searches now use the workspace root. */
   localTarget: string;
-  /** 当前文件相对 cwd 的 POSIX 路径。 */
   currentPath?: string;
   otherRoots?: readonly vscode.Uri[];
 }
 
-/**
- * 算一次搜索的范围。
- *
- * 1. 有活动文档且落在某个工作区根下 → 用那个根，第一阶段限定在文件所在目录；
- * 2. 有活动文档但在工作区外 → 用文件所在目录，只做邻近搜索（`localTarget = '.'`）；
- * 3. 没有活动文档 → 用第一个工作区根作为第一阶段起点。
- * 完整名称的第二阶段也搜索同一宿主的其它根，不跨 URI scheme / authority。
- *
- * 一个都算不出来（没开工作区、也没开文件）返回 `null`，调用方提示用户先打开工作区。
- */
-export function proposalScopeOf(document: vscode.TextDocument | undefined): ProposalScope | null {
-  const siblings = (root: vscode.Uri) => (vscode.workspace.workspaceFolders ?? []).map(f => f.uri)
-    .filter(u => u.scheme === root.scheme && u.authority === root.authority && u.toString() !== root.toString());
-  if (document && ['file', 'vscode-remote'].includes(document.uri.scheme)) {
-    const folder = workspaceFolderForUri(document.uri);
-    if (folder !== undefined) {
-      const cwd = folder.uri.fsPath;
-      const relative = workspaceRelativePath(document.uri);
-      const directory = path.posix.dirname(relative);
-      return {
-        cwd, rootUri: folder.uri, otherRoots: siblings(folder.uri),
-        localTarget: directory === '.' || directory === '' ? '.' : directory,
-        currentPath: relative,
-      };
-    }
-    const directory = path.dirname(document.uri.fsPath);
-    if (directory !== '' && directory !== document.uri.fsPath) {
-      return { cwd: directory, rootUri: vscode.Uri.joinPath(document.uri, '..'), localTarget: '.', currentPath: path.basename(document.uri.fsPath) };
-    }
+function rootsOf(scope: ProposalScope): vscode.Uri[] {
+  const roots = new Map([[scope.rootUri.toString(), scope.rootUri]]);
+  for (const root of scope.otherRoots ?? []) {
+    if (root.scheme === scope.rootUri.scheme && root.authority === scope.rootUri.authority) roots.set(root.toString(), root);
   }
-  const folder = vscode.workspace.workspaceFolders?.find(f => ['file', 'vscode-remote'].includes(f.uri.scheme));
-  if (folder === undefined) return null;
-  return { rootUri: folder.uri, otherRoots: siblings(folder.uri), cwd: folder.uri.fsPath, localTarget: '.', currentPath: undefined };
+  return [...roots.values()];
+}
+
+export function proposalScopeOf(document: vscode.TextDocument | undefined): ProposalScope | null {
+  const folders = (vscode.workspace.workspaceFolders ?? []).filter(f => ['file', 'vscode-remote'].includes(f.uri.scheme));
+  const active = document && workspaceFolderForUri(document.uri);
+  const root = (active && folders.find(f => f.uri.toString() === active.uri.toString()))
+    || folders.find(f => document?.uri.scheme === f.uri.scheme && document.uri.authority === f.uri.authority)
+    || folders[0];
+  if (!root) return null;
+  const uri = root.uri;
+  const scope: ProposalScope = {rootUri: uri, cwd: uri.fsPath, localTarget: '.',
+    currentPath: document && active?.uri.toString() === uri.toString() ? workspaceRelativePath(document.uri) : undefined,
+    otherRoots: folders.map(f => f.uri)};
+  scope.otherRoots = rootsOf(scope).slice(1);
+  return scope;
 }
 
 /** Only rows actually shown by this panel may be opened. Never resolve a webview-supplied path. */
@@ -339,6 +318,7 @@ export type ProposalEmit = (payload: {
   status: ProposalStatus;
   items: readonly ProposalItem[];
   final?: true;
+  coverage?: ProposalCoverage;
 }) => void;
 
 /**
@@ -403,92 +383,73 @@ export function searchProposals(
   }
   const definitionsOnly = exactName === undefined;
   const binary = findRipgrep();
-  const phase1Budget = options.budgets?.phase1 ?? LIVE_PHASE1_BUDGET_MS;
-  const phase2Budget = options.budgets?.phase2 ?? LIVE_PHASE2_BUDGET_MS;
+  const timeBudget = Math.max(1, options.budgets?.phase2 ?? LIVE_WORKSPACE_BUDGET_MS);
   const signal = controller.signal;
+  const roots = rootsOf(scope);
+  const focused = focusedLiveSearchPattern(query);
+  const broadPatterns = [liveSearchPattern(query), typoLiveSearchPattern(query), fuzzyLiveSearchPattern(query)]
+    .filter((p): p is string => !!p);
+  const broad = broadPatterns.length > 1 ? '(?:' + broadPatterns.join('|') + ')' : broadPatterns[0]!;
+  const patterns = focused && focused !== broad ? [focused, broad] : [broad];
+  const deadline = Date.now() + timeBudget;
+  const merged = new Map<string, FuzzyCandidate>();
+  const scanned = new Set<string>();
+  let partial = false;
+  let limited = false;
+  let anySuccessful = false;
 
-  const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri, pattern?: string, retainBest = false): Promise<LiveSearchResult> => {
-    const result = await runLiveSearch(
-    binary,
-    buildLiveSearchArgs(query, target, definitionsOnly ? null : perFile, pattern),
-    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal, definitionsOnly, retainBest },
-    options.logger,
-    );
-    return {...result, candidates: result.candidates.map(c => ({...c, searchRoot: root.toString(), id: JSON.stringify([root.toString(),c.id])}))};
+  const coverage = (): ProposalCoverage => ({totalRoots: roots.length, scannedRoots: scanned.size, partial, limited});
+  const emitIfLive = (status: ProposalStatus, final = false) => {
+    if (signal.aborted) return;
+    const candidates = rankLiveCandidates([...merged.values()], query, LIVE_MAX_WORKSPACE_RESULTS, true);
+    limited ||= merged.size > candidates.length;
+    options.emit({query, status, items: bound.bind(candidates), coverage: coverage(), ...(final ? {final: true} : {})});
   };
 
-  const emitIfLive = (status: ProposalStatus, candidates: readonly FuzzyCandidate[], final = false): void => {
-    if (signal.aborted) return;
-    options.emit({ query, status, items: bound.bind(candidates.slice(0, LIVE_MAX_RESULTS)), ...(final ? { final: true } : {}) });
-  };
-
-  const done = (async (): Promise<void> => {
-    // 先推一条 loading：面板据此把状态行改成「搜索中…」，列表保留上一次的结果。
-    options.emit({ query, status: 'loading', items: [] });
-
-    const phase1 = await run(scope.localTarget, phase1Budget);
-    if (signal.aborted) return;
-    if (phase1.failed) {
-      options.logger.warn('panel.proposals.unavailable', { binary: binary.path, source: binary.source });
-      emitIfLive('failed', []);
-      return;
-    }
-
-    const localOnly = definitionsOnly && query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
-    const extraPatterns = [
-      {pattern: componentLiveSearchPattern(query), weight: 3, retainBest: true},
-      {pattern: typoLiveSearchPattern(query), weight: 1, retainBest: false},
-      {pattern: fuzzyLiveSearchPattern(query), weight: 1, retainBest: false},
-    ].filter((pass): pass is {pattern: string; weight: number; retainBest: boolean} => pass.pattern !== undefined);
-    const hasPriorityPass = extraPatterns.some(pass => pass.retainBest);
-    const definitions = phase1.candidates.filter(isLiveDefinition).length;
-    // rg's per-file max can hide a definition after six calls, even at the workspace root.
-    const counts = new Map<string, number>();
-    for (const c of phase1.candidates) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
-    const saturated = !definitionsOnly && [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
-    const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
-    const roots = localOnly ? [] : [...(expand || extraPatterns.length ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
-    // Literal matches are shown before the broader, bounded fuzzy pass.
-    if (phase1.candidates.length || !roots.length) emitIfLive('ready', phase1.candidates, roots.length === 0);
-    if (!roots.length) return;
-    const deadline = Date.now() + phase2Budget;
-    const merged = new Map(phase1.candidates.map(c => [c.id,c]));
-    // One shared time budget and at most two rg processes, even with many workspace roots.
+  const scanPass = async (pattern: string, stageBudget: number): Promise<void> => {
+    const parallel = Math.min(2, roots.length);
+    const phaseDeadline = Math.min(deadline, Date.now() + stageBudget);
+    const perRoot = Math.max(1, Math.floor((stageBudget - 10) / Math.ceil(roots.length / parallel)));
     let cursor = 0;
-    const scan = async () => {
+    const worker = async () => {
       while (!signal.aborted && cursor < roots.length) {
-        const root = roots[cursor++]!, remaining = deadline - Date.now();
-        if (remaining <= 0) return;
-        const budget = Math.max(1, Math.min(remaining, Math.ceil(phase2Budget * 2 / roots.length)));
-        const extra = extraPatterns.length ? Math.min(hasPriorityPass ? 3000 : 1200,
-          Math.floor(budget / (hasPriorityPass ? 2 : 3))) : 0;
-        if (expand || root !== scope.rootUri) {
-          const batch = await run('.', Math.max(1, budget - extra), LIVE_PER_FILE_MATCHES * 8, root);
-          if (batch.failed) options.logger.warn('panel.proposals.phase2-failed', {queryChars:query.length});
-          else for (const candidate of batch.candidates) merged.set(candidate.id,candidate);
-        }
-        // The remembered-component pass gets its own higher-priority budget and
-        // candidate pool, so broad character matches cannot crowd it out.
-        const extraDeadline = Math.min(deadline, Date.now() + extra);
-        for (let i = 0; i < extraPatterns.length && !signal.aborted; i++) {
-          const left = extraDeadline - Date.now();
-          if (left <= 0) break;
-          const {pattern, retainBest, weight} = extraPatterns[i]!;
-          const totalWeight = extraPatterns.slice(i).reduce((sum, pass) => sum + pass.weight, 0);
-          const batch = await run('.', Math.max(1, Math.ceil(left * weight / totalWeight)),
-            LIVE_PER_FILE_MATCHES, root, pattern, retainBest);
-          if (!batch.failed) for (const candidate of batch.candidates) if (!merged.has(candidate.id)) merged.set(candidate.id,candidate);
+        const remaining = phaseDeadline - Date.now();
+        if (remaining <= 0) {partial = true; return;}
+        const root = roots[cursor++]!;
+        scanned.add(root.toString());
+        const batch = await runLiveSearch(binary, buildLiveSearchArgs(query, '.', null, pattern),
+          {query, cwd: root.fsPath, target: '.', budgetMs: Math.max(1, Math.min(remaining, perRoot)),
+            currentPath: root.toString() === scope.rootUri.toString() ? scope.currentPath : undefined,
+            signal, definitionsOnly, retainBest: true, workspaceResults: true, focusedDeclarations: pattern === focused}, options.logger);
+        partial ||= batch.truncated || batch.failed;
+        limited ||= batch.limited === true;
+        anySuccessful ||= !batch.failed || batch.candidates.length > 0;
+        for (const c of batch.candidates) {
+          const id = JSON.stringify([root.toString(), c.id]);
+          if (!merged.has(id)) merged.set(id, {...c, id, searchRoot: root.toString()});
         }
       }
     };
-    await Promise.all([scan(),scan()]);
+    await Promise.all(Array.from({length: parallel}, worker));
+  };
+
+  const done = (async (): Promise<void> => {
+    emitIfLive('loading');
+    for (let i = 0; i < patterns.length && !signal.aborted; i++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {partial = true; break;}
+      const last = i === patterns.length - 1;
+      const budget = last ? remaining : Math.max(1, Math.min(remaining, options.budgets?.phase1 ?? Math.floor(remaining * 0.44)));
+      await scanPass(patterns[i]!, budget);
+      if (!last && merged.size) emitIfLive('ready');
+    }
     if (signal.aborted) return;
-    emitIfLive('ready', rankLiveCandidates([...merged.values()], query), true);
+    partial ||= scanned.size < roots.length;
+    emitIfLive(anySuccessful || scanned.size === 0 ? 'ready' : 'failed', true);
   })().catch((err: unknown) => {
-    options.logger.warn('panel.proposals.failed', {
-      error: err instanceof Error ? err.message : 'unknown',
-    });
-    emitIfLive('failed', []);
+    options.logger.warn('panel.proposals.failed', {error: err instanceof Error ? err.message : 'unknown'});
+    partial = true;
+    emitIfLive(merged.size ? 'ready' : 'failed', true);
   });
 
   return { abort, done };

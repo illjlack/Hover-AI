@@ -99,6 +99,8 @@ export interface LiveSearchRequest {
   relatedOnly?: boolean;
   /** For the focused component scan, retain the best rows instead of the first. */
   retainBest?: boolean;
+  workspaceResults?: boolean;
+  focusedDeclarations?: boolean;
 }
 
 /** 一次搜索的结果。 */
@@ -108,11 +110,16 @@ export interface LiveSearchResult {
   truncated: boolean;
   /** 子进程是否失败（找不到二进制、非零退出）。失败时 `candidates` 可能为空。 */
   failed: boolean;
+  /** A resource/display cap dropped otherwise matching definitions. */
+  limited?: boolean;
 }
 
 /** 累积 stdout 的缓冲上限：超了就直接砍断，避免异常输出把内存吃满。 */
 const STDOUT_BUFFER_LIMIT = 8 * 1024 * 1024;
 const RETAIN_BEST_MAX_ROWS = 80_000;
+// A workspace query can emit up to ten context rows per text match. Give it a
+// larger row budget than the compact locked fallback, still under the same timer.
+const WORKSPACE_MAX_ROWS = 320_000;
 
 /**
  * 跑一次 ripgrep，把命中喂给 `LiveHitCollector`。
@@ -135,7 +142,7 @@ export async function runLiveSearch(
   request: LiveSearchRequest,
   logger?: Pick<Logger, 'warn'>,
 ): Promise<LiveSearchResult> {
-  const collector = new LiveHitCollector(request.retainBest ? request.query : undefined);
+  const collector = new LiveHitCollector(request.retainBest ? request.query : undefined, request.workspaceResults);
   // 已经取消过就不必起进程了：调用方紧接着会检查 `signal.aborted` 并丢弃结果。
   if (request.signal.aborted) return { candidates: [], truncated: true, failed: false };
   return await new Promise<LiveSearchResult>((resolve) => {
@@ -152,6 +159,13 @@ export async function runLiveSearch(
     });
 
     const rows = new ContextualRipgrepRows(hit => {
+      if (request.focusedDeclarations) {
+        const name = /[A-Za-z_]\w*$/u.exec(hit.matchText);
+        if (!name) return;
+        const start = hit.start ?? hit.text.indexOf(hit.matchText);
+        if (start < 0) return;
+        hit = { ...hit, start: start + name.index, matchText: name[0] };
+      }
       collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath, definitionsOnly: request.definitionsOnly, relatedOnly: request.relatedOnly });
     });
     const finish = (): void => {
@@ -167,7 +181,8 @@ export async function runLiveSearch(
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }, 500).unref?.();
       }
-      resolve({ candidates: collector.rank(request.query), truncated, failed });
+      const candidates = collector.rank(request.query);
+      resolve({ candidates, truncated, failed, limited: collector.limited || collector.size > candidates.length });
     };
 
     const timer = setTimeout(() => {
@@ -191,7 +206,7 @@ export async function runLiveSearch(
         newline = buffer.indexOf('\n');
         if (line === '') continue;
         rows.accept(line);
-        if (request.retainBest ? ++inputRows >= RETAIN_BEST_MAX_ROWS : collector.size >= LIVE_MAX_MATCHES) {
+        if (request.retainBest ? ++inputRows >= (request.workspaceResults ? WORKSPACE_MAX_ROWS : RETAIN_BEST_MAX_ROWS) : collector.size >= LIVE_MAX_MATCHES) {
           truncated = true;
           finish();
           return;

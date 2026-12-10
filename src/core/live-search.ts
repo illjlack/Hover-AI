@@ -49,6 +49,8 @@ export const LIVE_QUERY_MAX_CHARS = 120;
 
 /** 展示的候选上限。 */
 export const LIVE_MAX_RESULTS = 40;
+/** Preserve the whole bounded collector for workspace queries; locked detail remains compact. */
+export const LIVE_MAX_WORKSPACE_RESULTS = 400;
 export const LIVE_CONTEXT_BEFORE = 2;
 export const LIVE_CONTEXT_AFTER = 8;
 const MAX_SIGNATURE_CHARS = 4096;
@@ -62,22 +64,7 @@ export const LIVE_PER_FILE_MATCHES = 6;
 /** 单文件读取上限：超过就跳过，避免把巨型生成文件读进来。 */
 export const LIVE_MAX_BYTES_PER_FILE = 1024 * 1024;
 
-/** 第一阶段（当前文件所在目录）的时间预算。 */
-export const LIVE_PHASE1_BUDGET_MS = 800;
-
-/** 第二阶段（整个工作区）的时间预算。 */
-export const LIVE_PHASE2_BUDGET_MS = 12_000;
-
-/**
- * 第一阶段（邻近目录）已经凑够这么多条时，不再扫整个工作区。
- *
- * 这个数刻意比 `LIVE_MAX_RESULTS` 小得多：用户输入一个完整函数名时，同模块里
- * 十来条命中通常就是他想看的全部；继续扫 121G 的仓库只会让列表晚一秒出现。
- */
-export const LIVE_ENOUGH_TOTAL = 12;
-
-/** 短于这个长度只搜当前文件所在目录，不做全工作区搜索（单字母全仓搜索没有意义且很慢）。 */
-export const LIVE_MIN_WORKSPACE_CHARS = 3;
+export const LIVE_WORKSPACE_BUDGET_MS = 12_000;
 
 /**
  * 排除的目录名。全部是通用的构建/三方/产物目录，不含任何产品专名。
@@ -85,7 +72,7 @@ export const LIVE_MIN_WORKSPACE_CHARS = 3;
  * 命中会与本工作区重复，所以一并排除。
  */
 export const LIVE_EXCLUDED_DIR_NAMES: readonly string[] = Object.freeze([
-  'third_party', 'thirdparty', 'prebuilts', 'node_modules', 'vendor',
+  'node_modules',
   'out', 'build', 'dist', 'release', 'target', 'worktrees',
 ]);
 
@@ -153,6 +140,21 @@ export function componentLiveSearchPattern(query: string): string | undefined {
     parts.push(spelling(needle.slice(0,i)) + '[A-Za-z0-9_]{0,' + LIVE_MAX_COMPONENT_GAP + '}' + spelling(needle.slice(i)));
   }
   return '\\b(?i:_{0,4}(?:' + parts.join('|') + ')_{0,4})\\b';
+}
+
+/** Select type declarations before a broad scan so popular names are not drowned
+ * out by references. The final identifier in each match is the candidate name. */
+export function focusedLiveSearchPattern(query: string): string | undefined {
+  const term = query.trim();
+  if (exactProposalName(query) !== undefined || term.length > LIVE_QUERY_MAX_CHARS ||
+      !/^[A-Za-z_]\w*$/u.test(term)) return;
+  const direct = '\\b(?i:' + term + (term.length < 4 ? '\\w*' : '') + ')\\b';
+  const components = componentLiveSearchPattern(query);
+  const name = components ? '(?:' + direct + '|' + components + ')' : direct;
+  // Uppercase decorations such as RSC_EXPORT are lexically distinct from the
+  // final type name. The normal classifier still validates syntax and body.
+  return '^[\\t ]*(?:(?:export|public|private|internal)[\\t ]+)*(?:class|struct|enum(?:[\\t ]+class)?|union|interface|trait)[\\t ]+' +
+    '(?:[A-Z_][A-Z0-9_]*[\\t ]+){0,4}' + name;
 }
 
 function rememberedScore(needle: string, name: string): number {
@@ -532,8 +534,13 @@ export class LiveHitCollector {
   private readonly scores = new Map<string, number>();
 
   private readonly retainBestFor: string | undefined;
+  private exceededCapacity = false;
+  private readonly workspaceResults: boolean;
 
-  constructor(retainBestFor?: string) { this.retainBestFor = retainBestFor; }
+  constructor(retainBestFor?: string, workspaceResults = false) {
+    this.retainBestFor = retainBestFor;
+    this.workspaceResults = workspaceResults;
+  }
 
   /** 加一条命中；返回是否新增（用于调用方判断是否达到 `LIVE_MAX_MATCHES`）。 */
   add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string; definitionsOnly?: boolean; relatedOnly?: boolean } = {}): boolean {
@@ -567,8 +574,9 @@ export class LiveHitCollector {
       usage: classified.usage,
     };
     if (this.retainBestFor !== undefined) {
-      const score = scoreLiveCandidate(candidate, this.retainBestFor);
+      const score = scoreLiveCandidate(candidate, this.retainBestFor, this.workspaceResults) - 2 * liveTier(candidate);
       if (!existing && this.byKey.size >= LIVE_MAX_MATCHES) {
+        this.exceededCapacity = true;
         let weakest: string | undefined;
         let weakestScore = Number.POSITIVE_INFINITY;
         for (const [id, current] of this.scores) {
@@ -590,9 +598,11 @@ export class LiveHitCollector {
     return this.byKey.size;
   }
 
+  get limited(): boolean { return this.exceededCapacity; }
+
   /** 当前全部命中按「先定义后使用、分数降序」排好，截到 `limit`。 */
-  rank(query: string, limit: number = LIVE_MAX_RESULTS): FuzzyCandidate[] {
-    return rankLiveCandidates([...this.byKey.values()], query, limit);
+  rank(query: string, limit: number = this.workspaceResults ? LIVE_MAX_WORKSPACE_RESULTS : LIVE_MAX_RESULTS): FuzzyCandidate[] {
+    return rankLiveCandidates([...this.byKey.values()], query, limit, this.workspaceResults);
   }
 }
 
@@ -607,25 +617,34 @@ function liveTier(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): number { return c.
 
 export function isLiveDefinition(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): boolean { return liveTier(c) === 0; }
 
-function scoreLiveCandidate(candidate: FuzzyCandidate, query: string): number {
+function scoreLiveCandidate(candidate: FuzzyCandidate, query: string, workspaceResults = false): number {
   const term = query.trim();
   // A bare query must not treat every method of RSNode as a full-prefix hit.
   const bare = /^[A-Za-z_][A-Za-z0-9_]*$/u.test(term);
   const leaf = bare ? candidate.name.split('::').at(-1) ?? candidate.name : candidate.name;
   const needle = rememberedNeedle(query);
   const typo = typoNeedle(query);
-  return Math.max(scoreCandidate(leaf === candidate.name ? candidate : {...candidate, name:leaf}, query),
-    needle ? rememberedScore(needle, leaf) : 0,
-    typo && isOneEditApart(typo, leaf.toLowerCase()) ? 0.58 : 0);
+  const folded = leaf.toLowerCase(), lowerTerm = term.toLowerCase();
+  let base = scoreCandidate(leaf === candidate.name ? candidate : {...candidate, name:leaf}, query);
+  if (workspaceResults && bare && exactProposalName(query) === undefined) {
+    // Full matches and compact remembered components should survive long lists of test variants.
+    if (folded === lowerTerm) return candidate.kind === 'macro' ? 0.975 : (leaf === term ? 1 : 0.99);
+    if (folded.startsWith(lowerTerm)) base = 0.91 - 0.19 * Math.min(1, (leaf.length - term.length) / 24);
+  }
+  const score = Math.max(base, needle ? rememberedScore(needle, leaf) : 0,
+    typo && isOneEditApart(typo, folded) ? 0.58 : 0);
+  const testLike = /(?:^|\/)(?:tests?|unittests?|fuzztests?|benchmarks?)(?:\/|$)|(?:_|\.)(?:test|fuzztest|benchmark)\./iu.test(candidate.path);
+  return workspaceResults && testLike && !/(?:test|mock|fuzz|benchmark)/iu.test(term) ? Math.max(0, score - 0.08) : score;
 }
 
 export function rankLiveCandidates(
   candidates: readonly FuzzyCandidate[],
   query: string,
   limit: number = LIVE_MAX_RESULTS,
+  workspaceResults = false,
 ): FuzzyCandidate[] {
   if (!Number.isFinite(limit) || limit <= 0) return [];
-  const cap = Math.min(Math.floor(limit), LIVE_MAX_RESULTS);
+  const cap = Math.min(Math.floor(limit), workspaceResults ? LIVE_MAX_WORKSPACE_RESULTS : LIVE_MAX_RESULTS);
   const exact = exactProposalName(query);
   const matches = exact === undefined ? candidates : candidates.filter(candidate => candidate.kind !== 'text' &&
     (!exact.startsWith('~') && !exact.includes('::') && !exact.includes('.')
@@ -633,7 +652,7 @@ export function rankLiveCandidates(
       : candidate.name === exact));
   const scored = matches.map((candidate, index) => ({
     candidate,
-    score: scoreLiveCandidate(candidate, query),
+    score: scoreLiveCandidate(candidate, query, workspaceResults),
     index,
   }));
   scored.sort((a, b) => {

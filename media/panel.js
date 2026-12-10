@@ -1342,6 +1342,16 @@
     dom.proposeStatus.hidden = true;
   }
 
+  function proposalCoverageStatus(payload) {
+    var coverage = payload.coverage;
+    if (!coverage) return '';
+    var roots = coverage.scannedRoots + '/' + coverage.totalRoots + ' 个工作区根';
+    if (payload.final !== true) return '正在搜索整个工作区（已搜索 ' + roots + '）';
+    var summary = coverage.partial ? '全工作区搜索未完成（已搜索 ' + roots + '）'
+      : '已搜索全部 ' + coverage.totalRoots + ' 个工作区根';
+    return summary + (coverage.limited ? ' · 结果已达显示上限，可输入更具体的名称' : '');
+  }
+
   /**
    * 渲染扩展侧推回来的候选。
    *
@@ -1361,12 +1371,13 @@
     qualifiedLookupQuery = '';
     var status = payload.status;
     var items = Array.isArray(payload.items) ? payload.items : [];
+    var coverageStatus = proposalCoverageStatus(payload);
 
     if (status === 'loading') {
       resetProposalSelection();
       dom.proposeList.textContent = '';
       dom.proposeList.hidden = true;
-      dom.proposeStatus.textContent = '搜索中…';
+      dom.proposeStatus.textContent = coverageStatus || '搜索中…';
       dom.proposeStatus.hidden = false;
       return;
     }
@@ -1387,6 +1398,11 @@
     }
     if (!items.length) {
       clearProposals();
+      if (coverageStatus && payload.final !== true) {
+        dom.proposeStatus.textContent = coverageStatus;
+        dom.proposeStatus.hidden = false;
+        return;
+      }
       // A class-inline definition may not spell its qualifier on the definition line.
       // Offer the existing semantic/name lookup only on explicit Enter after live search finishes.
       if (payload.final === true && proposeQuery.includes('::') && isProposalName(proposeQuery)) {
@@ -1394,6 +1410,11 @@
       }
       dom.proposeStatus.textContent = qualifiedLookupQuery ? '没有匹配的定义；按回车尝试按限定名查找。'
         : proposeQuery === '' ? '' : (/ $/.test(proposeQuery) ? '没有完全匹配的符号；移除末尾空格可重新模糊匹配。' : '没有匹配的符号，试试缩短名称或输入首字母。');
+      if (payload.coverage?.partial) {
+        dom.proposeStatus.textContent = qualifiedLookupQuery ? '暂未找到定义；按回车尝试按限定名查找。'
+          : '已搜索部分暂未找到匹配结果。';
+      }
+      if (coverageStatus) dom.proposeStatus.textContent = coverageStatus + ' · ' + dom.proposeStatus.textContent;
       dom.proposeStatus.hidden = dom.proposeStatus.textContent === '';
       return;
     }
@@ -1405,7 +1426,7 @@
     var mode = locked ? '精确符号 · ' : '';
     if (localNameMatches) mode += '本地同名匹配，未确认到具体重载 · ';
     var instructions = locked ? ' 条结果 · ↑↓ 选择；点击或回车跳转' : ' 条定义 · ↑↓ 选择；点击或回车跳转，再操作锁定';
-    dom.proposeStatus.textContent = mode + (running ? 'AI 推荐中，本地结果仍可使用…'
+    dom.proposeStatus.textContent = (coverageStatus ? coverageStatus + ' · ' : '') + mode + (running ? 'AI 推荐中，本地结果仍可使用…'
       : (payload.filterNote || ((filtered ? 'AI 推荐 · ' : '') + items.length + instructions)));
     dom.proposeStatus.hidden = false;
     proposalRows = [];

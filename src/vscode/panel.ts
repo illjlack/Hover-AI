@@ -57,6 +57,7 @@ import {
   type PanelState,
   type PanelSymbol,
   type ProposalItem,
+  type ProposalCoverage,
 } from '../core/panel-model.ts';
 
 /**
@@ -354,7 +355,9 @@ export class PanelController {
   private proposalSearch?: { abort(): void };
   private proposalFilter?: AbortController;
   private definitionSearch?: AbortController;
-  private proposalSnapshot?: { query: string; items: readonly ProposalItem[] };
+  private proposalSnapshot?: {
+    query: string; items: readonly ProposalItem[]; final?: true; coverage?: ProposalCoverage;
+  };
   private suppressProposalAuto = false;
   private callLocations: ReadonlyMap<string, CallLocation> = new Map();
 
@@ -1820,7 +1823,7 @@ export class PanelController {
 
   private async filterProposalSnapshot(query: string): Promise<void> {
     const snapshot = this.proposalSnapshot;
-    if (!snapshot || snapshot.query !== query || snapshot.items.length === 0) return;
+    if (!snapshot || snapshot.query !== query || snapshot.items.length === 0 || (snapshot.coverage && !snapshot.final)) return;
     if (this.proposalFilter && !this.proposalFilter.signal.aborted) return;
     const action = this.deps.filterProposals;
     if (!action) return;
@@ -1836,7 +1839,7 @@ export class PanelController {
           filterNote: result.status === 'fallback' ? 'AI 排序不可用，已保留本地结果。' : 'AI 未推荐候选，已保留本地结果。' });
       } else {
         const { items, annotations } = displayProposalRanking(snapshot.items, result, query);
-        this.post({ type: 'find-proposals', query, status: 'ready', filter: 'applied', items, filterReasons: annotations });
+        this.post({ type: 'find-proposals', ...snapshot, status: 'ready', filter: 'applied', items, filterReasons: annotations });
       }
     } catch (err) {
       if (stillCurrent()) this.post({ type: 'find-proposals', ...snapshot, status: 'ready', filterNote: errorText(err) });
@@ -1917,11 +1920,14 @@ export class PanelController {
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
     final?: true;
+    coverage?: ProposalCoverage;
   }): void {
     this.proposalFilter?.abort();
-    this.proposalSnapshot = payload.status === 'ready' ? { query: payload.query, items: payload.items } : undefined;
-    this.post({ type: 'find-proposals', query: payload.query, status: payload.status, items: payload.items,
-      ...(payload.final ? { final: true } : {}) });
+    const snapshot = { query: payload.query, items: payload.items,
+      ...(payload.final ? { final: true as const } : {}),
+      ...(payload.coverage ? { coverage: payload.coverage } : {}) };
+    this.proposalSnapshot = payload.status === 'ready' ? snapshot : undefined;
+    this.post({ type: 'find-proposals', ...snapshot, status: payload.status });
     if (payload.final && !this.suppressProposalAuto && mayAutoRecommendProposal(payload.query)
       && this.deps.autoRecommendProposals?.()) void this.filterProposalSnapshot(payload.query);
   }

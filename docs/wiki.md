@@ -1,10 +1,10 @@
-# Hover AI 0.5.14 使用 Wiki
+# Hover AI 0.5.15 使用 Wiki
 
 Hover AI 是 VS Code 的 C/C++ 源码阅读侧栏。常用顺序：**搜定义 → 跳到源码 → 选中代码看解释 → 追问并点回源码 → 记笔记**。符号搜索和笔记可以离线使用；clangd 提供更准确的语义跳转，AI 负责解释和整理候选。
 
 ## 1. 安装与连接
 
-1. 打开 VS Code（扩展要求 1.104 或更新的兼容版本），按 `Ctrl+Shift+P`，选择「扩展: 从 VSIX 安装…」，安装 `hover-ai-0.5.14.vsix`。升级时直接安装新版，无需卸载。用 Remote-SSH 或 WSL 时，在对应的远程窗口安装。
+1. 打开 VS Code（扩展要求 1.104 或更新的兼容版本），按 `Ctrl+Shift+P`，选择「扩展: 从 VSIX 安装…」，安装 `hover-ai-0.5.15.vsix`。升级时直接安装新版，无需卸载。用 Remote-SSH 或 WSL 时，在对应的远程窗口安装。
 2. 打开 C/C++ 工程文件夹，从活动栏进入 **Hover AI → 讲解**。侧栏可以拖到右侧，与源码并排。
 3. 要使用解释、追问或 AI 排序，点侧栏右上角的 **⚙ 配置 AI 连接**。它打开运行扩展的环境中用户目录下的 `~/.config/hover-ai/config.json`，保存后配置自动重新读取。Windows 本地窗口中，`~` 是 Windows 用户主目录；远程窗口请以实际打开的文件为准。
 
@@ -38,7 +38,7 @@ Hover AI 是 VS Code 的 C/C++ 源码阅读侧栏。常用顺序：**搜定义 �
 - 在受信任的工作区，配置 AI 后默认自动推荐并加中文用途说明，没有单独按钮。AI 只整理已经找到的候选，不能创造位置；发送的是查询、候选名称、类型和文件名，不含候选源码、绝对路径或跳转坐标。关闭 `hoverAi.searchAutoRecommend` 后一直用本地排序。
 - 锁定具体结果后，优先通过 VS Code 的语言服务找声明和引用。某一类拿不到语义结果时，扩展仍保留所选定义，并在其工作区根目录内查同名位置，标作「可能声明」或「可能引用」。遇到同名、重载或宏，先核对具体签名。
 
-**搜索边界：**这是限时、限量的符号搜索。未锁定时，少于 3 个字符只跑第一阶段，通常搜当前文件所在目录。例如在动画单测文件里输 `rs`，结果主要来自单测目录；输入 `rsnode` 更适合找 `RSNode`、`RSRenderNode`。从 3 个字符起才有机会扩到工作区，结果数也不是全仓统计。默认忽略的目录（如 `build`、`third_party`）、超大文件、宏生成或特殊写法的定义都可能漏掉。只有声明、没有可识别实现的符号，模糊列表可能为空。想搜注释、字符串或所有文本命中，用 VS Code 的全局搜索（Windows/Linux：`Ctrl+Shift+F`）；没有 clangd 或没有 tags 索引时，本地文本扫描仍可识别一部分定义。想查某个确定的符号，先在源码里用原生跳转。源码改动后旧位置可能失效，重新搜索再跳。
+**搜索边界：**这是限时、限量的符号搜索。从 0.5.15 开始，短查询（如 `rs`）也会搜索已打开的工作区根目录，不会只搜当前文件夹。正在扫描时列表只是阶段结果；单次最多展示 400 条工作区候选；界面提示未扫完或达到上限时，条数不等于全仓总数。打开工程根目录再搜索；在动画单测里也可以搜 `rsnode` 找到其它模块里的 `RSNode`、`RSRenderNode`。默认忽略的目录（如 `build`，以及仓库忽略规则指定的位置）、超大文件、宏生成或特殊写法的定义都可能漏掉。只有声明、没有可识别实现的符号，模糊列表可能为空。想搜注释、字符串或所有文本命中，用 VS Code 的全局搜索（Windows/Linux：`Ctrl+Shift+F`）；没有 clangd 或没有 tags 索引时，本地文本扫描仍可识别一部分定义。想查某个确定的符号，先在源码里用原生跳转。源码改动后旧位置可能失效，重新搜索再跳。
 
 ## 3. 选中代码看解释
 
@@ -105,4 +105,4 @@ Hover AI 是 VS Code 的 C/C++ 源码阅读侧栏。常用顺序：**搜定义 �
 
 **记住分工：**Hover AI 先从源码找候选，clangd 用工程的编译信息判断「指的是哪个符号」，AI 把已找到的内容讲清楚。三个环节可以分开排查。
 
-参考：[0.5.14 更新记录](../CHANGELOG.md) · [clangd 安装](https://clangd.llvm.org/installation) · [clangd 编译命令](https://clangd.llvm.org/design/compile-commands) · [clangd 配置](https://clangd.llvm.org/config) · [CMake 编译数据库](https://cmake.org/cmake/help/latest/variable/CMAKE_EXPORT_COMPILE_COMMANDS.html)
+参考：[版本更新记录](../CHANGELOG.md) · [clangd 安装](https://clangd.llvm.org/installation) · [clangd 编译命令](https://clangd.llvm.org/design/compile-commands) · [clangd 配置](https://clangd.llvm.org/config) · [CMake 编译数据库](https://cmake.org/cmake/help/latest/variable/CMAKE_EXPORT_COMPILE_COMMANDS.html)

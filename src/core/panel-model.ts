@@ -779,12 +779,21 @@ export type PanelOutboundMessage =
     status: 'loading' | 'ready' | 'failed' | 'no-scope';
     items: readonly ProposalItem[];
     final?: true;
+    coverage?: ProposalCoverage;
     filter?: 'running' | 'applied';
     filterNote?: string;
     filterReasons?: Readonly<Record<string, string>>;
   }
   | { type: 'proposal-opened'; targetId: string; activationId: number; ok: boolean }
   | { type: 'error'; message: string };
+
+/** Coverage from the host's multi-root workspace scan, not inferred from rows. */
+export interface ProposalCoverage {
+  totalRoots: number;
+  scannedRoots: number;
+  partial: boolean;
+  limited: boolean;
+}
 
 /**
  * 候选项在协议里的形状。
