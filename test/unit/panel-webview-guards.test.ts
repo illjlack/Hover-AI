@@ -226,11 +226,11 @@ test('按名字实时搜：骨架里有常驻输入框、状态行与列表', ()
   for (const id of ['propose-input', 'propose-status', 'propose-list']) {
     assert.match(PANEL_JS_SOURCE, new RegExp(`id="${id}"`), `骨架里没有 #${id}。${EXTRACT_HINT}`);
   }
-  // The search is accessible without a selection, above the contextual links.
+  // The search is accessible without a selection, above the explanation/chat flow.
   const search = /<section class="panel-proposals"[^>]*>[\s\S]*?<\/section>/.exec(PANEL_JS_SOURCE)?.[0] ?? '';
   assert.ok(search.includes('id="propose-input"'), '常驻智能搜索区必须有输入框');
   assert.doesNotMatch(search.split('>')[0]!, /\bhidden\b/);
-  assert.ok(PANEL_JS_SOURCE.indexOf('id="propose-input"') < PANEL_JS_SOURCE.indexOf('id="related"'));
+  assert.doesNotMatch(PANEL_JS_SOURCE, /id="(?:related|propose-filter|propose-restore)"/);
 });
 
 test('按名字实时搜：候选行同时渲染名字与 `path:line`，不许只给名字', () => {

@@ -42,6 +42,7 @@ export function readHoverSettings(cfg: vscode.WorkspaceConfiguration): {
   const { settings, notices } = normalizeHoverSettings({
     enabled: cfg.get<unknown>('enabled'),
     followupTools: cfg.get<unknown>('followupTools'),
+    selectionContextTools: cfg.get<unknown>('selectionContextTools'),
     enabledLanguages: cfg.get<unknown>('enabledLanguages'),
     baseUrl,
     model: cfg.get<unknown>('model'),

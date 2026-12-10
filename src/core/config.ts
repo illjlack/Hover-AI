@@ -102,21 +102,15 @@ export function openAiRuntime(config: RuntimeConfig, model: string): RuntimeConf
  * 规格未写范围的项在 `SETTINGS_RANGES` 里逐项注明「规格未写，按 X 取」。
  *
  * 为什么单独定义而不复用 `RuntimeConfig`：`RuntimeConfig` 只含「影响请求行为」的
- * 参数（`core/llm/client.ts` 消费），而这里的 20 项（03 §7.3 的 18 项 + 追问工具开关
- * `followupTools` + 极简悬停 `hoverCompact`）包含 UI 行为、预算、日志等
+ * 参数（`core/llm/client.ts` 消费），而这里的设置包含 UI 行为、预算、日志等
  * 扩展侧设置，二者不是同一层。映射在 `src/vscode/settings.ts` 的 `toRuntimeConfig`。
  */
 export interface HoverSettings {
   enabled: boolean;
-  /**
-   * 追问是否允许模型**主动查资料**（agent 循环）。
-   *
-   * `false` 时两条追问路径回到改造前的「一次请求 → 一次解析」：模型只能看调用方
-   * 预先塞进去的材料。默认 `false`。之所以做成开关而不是常开：工具轮次每轮都是一次
-   * 真实网关请求，配额紧张或模型不稳定时可一键退回单轮行为，且退回路径与旧版本
-   * **逐字节相同**（`runFollowup` / `askCodeAnalysis` 缺省 `agent` 即旧逻辑）。
-   */
+  /** 允许显式追问查询受信任工作区的当前工程；关闭时停用所有额外源码查询。 */
   followupTools: boolean;
+  /** 初次选区讲解的单独查询许可，默认关闭。 */
+  selectionContextTools: boolean;
   enabledLanguages: string[];
   baseUrl: string;
   model: string;
@@ -150,6 +144,15 @@ export interface HoverSettings {
   cacheMaxMb: number;
 }
 
+export function readingContextAllowed(
+  settings: Pick<HoverSettings, 'followupTools' | 'selectionContextTools'>,
+  entryPoint: 'selection' | 'followup' | 'history',
+  scope: { trusted: boolean; live: boolean; current: boolean },
+): boolean {
+  return scope.trusted && scope.live && scope.current && settings.followupTools
+    && (entryPoint === 'followup' || (entryPoint === 'selection' && settings.selectionContextTools));
+}
+
 /** `authMode` 的合法取值（与 05 §2.2 的 `enum` 一致）。 */
 export const AUTH_MODES = Object.freeze(['secretStorage', 'configFile', 'env'] as const);
 
@@ -158,13 +161,13 @@ export const LOG_LEVELS = Object.freeze(['off', 'error', 'warn', 'info', 'debug'
 
 /**
  * 默认值：逐项抄自 03 §7.3（表中 18 项，`layerMaxTokens` 不在此结构内）。
- * 后续新增的两项规格不在旧表里，唯一来源是本文件接口上的注释与 `package.json`
- * 的清单：追问工具开关 `followupTools`（第 19 项）、极简悬停 `hoverCompact`（第 20 项）。
+ * 后续新增的开关以本文件和 `package.json` 的清单为准。
  * 数组在运行时冻结，避免下游就地 push 污染默认值。
  */
 export const DEFAULT_HOVER_SETTINGS: Readonly<HoverSettings> = Object.freeze({
   enabled: true,
-  followupTools: false,
+  followupTools: true,
+  selectionContextTools: false,
   // 运行时已冻结；接口类型按规格保持 `string[]`，故此处需要一次断言。
   enabledLanguages: Object.freeze(['cpp', 'c']) as unknown as string[],
   baseUrl: 'http://gateway.example.invalid',
@@ -336,7 +339,7 @@ function normalizeEnum<T extends string>(key: string, given: unknown, allowed: r
 
 /** 布尔项解析：只接受 true / false，否则回退默认值 + notice（与数值项同一套语义）。 */
 function normalizeBoolean(
-  key: 'enabled' | 'hoverCompact',
+  key: 'enabled' | 'hoverCompact' | 'selectionContextTools',
   given: unknown,
 ): { value: boolean; notice?: ClampNotice } {
   const fallback = DEFAULT_HOVER_SETTINGS[key];
@@ -384,7 +387,7 @@ export function normalizeHoverSettings(
       : normalizeBoolean('hoverCompact', raw.hoverCompact),
   );
 
-  // `followupTools` 与 `enabled` 同一条规则：非布尔即回退默认值并记 notice。
+  // 追问默认开启；遇到非布尔的显式覆盖时保守关闭并记 notice。
   // 不把非布尔值（例如字符串 "false"）当假值用：`Boolean('false')` 是 true，
   // 那种「看起来关了其实没关」的静默行为正是这一层要防的。
   const rawFollowupTools = raw.followupTools;
@@ -393,14 +396,20 @@ export function normalizeHoverSettings(
     if (typeof rawFollowupTools === 'boolean') {
       followupTools = rawFollowupTools;
     } else {
+      followupTools = false;
       notices.push({
         key: 'followupTools',
         given: rawFollowupTools,
-        used: DEFAULT_HOVER_SETTINGS.followupTools,
-        reason: '类型不是 boolean，已用默认值',
+        used: false,
+        reason: '类型不是 boolean，已关闭额外源码查询',
       });
     }
   }
+
+  const selectionContextTools = take(
+    raw.selectionContextTools === undefined ? { value: DEFAULT_HOVER_SETTINGS.selectionContextTools }
+      : normalizeBoolean('selectionContextTools', raw.selectionContextTools),
+  );
 
   // ---- 字符串数组 ----
   const rawLanguages = raw.enabledLanguages;
@@ -466,6 +475,7 @@ export function normalizeHoverSettings(
     settings: {
       enabled,
       followupTools,
+      selectionContextTools,
       enabledLanguages,
       baseUrl,
       model,

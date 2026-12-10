@@ -1,8 +1,8 @@
 {
   "name": "hover-ai",
   "displayName": "Hover AI 代码讲解",
-  "description": "在同一面板解释选中代码、查看相关跳转、记录代码笔记并追问",
-  "version": "0.5.10",
+  "description": "在同一面板解释选中代码、跳转源码、记录代码笔记并追问",
+  "version": "0.5.11",
   "publisher": "liushisheng",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
@@ -328,12 +328,18 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "description": "配置 AI 后，自动推荐相关跳转并添加中文说明。仅向配置的服务发送符号查询、候选名称、类型和文件名，不发送源码、绝对路径或跳转坐标。关闭后仍可手动请求 AI 推荐。"
+          "description": "配置 AI 后，自动排序搜索结果并添加中文说明。仅向配置的服务发送符号查询、候选名称、类型和文件名，不发送源码、绝对路径或跳转坐标。关闭后仅使用本地排序。"
         },
         "hoverAi.followupTools": {
           "type": "boolean",
+          "default": true,
+          "description": "在受信任的工作区，追问可以按需查当前项目的附近源码、定义和调用点，并把有限摘录发给配置的 AI 服务。关闭后停用额外源码查询。"
+        },
+        "hoverAi.selectionContextTools": {
+          "type": "boolean",
           "default": false,
-          "description": "选区讲解和追问可按需查当前项目的附近源码、定义和调用点，并把有限摘录发给配置的 AI 服务。可能产生额外 API 请求；关闭后不主动查找额外源码。"
+          "scope": "application",
+          "description": "允许初次选区讲解也按需查当前项目源码。仅在受信任的工作区且追问上下文查找已开启时生效。"
         },
         "hoverAi.enabledLanguages": {
           "type": "array",

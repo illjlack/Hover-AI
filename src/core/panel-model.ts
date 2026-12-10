@@ -232,9 +232,15 @@ export function layerStateForUnsupported(
   return { kind: 'unsupported', message: L3_UNSUPPORTED_MESSAGE };
 }
 
+export interface FollowupSourceLink {
+  readonly id: string;
+  readonly label: string;
+}
+
 export interface ChatTurn {
   question: string;
   answer: string;
+  sourceLinks?: readonly FollowupSourceLink[];
   at: number;
   /** 这条回答是基于哪个 bodyHash 生成的（代码变更后标注「代码已变更」） */
   bodyHash: string | null;
@@ -722,13 +728,14 @@ export type PanelInboundMessage =
    * `query === ''` 是合法的：用户在清空输入，扩展侧据此取消在跑的搜索并把列表清空。
    * 其余口径与 `find-definition` 一致（去首尾空白、按 `MAX_QUERY_CHARS` 截断）。
    */
-  | { type: 'find-proposals'; query: string }
+  | { type: 'find-proposals'; query: string; lockedTargetId?: string }
   | { type: 'filter-proposals' | 'restore-proposals'; query: string }
   | { type: 'filter-related' | 'restore-related' }
   /** 只接受宿主签发的候选 ID；显示用的路径与行号不参与跳转。 */
-  | { type: 'open-proposal'; targetId: string }
+  | { type: 'open-proposal'; targetId: string; activationId?: number }
   | { type: 'ready' }
   | { type: 'ask'; question: string }
+  | { type: 'openFollowupLink'; id: string }
   | { type: 'retry'; layer: PanelLayer }
   | { type: 'locate' }
   | { type: 'refresh-calls' }
@@ -775,6 +782,7 @@ export type PanelOutboundMessage =
     filterNote?: string;
     filterReasons?: Readonly<Record<string, string>>;
   }
+  | { type: 'proposal-opened'; targetId: string; activationId: number; ok: boolean }
   | { type: 'error'; message: string };
 
 /**
@@ -891,6 +899,11 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       return question === null ? null : { type: 'ask', question };
     }
 
+    case 'openFollowupLink': {
+      const id = raw['id'];
+      return typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? { type, id } : null;
+    }
+
     case 'find-definition': {
       // 与 `ask` 同一口径：去首尾空白、纯空白视为空。查询有硬上限（`normalizeQuery`
       // 的 `MAX_QUERY_CHARS`），超长输入在这里先截断，不把整个粘贴内容送进索引/扫描。
@@ -903,7 +916,11 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
       // 其余走同一套截断口径；非字符串仍然拒绝——那是 webview 的 bug，不该静默当成空。
       const value = raw['query'];
       if (typeof value !== 'string') return null;
-      return { type: 'find-proposals', query: normalizeProposalQuery(value) };
+      const query = normalizeProposalQuery(value);
+      const lockedTargetId = raw['lockedTargetId'];
+      if (lockedTargetId === undefined) return { type, query };
+      return query.endsWith(' ') && typeof lockedTargetId === 'string'
+        && /^[\w-]{1,128}$/.test(lockedTargetId) ? { type, query, lockedTargetId } : null;
     }
 
     case 'filter-proposals':
@@ -914,7 +931,11 @@ export function parseInboundMessage(raw: unknown): PanelInboundMessage | null {
 
     case 'open-proposal': {
       const targetId = nonEmptyString(raw['targetId']);
-      return targetId === null || targetId.length > 128 ? null : { type: 'open-proposal', targetId };
+      const activationId = raw['activationId'];
+      if (targetId === null || targetId.length > 128) return null;
+      if (activationId === undefined) return { type, targetId };
+      return typeof activationId === 'number' && Number.isSafeInteger(activationId) && activationId > 0
+        ? { type, targetId, activationId } : null;
     }
 
     case 'retry': {

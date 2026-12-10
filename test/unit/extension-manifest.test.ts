@@ -181,6 +181,7 @@ const EXPECTED_PROPERTY_KEYS: readonly string[] = [
   'hoverAi.autoExplainSelection',
   'hoverAi.searchAutoRecommend',
   'hoverAi.followupTools',
+  'hoverAi.selectionContextTools',
   'hoverAi.enabledLanguages',
   'hoverAi.provider',
   'hoverAi.openAiModel',
@@ -554,7 +555,7 @@ test('清单：连接与自动发送搜索推荐的设置必须是 application �
   const properties: Record<string, ConfigurationProperty> | undefined =
     readManifest().contributes?.configuration?.properties;
   assert.ok(properties !== undefined, 'package.json 缺少 contributes.configuration.properties');
-  const APP_SETTINGS = ['hoverAi.baseUrl', 'hoverAi.authMode', 'hoverAi.provider', 'hoverAi.openAiModel', 'hoverAi.searchAutoRecommend'];
+  const APP_SETTINGS = ['hoverAi.baseUrl', 'hoverAi.authMode', 'hoverAi.provider', 'hoverAi.openAiModel', 'hoverAi.searchAutoRecommend', 'hoverAi.selectionContextTools'];
 
   for (const key of APP_SETTINGS) {
     const prop: ConfigurationProperty | undefined = properties[key];

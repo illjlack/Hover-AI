@@ -14,6 +14,10 @@ export const workspace = { get isTrusted() { return ctx().trusted }, getWorkspac
  fs: { readFile: u => ctx().read(u) }, openTextDocument: u => ctx().open(u) };
 export const commands = { executeCommand: (c, ...args) => ctx().command(c, args) };
 export function Range(start,end) { this.start=start; this.end=end; }
+Range.prototype.isEqual = function (r) { return this.start.line === r.start.line && this.start.character === r.start.character
+ && this.end.line === r.end.line && this.end.character === r.end.character; };
+export const TextEditorRevealType = { InCenterIfOutsideViewport: 2 };
+export const window = { showTextDocument: (d, o) => ctx().show(d, o) };
 export function Position(line,character) { this.line=line; this.character=character; }
 export const SymbolKind = { Function: 11, Method: 5, Constructor: 8 };
 export const Uri = { joinPath: (u, p) => ctx().uri(u.fsPath + '/' + p) };
@@ -30,7 +34,7 @@ const reading = { summary:'f 返回 42', steps:[], variables:[] };
 const action = {action:'selection_definition',args:{symbol:'f'}};
 function makeDoc(p: string, text: string) {
   const lines = text.split('\n');
-  return { uri:uri(p), version:1, isClosed:false, lineCount:lines.length,
+  return { uri:uri(p), version:1, isClosed:false, lineCount:lines.length, validateRange:(r:vscode.Range)=>r,
     lineAt:(n:number)=>({text:lines[n]}), getText: (r?: vscode.Range)=> r ? lines[r.start.line] : text,
     offsetAt:(q:{line:number; character:number}) => lines.slice(0,q.line).join('\n').length+(q.line ? 1 : 0)+q.character,
     positionAt:(n:number) => {const prefix=text.slice(0,n).split('\n');return pos(prefix.length-1,prefix.at(-1)!.length);} };
@@ -183,4 +187,42 @@ test('caller tool uses the captured function, excludes other projects, and retur
   assert.equal(result.ok,true);assert.match(result.text,/caller.cpp:1-1/);
   assert.match(result.text,/return f\(\)/);assert.deepEqual(opened,[caller]);
   assert.deepEqual(invoked,['vscode.executeDocumentSymbolProvider','vscode.prepareCallHierarchy','vscode.provideIncomingCalls']);
+});
+
+
+test('follow-up cites a verified exact position; cross-turn, forged, stale and disabled links do not open', async t => {
+  const {doc,state,target,files}=await setup(t);
+  const {createFollowupReadingTools}=await api;
+  const signal=new AbortController().signal;
+  let enabled=true;
+  const anchor={document:doc as unknown as vscode.TextDocument,version:1,range:range(20),enabled:()=>enabled};
+  const toolkit=createFollowupReadingTools(anchor)!;
+  const shown: {path:string; line:number; col:number}[]=[];
+  Object.assign(state,{show:(d:vscode.TextDocument, o:vscode.TextDocumentShowOptions)=>{
+    const selection=o.selection!;
+    shown.push({path:d.uri.fsPath,line:selection.start.line,col:selection.start.character});
+    return {revealRange() {}};
+  }});
+  const forged='0'.repeat(20);
+  let calls=0;
+  const answer=await askCodeAnalysis(input,{reading},'实现在哪里？',[],async o=>{
+    if (++calls===1) return reply(action);
+    const marker=o.messages.map(m=>m.content).join('\n').match(/\[\[src:[a-f0-9]{20}\]\]/)?.[0];
+    assert.ok(marker);
+    return reply({action:'answer',answer:'实现见 '+marker+'。杜撰 [[src:'+forged+']]'});
+  },signal,toolkit.agent,true);
+  const links=toolkit.linksFor(answer);
+  assert.equal(links.length,1);
+  assert.equal(links[0]!.label,'def.cpp:1');
+  await assert.rejects(toolkit.openLink(forged),/没有这个源码/);
+  await assert.rejects(createFollowupReadingTools(anchor)!.openLink(links[0]!.id),/没有这个源码/);
+  assert.deepEqual(shown,[]);
+  await toolkit.openLink(links[0]!.id);
+  assert.deepEqual(shown,[{path:target,line:0,col:4}]);
+  enabled=false;
+  await assert.rejects(toolkit.openLink(links[0]!.id),/已变更/);
+  enabled=true;
+  files.get(target)!.version++;
+  await assert.rejects(toolkit.openLink(links[0]!.id),/已变更/);
+  assert.equal(shown.length,1);
 });

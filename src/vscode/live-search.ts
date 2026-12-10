@@ -93,6 +93,8 @@ export interface LiveSearchRequest {
   currentPath?: string;
   /** 取消信号。 */
   signal: AbortSignal;
+  /** Keep only definitions before collector result limits are charged. */
+  definitionsOnly?: boolean;
 }
 
 /** 一次搜索的结果。 */
@@ -144,7 +146,7 @@ export async function runLiveSearch(
     });
 
     const rows = new ContextualRipgrepRows(hit => {
-      collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath });
+      collector.add(hit, { rootPath: request.cwd, currentPath: request.currentPath, definitionsOnly: request.definitionsOnly });
     });
     const finish = (): void => {
       if (settled) return;

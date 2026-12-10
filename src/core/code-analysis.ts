@@ -62,6 +62,7 @@ export async function askCodeAnalysis(
    * 测试）都按位置传参，改成对象会让「没传」与「传了空」在两处都变得难区分。
    */
   agent?: AgentTooling,
+  citeSources = false,
 ): Promise<string> {
   if (analysis.kind !== 'selection') agent = undefined; // Never query today's workspace for a historical snapshot.
   const checked = guardCompletion(complete, signal, agent);
@@ -77,7 +78,9 @@ export async function askCodeAnalysis(
   // 首轮 `{system, user}` 与单轮完全一致，协议与工具目录由循环追加在末尾。钩子返回
   // `undefined` 表示「这次不用工具」，等价于没有传 `agent`。
   const outcome = await requestSessionAnswer({
-    system: agent ? [CODE_ANALYSIS_FOLLOWUP_SYSTEM, READING_GUIDANCE, renderToolCatalog(agent.tools)].join('\n') : CODE_ANALYSIS_FOLLOWUP_SYSTEM,
+    system: agent ? [CODE_ANALYSIS_FOLLOWUP_SYSTEM, READING_GUIDANCE, renderToolCatalog(agent.tools),
+      ...(citeSources ? ['对使用到的源码证据，把工具结果中已有的 [[src:…]] 标记原样放到回答相关句子旁。仅引用实际取得的标记，不编造编号或链接。'] : []),
+    ].join('\n') : CODE_ANALYSIS_FOLLOWUP_SYSTEM,
     user,
     jsonMode: true,
     signal,

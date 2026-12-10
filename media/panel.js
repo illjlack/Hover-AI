@@ -115,20 +115,18 @@
       // 因此侧栏布局与引入分级条之前完全一致——多出的空 `<nav>` 不占高度。
       '<nav class="panel-levels" id="levels" hidden aria-label="讲解分级"></nav>' +
       '<main class="panel-body" id="body">' +
-      '  <p class="panel-empty-selection" id="empty-selection" hidden>选择一段代码，即可在这里查看解释、相关跳转和笔记。</p>' +
+      '  <p class="panel-empty-selection" id="empty-selection" hidden>选择一段代码，即可在这里查看解释、笔记并继续追问。</p>' +
+      '  <section id="code-analysis" hidden aria-live="polite"></section>' +
       '  <section class="panel-proposals" aria-labelledby="propose-title">' +
       '    <h2 class="panel-section-title" id="propose-title">智能搜索与跳转</h2>' +
       '      <div class="panel-find-row">' +
       '        <input class="panel-find-input" id="propose-input" type="text" autocomplete="off" spellcheck="false"' +
-      ' aria-label="模糊搜索，完整符号名加空格精确匹配" placeholder="模糊搜符号，末尾空格精确匹配">' +
+      ' role="combobox" aria-autocomplete="list" aria-controls="propose-list" aria-expanded="false" aria-label="模糊搜索，方向键选择，回车跳转，再按回车锁定" placeholder="查找定义；锁定后查看声明和引用">' +
       '      </div>' +
       '      <div class="panel-proposal-status" id="propose-status" hidden role="status"></div>' +
-      '      <div class="panel-find-row"><button type="button" class="panel-button" id="propose-filter" hidden title="向你配置的 AI 服务发送符号名、候选类型和文件名">AI 推荐</button>' +
-      '<button type="button" class="panel-button" id="propose-restore" hidden>恢复本地排序</button></div>' +
-      '      <ul class="panel-proposal-list" id="propose-list" hidden aria-label="跳转候选"></ul>' +
+      '      <ul class="panel-proposal-list" id="propose-list" role="listbox" hidden aria-label="跳转候选"></ul>' +
       '  </section>' +
-      // 按名字找定义：不依赖编辑器选区，也不依赖面板里已经有符号。放在正文最前面、
-      // 且不在 `render()` 里参与 hidden 切换，所以空面板时也常驻可见。
+      // 可选的手动名称查找，也可从下面的搜索结果中锁定符号。
       '  <section class="panel-find" id="find" aria-labelledby="find-title">' +
       '    <h2 class="panel-section-title" id="find-title">按名字找定义</h2>' +
       '    <div class="panel-find-row">' +
@@ -137,15 +135,7 @@
       '      <button class="panel-button panel-find-go" id="find-go" type="button" disabled>查找定义</button>' +
       '    </div>' +
       '  </section>' +
-      '  <section id="code-analysis" hidden aria-live="polite"></section>' +
       '  <section class="panel-sections" id="sections"></section>' +
-      '  <section class="panel-related" id="related" hidden aria-labelledby="related-title">' +
-      '    <h2 class="panel-section-title" id="related-title">相关跳转</h2>' +
-      '    <div class="panel-related-actions" id="related-actions"></div>' +
-      '    <section class="panel-callers panel-graph" id="graph" hidden aria-label="调用关系图"></section>' +
-      '    <section class="panel-callers" id="callers" hidden aria-label="相关用法 · 谁调用它"></section>' +
-      '    <section class="panel-callers" id="callees" hidden aria-label="它用到的函数"></section>' +
-      '  </section>' +
       '  <section class="panel-notes" id="notes" hidden aria-label="这段代码的笔记"></section>' +
       '  <section class="panel-chat" aria-labelledby="chat-title">' +
       '    <div class="panel-chat-head" id="chat-head" hidden>' +
@@ -190,19 +180,12 @@
       findGo: root.querySelector('#find-go'),
       proposeInput: root.querySelector('#propose-input'),
       proposeStatus: root.querySelector('#propose-status'),
-      proposeFilter: root.querySelector('#propose-filter'),
-      proposeRestore: root.querySelector('#propose-restore'),
       proposeList: root.querySelector('#propose-list'),
       chat: root.querySelector('.panel-chat'),
       chatHead: root.querySelector('#chat-head'),
       chatClear: root.querySelector('#chat-clear'),
       composer: root.querySelector('#composer'),
       composerContext: root.querySelector('#composer-context'),
-      callers: root.querySelector('#callers'),
-      callees: root.querySelector('#callees'),
-      graph: root.querySelector('#graph'),
-      related: root.querySelector('#related'),
-      relatedActions: root.querySelector('#related-actions'),
       notes: root.querySelector('#notes'),
       send: root.querySelector('#send'),
       stop: root.querySelector('#stop'),
@@ -312,12 +295,6 @@
       needsRefresh: next.needsRefresh,
       codeAnalysis: next.codeAnalysis,
       notes: next.notes,
-      relatedRanking: next.relatedRanking,
-      incomingCalls: next.incomingCalls,
-      outgoingCalls: next.outgoingCalls,
-      // 图由调用关系派生，但 `callGraph` 是独立字段：将来加「跨两跳」时它会在调用
-      // 分组没变的情况下变化，不进签名就会永远显示旧图。
-      callGraph: next.callGraph,
       layers: next.layers,
       turns: next.turns,
       // 归档区也是可见数据：切符号/展开归档时即使 turns 恰好没变也要重画。
@@ -362,13 +339,6 @@
     if (changedAnalysis) dom.input.value = '';
     renderLevels(next, analyzing);
     if (idle) dom.levels.hidden = true;
-    renderCallSection(dom.callers, next.incomingCalls, '相关用法 · 谁调用它', true);
-    renderCallSection(dom.callees, next.outgoingCalls, '它用到的函数', false);
-    renderCallGraph(next.callGraph);
-    renderNavigation(next);
-    // The permanent live search is separate; only contextual links use this section.
-    dom.related.hidden = !dom.relatedActions.childNodes.length
-      && dom.callers.hidden && dom.callees.hidden && dom.graph.hidden;
     dom.sections.hidden = analyzing || idle;
     dom.chat.hidden = idle || (analyzing && !next.codeAnalysis.chat);
     dom.composer.hidden = dom.chat.hidden;
@@ -388,171 +358,8 @@
       ? !changedAnalysis && (next.codeAnalysis.chat?.turns.length || 0) > (previous.codeAnalysis?.chat?.turns.length || 0)
       : previous.symbol && next.symbol && previous.symbol.symbolId === next.symbol.symbolId && next.turns.length > previous.turns.length);
     var sentQuestion = analyzing && !changedAnalysis && next.codeAnalysis.chat?.busy && !previous?.codeAnalysis?.chat?.busy;
-    var callersOpened = next.incomingCalls && next.incomingCalls.kind === 'loading'
-      && !(previous && previous.incomingCalls && previous.incomingCalls.kind === 'loading');
-    dom.body.scrollTop = arrivedAnswer || sentQuestion ? dom.body.scrollHeight : changedAnalysis || callersOpened ? 0 : scrollTop;
+    dom.body.scrollTop = arrivedAnswer || sentQuestion ? dom.body.scrollHeight : changedAnalysis ? 0 : scrollTop;
     lastSignature = signatureOf(next);
-  }
-
-  function renderCallSection(section, result, title, canRefresh) {
-    section.hidden = !result;
-    section.textContent = '';
-    if (!result) return;
-    var header = el('div', 'panel-callers-head');
-    header.appendChild(el('h2', 'panel-section-title', title));
-    if (canRefresh && result.kind !== 'loading') {
-      var refresh = button('刷新');
-      refresh.addEventListener('click', function () {
-        postAction({ type: 'refresh-calls' });
-      });
-      header.appendChild(refresh);
-    }
-    section.appendChild(header);
-    if (result.kind !== 'ready') {
-      section.appendChild(el('p', 'panel-callers-status',
-        result.kind === 'loading' ? (canRefresh ? '正在查找使用这段代码的位置…' : '正在查询它用到的函数…')
-          : result.message || '调用关系暂不可用，可稍后刷新重试。'));
-      return;
-    }
-    if (result.explanationStatus === 'loading') {
-      var progress = el('p', 'panel-callers-status panel-usage-progress', '正在解释这些调用的用途…');
-      progress.setAttribute('role', 'status');
-      section.appendChild(progress);
-    } else if (result.explanationStatus === 'failed') {
-      var failure = el('p', 'panel-callers-status panel-usage-failed',
-        result.explanationMessage || '调用用途说明暂不可用，可先查看源码并跳转。');
-      failure.setAttribute('role', 'status');
-      section.appendChild(failure);
-    }
-    if (!result.groups.length) {
-      section.appendChild(el('p', 'panel-callers-status', canRefresh
-        ? '未找到当前项目中的相关用法。' : '未找到它用到的函数。'));
-      return;
-    }
-    var groups = el('ul', 'panel-callers-groups');
-    for (var group of result.groups) {
-      var entry = el('li', 'panel-caller');
-      var callerHeading = el('div', 'panel-caller-heading');
-      callerHeading.appendChild(el('div', 'panel-caller-name', group.name));
-      if (group.definitionId) {
-        var definition = button('跳到定义', 'panel-call-site panel-definition-link');
-        definition.setAttribute('aria-label', '跳到 ' + group.name + ' 的定义');
-        definition.addEventListener('click', jumpToCallSite(group.definitionId));
-        callerHeading.appendChild(definition);
-      }
-      entry.appendChild(callerHeading);
-      var sites = el('ul', 'panel-caller-sites');
-      for (var site of group.sites) {
-        var row = el('li', 'panel-call-site-item');
-        var link = button(site.label + ':' + site.column, 'panel-call-site');
-        link.title = '跳到实际调用点';
-        link.addEventListener('click', jumpToCallSite(site.id));
-        row.appendChild(link);
-        if (typeof site.preview === 'string' && site.preview.trim() !== '') {
-          var preview = el('pre', 'panel-call-preview');
-          preview.appendChild(el('code', '', site.preview));
-          row.appendChild(preview);
-        }
-        if (typeof site.explanation === 'string' && site.explanation.trim() !== '') {
-          row.appendChild(el('p', 'panel-call-explanation', site.explanation));
-        }
-        sites.appendChild(row);
-      }
-      if (!group.sites.length) {
-        sites.appendChild(el('li', 'panel-callers-status', '该函数的具体调用位置暂不可用。'));
-      }
-      entry.appendChild(sites);
-      groups.appendChild(entry);
-    }
-    section.appendChild(groups);
-  }
-
-  function jumpToCallSite(id) {
-    return function () {
-      postAction({ type: 'jump-to-call', id: id });
-    };
-  }
-
-  /**
-   * 小图渲染（`core/project/graph.ts` 的 `ReadingGraph`）。
-   *
-   * 不画 SVG：窄到 320px 的侧栏里坐标布局只剩几像素的呼吸空间，而「谁调用谁」本来
-   * 就是有方向的几层列表——用缩进 + 箭头字符表达方向，比在 canvas 里算布局更稳，
-   * 也没有 `createElementNS` 的兼容问题（测试用的 mini-dom 就没有）。
-   *
-   * 结构：
-   * - 上游（调用者）一层，每条边一行「调用者 ——调用→ 当前符号」，行首按钮跳调用点；
-   * - 当前符号一行，加粗；
-   * - 下游（被调用者）一层，每条边一行「当前符号 ——调用→ 被调用者」。
-   *
-   * 证据等级不是 `static` 时在标题旁写一句，避免读者把推断的边当成 clangd 的事实。
-   */
-  function renderCallGraph(graph) {
-    if (!dom || !dom.graph) return;
-    var section = dom.graph;
-    section.textContent = '';
-    section.hidden = !graph || graph.kind !== 'ready';
-    if (section.hidden) return;
-    var data = graph.graph;
-    if (!data || !Array.isArray(data.edges) || data.edges.length === 0) {
-      section.hidden = true;
-      return;
-    }
-
-    var header = el('div', 'panel-callers-head');
-    header.appendChild(el('h2', 'panel-section-title', '调用关系图'));
-    if (data.evidence !== 'static') {
-      header.appendChild(el('span', 'panel-graph-badge',
-        data.evidence === 'partial' ? '部分边为推断' : '关系为推断'));
-    }
-    section.appendChild(header);
-
-    var byId = {};
-    for (var node of data.nodes || []) byId[node.id] = node;
-
-    var upstream = el('ul', 'panel-graph-list');
-    var downstream = el('ul', 'panel-graph-list');
-    for (var edge of data.edges) {
-      if (edge.to === data.root) upstream.appendChild(graphEdgeRow(edge, byId, true));
-      else if (edge.from === data.root) downstream.appendChild(graphEdgeRow(edge, byId, false));
-    }
-
-    var root = byId[data.root];
-    if (upstream.childNodes.length > 0) {
-      section.appendChild(el('div', 'panel-graph-label', '调用者'));
-      section.appendChild(upstream);
-    }
-    if (root) {
-      var rootRow = el('div', 'panel-graph-root');
-      rootRow.appendChild(el('span', 'panel-graph-name', root.name));
-      section.appendChild(rootRow);
-    }
-    if (downstream.childNodes.length > 0) {
-      section.appendChild(el('div', 'panel-graph-label', '被调用'));
-      section.appendChild(downstream);
-    }
-  }
-
-  /** 一行边：端点名字 + 方向 + 证据位置按钮（没有证据就只写推断）。 */
-  function graphEdgeRow(edge, byId, incoming) {
-    var row = el('li', 'panel-graph-edge');
-    var other = byId[incoming ? edge.from : edge.to];
-    var targetName = other ? other.name : (incoming ? edge.from : edge.to);
-    var isDefinition = !incoming && (!edge.evidence || edge.navigationId !== edge.evidence.id);
-    var name = edge.navigationId
-      ? button(targetName, 'panel-call-site panel-graph-name')
-      : el('span', 'panel-graph-name', targetName);
-    name.title = (isDefinition ? '跳到定义' : '跳到调用点') + (other ? ' · ' + other.path + ':' + other.line : '');
-    if (edge.navigationId) name.addEventListener('click', jumpToCallSite(edge.navigationId));
-    row.appendChild(name);
-    row.appendChild(el('span', 'panel-graph-verb', edge.label || '调用'));
-    if (edge.evidence && edge.evidence.id) {
-      var link = button(edge.evidence.path + ':' + edge.evidence.line, 'panel-call-site panel-graph-evidence');
-      link.title = '跳到支撑这条关系的代码';
-      link.addEventListener('click', jumpToCallSite(edge.evidence.id));
-      row.appendChild(link);
-    }
-    return row;
   }
 
   /**
@@ -662,65 +469,6 @@
     link.title = '跳到源码第 ' + line + ' 行';
     link.addEventListener('click', function () { postAction({ type: 'jump-to-selection-line', line: line }); });
     return link;
-  }
-
-  /** 相关跳转紧接讲解正文，按内容高度常驻显示。 */
-  function renderNavigation(next) {
-    var review = next.codeAnalysis;
-    dom.relatedActions.textContent = '';
-    if (review?.sourceLine) {
-      dom.relatedActions.appendChild(selectionLineButton('回到这段代码', review.sourceLine));
-    } else if (!review && next.symbol && !next.needsRefresh) {
-      var locate = button('回到这段代码');
-      locate.addEventListener('click', function () { postAction({ type: 'locate' }); });
-      dom.relatedActions.appendChild(locate);
-    }
-    var canShowCalls = review ? review.canShowCalls : Boolean(next.symbol && !next.needsRefresh);
-    if (canShowCalls && !next.incomingCalls) {
-      var calls = button('查看调用关系');
-      calls.addEventListener('click', function () { postAction({ type: 'refresh-calls' }); });
-      dom.relatedActions.appendChild(calls);
-    }
-    if (review || next.notes || next.symbol) {
-      var definition = button('跳到相关定义…');
-      definition.addEventListener('click', function () { postAction({ type: 'find-related-definition' }); });
-      dom.relatedActions.appendChild(definition);
-      if (!review || review.kind !== 'history') {
-        var rankDefinitions = button('AI 推荐相关定义…');
-        rankDefinitions.addEventListener('click', function () { postAction({ type: 'rank-related-definition' }); });
-        dom.relatedActions.appendChild(rankDefinitions);
-      }
-    }
-    if ([next.incomingCalls, next.outgoingCalls].some(function (section) {
-      return section && section.kind === 'ready' && section.groups.some(function (group) { return group.definitionId || group.sites.length; });
-    })) {
-      var ranked = next.relatedRanking;
-      if (!ranked || ranked.status === 'fallback') {
-        var rankCalls = button('AI 筛选相关跳转');
-        rankCalls.addEventListener('click', function () { postAction({ type: 'filter-related' }); });
-        dom.relatedActions.appendChild(rankCalls);
-      } else {
-        var restore = button('恢复本地相关跳转');
-        restore.addEventListener('click', function () { postAction({ type: 'restore-related' }); });
-        dom.relatedActions.appendChild(restore);
-      }
-      if (ranked && ranked.status === 'running') dom.relatedActions.appendChild(el('span', '', 'AI 正在排序…'));
-      if (ranked && ranked.note) dom.relatedActions.appendChild(el('span', '', ranked.note));
-      if (ranked && ranked.links) {
-        var list = el('ol', 'panel-related-recommendations');
-        ranked.links.forEach(function (item) {
-          var row = el('li', 'panel-call-site-item');
-          var link = button(item.label, 'panel-call-site');
-          link.addEventListener('click', jumpToCallSite(item.id));
-          row.appendChild(link);
-          row.appendChild(el('span', 'panel-call-explanation', item.reason));
-          list.appendChild(row);
-        });
-        dom.relatedActions.appendChild(list);
-      }
-    }
-    // 显隐统一由 render() 裁决：空面板整块藏起来（顶部已有「按名字找定义」），
-    // 有内容时按高度常驻。这里只负责填按钮，不碰 hidden。
   }
 
   function notesAnchorKey(anchor) {
@@ -1209,7 +957,7 @@
       (function (turn) {
         var wrap = chatTurn(turn.question);
         var response = chatResponse();
-        response.appendChild(renderAnswerText(turn.answer));
+        response.appendChild(renderAnswerText(turn.answer, chat && next.codeAnalysis.kind !== 'history' ? turn.sourceLinks : undefined, next.codeAnalysis?.id));
         wrap.appendChild(response);
         if (!chat && isStale(turn, currentBodyHash)) {
           // 03 §4.4：bodyHash 变更只做标注，历史不删。
@@ -1255,7 +1003,28 @@
     return response;
   }
 
-  function renderAnswerText(answer) {
+  function renderSourceProse(prose, links, analysisId) {
+    var body = el('div', 'panel-answer-prose');
+    var byId = new Map((links || []).map(function (link) { return [link.id, link.label]; }));
+    prose.split(/(?:`\[\[src:([A-Za-z0-9_-]{1,128})\]\]`|\[\[src:([A-Za-z0-9_-]{1,128})\]\])/).forEach(function (part, index) {
+      if (index % 3 === 0) {
+        if (part) body.appendChild(historyText('span', '', part));
+        return;
+      }
+      if (!part || !byId.has(part)) return;
+      var link = button(byId.get(part), 'followup-source-link');
+      link.setAttribute('data-source-id', part);
+      link.title = '跳到已核实的源码位置';
+      link.addEventListener('click', function () {
+        // Keep the analysis ID attached to this DOM turn, guard against stale detached buttons.
+        if (state?.codeAnalysis?.id === analysisId) postAction({ type: 'openFollowupLink', id: part });
+      });
+      body.appendChild(link);
+    });
+    return body;
+  }
+
+  function renderAnswerText(answer, links, analysisId) {
     var body = el('div', 'panel-answer');
     answer.split(/```[^\n]*\n([\s\S]*?)```/).forEach(function (part, index) {
       if (!part) return;
@@ -1265,7 +1034,7 @@
         body.appendChild(block);
       } else {
         var prose = part.trim();
-        if (prose) body.appendChild(historyText('div', 'panel-answer-prose', prose));
+        if (prose) body.appendChild(renderSourceProse(prose, links, analysisId));
       }
     });
     return body;
@@ -1444,6 +1213,9 @@
         // 扩展侧推回的候选：只更新候选区，不整页重画（整页重画会让输入框失焦）。
         renderProposals(message);
         break;
+      case 'proposal-opened':
+        finishProposalOpen(message);
+        break;
       case 'error':
         // 错误只显示在底部条，不弹窗、不阻塞输入。
         dom.footer.textContent = message.message;
@@ -1485,18 +1257,22 @@
       if (!event.isComposing) requestProposals();
     });
     dom.proposeInput.addEventListener('compositionend', requestProposals);
-    dom.proposeFilter.addEventListener('click', function () {
-      if (proposeTimer === null && proposeQuery === currentProposalQuery())
-        postAction({ type: 'filter-proposals', query: proposeQuery });
-    });
-    dom.proposeRestore.addEventListener('click', function () {
-      if (proposeTimer === null && proposeQuery === currentProposalQuery())
-        postAction({ type: 'restore-proposals', query: proposeQuery });
-    });
     dom.proposeInput.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) {
+      if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && liveProposalRows()) {
         event.preventDefault();
-        requestProposalsNow();
+        var step = event.key === 'ArrowDown' ? 1 : -1;
+        var index = proposalRows.findIndex(function (entry) { return entry.item.targetId === proposalActive; });
+        if (index < 0) index = step > 0 ? 0 : proposalRows.length - 1;
+        else index = Math.max(0, Math.min(proposalRows.length - 1, index + step));
+        selectProposal(proposalRows[index].item.targetId, true);
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (event.repeat) return;
+        var entry = liveProposalRows() && proposalRows.find(function (option) { return option.item.targetId === proposalActive; });
+        if (entry) activateProposal(entry.item);
+        else requestProposalsNow();
       }
       if (event.key === 'Escape' && !event.isComposing) {
         event.preventDefault();
@@ -1519,7 +1295,11 @@
   /** 产生当前列表的查询：用来丢弃迟到的旧结果。 */
   var proposeQuery = '';
   var proposeTimer = null;
-  var proposalClick = null;
+  var proposalRows = [];
+  var proposalActive = null;
+  var proposalActivation = null;
+  var proposalActivationId = 0;
+  var proposalPaint = 0;
 
   function currentProposalQuery() {
     // Match the host protocol; preserve a single trailing space only for a whole symbol.
@@ -1533,16 +1313,65 @@
     return /^(?:~?[A-Za-z_]\w*)(?:(?:::|\.)~?[A-Za-z_]\w*)*$/.test(name);
   }
 
-  function cancelProposalClick() {
-    if (proposalClick !== null) clearTimeout(proposalClick.timer);
-    proposalClick = null;
+  function liveProposalRows() {
+    return proposalRows.length > 0 && proposeTimer === null && proposeQuery === currentProposalQuery();
+  }
+
+  function selectProposal(id, scroll) {
+    if (id !== proposalActive) proposalActivation = null;
+    proposalActive = id;
+    proposalRows.forEach(function (entry) {
+      var active = entry.item.targetId === id;
+      entry.button.setAttribute('aria-selected', String(active));
+      if (active) {
+        dom.proposeInput.setAttribute('aria-activedescendant', entry.button.id);
+        if (scroll && typeof entry.button.scrollIntoView === 'function') entry.button.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    if (id === null) dom.proposeInput.removeAttribute('aria-activedescendant');
+  }
+
+  function resetProposalSelection() {
+    proposalRows = [];
+    proposalActivation = null;
+    selectProposal(null, false);
+    dom.proposeInput.setAttribute('aria-expanded', 'false');
+  }
+
+  function completeProposal(item) {
+    dom.proposeInput.value = item.name + ' ';
+    dom.proposeInput.focus();
+    requestProposalsNow(item.targetId);
+  }
+
+  function finishProposalOpen(message) {
+    var active = proposalActivation;
+    if (!active || active.id !== message.activationId || active.item.targetId !== message.targetId || !liveProposalRows()) return;
+    if (!message.ok) {
+      proposalActivation = null;
+      return;
+    }
+    active.opened = true;
+    if (active.queued) completeProposal(active.item);
+  }
+
+  function activateProposal(item) {
+    if (!liveProposalRows() || !proposalRows.some(function (entry) { return entry.item === item; })) return;
+    selectProposal(item.targetId, false);
+    var canComplete = !/ $/.test(proposeQuery) && item.kind !== 'text' && item.kind !== 'declaration' && !item.usage && isProposalName(item.name);
+    if (canComplete && proposalActivation && proposalActivation.item.targetId === item.targetId) {
+      if (proposalActivation.opened) completeProposal(item);
+      else proposalActivation.queued = true;
+      return;
+    }
+    var id = ++proposalActivationId;
+    proposalActivation = canComplete ? { id: id, item: item, opened: false, queued: false } : null;
+    postAction({ type: 'open-proposal', targetId: item.targetId, activationId: id });
   }
 
   /** 清空候选列表与状态行。 */
   function clearProposals() {
-    cancelProposalClick();
-    dom.proposeFilter.hidden = true;
-    dom.proposeRestore.hidden = true;
+    resetProposalSelection();
     dom.proposeList.textContent = '';
     dom.proposeList.hidden = true;
     dom.proposeStatus.textContent = '';
@@ -1569,8 +1398,9 @@
     var items = Array.isArray(payload.items) ? payload.items : [];
 
     if (status === 'loading') {
-      dom.proposeFilter.hidden = true;
-      dom.proposeRestore.hidden = true;
+      resetProposalSelection();
+      dom.proposeList.textContent = '';
+      dom.proposeList.hidden = true;
       dom.proposeStatus.textContent = '搜索中…';
       dom.proposeStatus.hidden = false;
       return;
@@ -1599,17 +1429,22 @@
 
     var running = payload.filter === 'running';
     var filtered = payload.filter === 'applied';
-    dom.proposeFilter.hidden = filtered;
-    dom.proposeFilter.disabled = running;
-    dom.proposeRestore.hidden = !filtered && !running;
-    var mode = / $/.test(proposeQuery) ? '精确符号名 · ' : '';
+    var locked = / $/.test(proposeQuery);
+    var mode = locked ? '精确符号 · ' : '';
+    var instructions = locked ? ' 条结果 · ↑↓ 选择；点击或回车跳转' : ' 条定义 · ↑↓ 选择；点击或回车跳转，再操作锁定';
     dom.proposeStatus.textContent = mode + (running ? 'AI 推荐中，本地结果仍可使用…'
-      : (payload.filterNote || ((filtered ? 'AI 推荐 · ' : '') + items.length + ' 条结果 · 单击跳转，双击补全')));
+      : (payload.filterNote || ((filtered ? 'AI 推荐 · ' : '') + items.length + instructions)));
     dom.proposeStatus.hidden = false;
+    proposalRows = [];
+    proposalPaint += 1;
     for (var i = 0; i < items.length; i++) {
-      dom.proposeList.appendChild(proposalRow(items[i], payload.filterReasons && payload.filterReasons[items[i].targetId]));
+      var option = proposalRow(items[i], payload.filterReasons && payload.filterReasons[items[i].targetId], proposalPaint + '-' + i);
+      proposalRows.push(option);
+      dom.proposeList.appendChild(option.row);
     }
+    selectProposal(proposalRows.some(function (entry) { return entry.item.targetId === proposalActive; }) ? proposalActive : null, false);
     dom.proposeList.hidden = false;
+    dom.proposeInput.setAttribute('aria-expanded', 'true');
   }
 
   /**
@@ -1618,11 +1453,14 @@
    * 路径必须显示出来——只给名字的列表在「同名定义遍布全仓」时无法判断哪条是目标，
    * 这正是用户反馈「不是目标/没有文件路径」的问题。
    */
-  function proposalRow(item, reason) {
-    var renderedQuery = proposeQuery;
+  function proposalRow(item, reason, key) {
     var row = el('li', 'panel-proposal' + (item.usage === true ? ' is-usage' : ''));
     var open = el('button', 'panel-proposal-open');
     open.type = 'button';
+    row.setAttribute('role', 'none');
+    open.id = 'propose-option-' + key;
+    open.setAttribute('role', 'option');
+    open.setAttribute('tabindex', '-1');
     open.setAttribute('aria-label', '跳到 ' + item.name + ' 的 ' + item.path + ':' + item.line);
     open.appendChild(el('span', 'panel-proposal-name', item.name));
     open.appendChild(el('span', 'panel-proposal-path', item.path + ':' + item.line));
@@ -1634,49 +1472,19 @@
     var description = /^AI 推荐：/.test(reason || '') ? reason : localDescription;
     open.appendChild(el('span', 'panel-proposal-desc', description));
     if (item.signature) open.appendChild(el('span', 'panel-proposal-sig', item.signature));
-    open.title = '单击跳转；双击补全符号';
-    function current() {
-      return typeof item.targetId === 'string' && proposeTimer === null && currentProposalQuery() === renderedQuery;
-    }
-    function complete() {
-      if (!current() || !isProposalName(item.name) || item.kind === 'text') return;
-      cancelProposalClick();
-      dom.proposeInput.value = item.name + ' ';
+    open.title = / $/.test(proposeQuery) ? '点击跳转' : '点击跳转；再次点击锁定符号';
+    open.addEventListener('click', function () {
+      if (!liveProposalRows()) return;
       dom.proposeInput.focus();
-      requestProposalsNow();
-    }
-    open.addEventListener('click', function (event) {
-      if (!current()) return;
-      // Keyboard activation is immediate. Pair pointer clicks even if a late AI
-      // annotation re-renders this row between the two clicks.
-      if (!event.detail || item.kind === 'text' || !isProposalName(item.name)) {
-        postAction({ type: 'open-proposal', targetId: item.targetId });
-        return;
-      }
-      if (proposalClick !== null && proposalClick.id === item.targetId && proposalClick.query === renderedQuery) {
-        complete();
-        return;
-      }
-      cancelProposalClick();
-      proposalClick = {
-        id: item.targetId, query: renderedQuery,
-        timer: setTimeout(function () {
-          proposalClick = null;
-          if (current()) postAction({ type: 'open-proposal', targetId: item.targetId });
-        }, 420)
-      };
-    });
-    open.addEventListener('dblclick', function (event) {
-      if (typeof event.preventDefault === 'function') event.preventDefault();
-      complete();
+      activateProposal(item);
     });
     row.appendChild(open);
-    return row;
+    return { row: row, button: open, item: item };
   }
 
   /** 输入变化：防抖后发 `find-proposals`。空输入立刻发（把列表撤掉）。 */
   function requestProposals() {
-    cancelProposalClick();
+    resetProposalSelection();
     var query = currentProposalQuery();
     proposeQuery = query;
     if (proposeTimer !== null) {
@@ -1691,8 +1499,6 @@
     // 先清掉旧结果：新查询的候选还没回来，继续显示上一批名字会让人点错。
     dom.proposeList.textContent = '';
     dom.proposeList.hidden = true;
-    dom.proposeFilter.hidden = true;
-    dom.proposeRestore.hidden = true;
     dom.proposeStatus.textContent = '搜索中…';
     dom.proposeStatus.hidden = false;
     var pending = query;
@@ -1704,7 +1510,7 @@
   }
 
   /** 输入框的 Enter：立刻搜一次（跳过防抖），光标留在输入框里。 */
-  function requestProposalsNow() {
+  function requestProposalsNow(lockedTargetId) {
     var query = currentProposalQuery();
     if (query === '') return;
     proposeQuery = query;
@@ -1713,7 +1519,9 @@
       proposeTimer = null;
     }
     clearProposals();
-    postAction({ type: 'find-proposals', query: query });
+    var message = { type: 'find-proposals', query: query };
+    if (lockedTargetId) message.lockedTargetId = lockedTargetId;
+    postAction(message);
   }
 
   function start() {

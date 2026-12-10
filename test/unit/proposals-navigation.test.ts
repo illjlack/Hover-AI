@@ -15,6 +15,7 @@ const stub = 'data:text/javascript,' + encodeURIComponent(String.raw`
 const state = () => globalThis.__proposalState;
 export const Uri = { joinPath: (base, ...parts) => state().joinPath(base, ...parts) };
 export const window = { showTextDocument: async (doc, opts) => {
+  if (opts.preserveFocus !== true) throw new Error('search input must retain keyboard focus');
   state().opened.push({uri: doc.uri, range: opts.selection}); return { revealRange() {} };
 } };
 export const TextEditorRevealType = { InCenter: 1 };
@@ -68,7 +69,7 @@ test('输入 → 真实 rg 两阶段 → 点定义：十几个邻近调用不遮
   const job = searchProposals('Engine::ReadConfig(0)', {scope,targets,logger:{warn(){}},
     emit: msg => { if (msg.status === 'ready') batches.push(msg.items); }});
   await job.done;
-  assert.ok(batches[0]!.length >= 12 && batches[0]!.every(c => c.usage));
+  assert.deepEqual(batches[0], [], '初始模糊搜索不显示附近调用');
   const top = batches.at(-1)![0]!;
   assert.equal(top.path, rel);
   assert.equal(top.usage, false);
@@ -109,7 +110,7 @@ test('候选绑定：文件被移动、相同签名不唯一、旧会话/越界�
   assert.equal(state.opened.length,2);
 });
 
-test('fmt-style: 真实 rg 跨文件定位分行实现；保留声明但不抢首位；仅后续行改变也会拒绝旧跳转', {skip: !hasRg}, async t => {
+test('fmt-style: 仅精确名称显示声明；分行定义坐标正确；修改后拒绝旧跳转', {skip: !hasRg}, async t => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'hover-proposal-multiline-'));
   t.after(async () => { await rm(base, {recursive:true,force:true}); });
   await mkdir(path.join(base,'near'));
@@ -131,6 +132,8 @@ test('fmt-style: 真实 rg 跨文件定位分行实现；保留声明但不抢�
   await job.done;
   assert.equal(final[0]?.kind,'function');
   assert.equal(final[0]?.path,'impl.h');
+  assert.ok(final.every(c => c.kind === 'function'));
+  await searchProposals(query + ' ',{scope,targets,logger:{warn(){}},emit:msg => {if (msg.status==='ready') final=msg.items;}}).done;
   assert.ok(final.filter(c => c.kind === 'declaration').length >= 12);
   const body = final[0]!, declaration = final.find(c => c.path === 'near/interface.h')!;
   await targets.open(body.targetId);
@@ -170,7 +173,7 @@ test('fmt 11.2.0 checkout: 真实 rg 排序与目标 URI/UTF-16 选区', {skip:!
   const {searchProposals,ProposalTargets,proposalScopeOf} = await library;
   const targets = new ProposalTargets(); let result: readonly ProposalItem[] = [];
   const subject = 'report_system_error';
-  await searchProposals(subject, {scope:proposalScopeOf({uri:uri(path.join(root.fsPath,'src/os.cc'))} as vscode.TextDocument),
+  await searchProposals(subject + ' ', {scope:proposalScopeOf({uri:uri(path.join(root.fsPath,'src/os.cc'))} as vscode.TextDocument),
     targets,logger:{warn(){}},emit:m=>{if(m.status==='ready') result=m.items;}}).done;
   const coordinates: [string,number,number,string][] = [
     ['include/fmt/format-inl.h',1437,15,'function'], ['include/fmt/format.h',4141,14,'declaration'],
@@ -233,10 +236,27 @@ test('真实 ripgrep：缩写匹配、定义优先，末尾空格只留完整符
   const def=fuzzy.find(x=>x.name==='report_system_error'&&x.kind==='function');
   assert.ok(def,'缩写要打到完整函数名而不是拼凑假目标');
   assert.equal(fuzzy[0]?.usage,false);
+  assert.ok(fuzzy.every(x=>!x.usage && x.kind!=='declaration' && x.kind!=='text'));
   await targets.open(def.targetId);
   assert.deepEqual(state.opened[0]?.range.start,{line:0,character:5});
   const exact=await run('report_system_error ');
   assert.deepEqual(exact.map(x=>[x.name,x.kind,x.line]),[
     ['report_system_error','function',1],['report_system_error','declaration',3],['report_system_error','usage',4],
   ]);
+});
+
+
+test('初始模糊搜索：同文件超过总候选上限的引用也不挤掉末尾定义', {skip:!hasRg}, async t => {
+  const root=await mkdtemp(path.join(os.tmpdir(),'hover-def-before-cap-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'late.cpp');
+  await writeFile(file, ['void LoadCfg(int);','void caller() {', ...Array(450).fill('  LoadCfg(0);'), '}',
+    'void LoadCfg(int) {}', '// LoadCfg'].join('\n'));
+  stateFor([uri(root)], f=>readFile(f,'utf8'));
+  const {ProposalTargets,searchProposals}=await library;
+  const targets=new ProposalTargets();
+  const scope={rootUri:uri(root),cwd:root,localTarget:'.'};
+  const batches:(readonly ProposalItem[])[]=[];
+  await searchProposals('Lo',{scope,targets,logger:{warn(){}},emit:p=>{if (p.status==='ready') batches.push(p.items);}}).done;
+  assert.deepEqual(batches.flat().map(x=>[x.name,x.kind,x.line]), [['LoadCfg','function',454]]);
 });

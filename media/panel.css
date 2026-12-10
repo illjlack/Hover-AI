@@ -393,6 +393,12 @@ body {
   outline: none;
 }
 
+.panel-proposal-open[aria-selected="true"] {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+  border-color: var(--vscode-focusBorder, transparent);
+}
+
 .panel-proposal-name {
   font-family: var(--vscode-editor-font-family, monospace);
   overflow-wrap: anywhere;
@@ -1226,4 +1232,23 @@ button.panel-composer-context {
     padding-top: 4px;
     padding-bottom: 4px;
   }
+}
+
+/* Only source targets verified by the extension host are exposed as inline buttons. */
+.followup-source-link {
+  border: 0;
+  border-radius: 2px;
+  padding: 0 0.25em;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+.followup-source-link:hover {
+  color: var(--vscode-textLink-activeForeground, var(--vscode-textLink-foreground));
+}
+.followup-source-link:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
 }

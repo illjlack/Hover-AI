@@ -134,8 +134,6 @@ test('启动：panel.js 在 panel.ts 生成的 HTML 上执行完毕，搭出骨�
     'tools',
     'body',
     'sections',
-    'callers',
-    'callees',
     'chat-title',
     'send',
     'stop',
@@ -156,40 +154,6 @@ test('启动：panel.js 在 panel.ts 生成的 HTML 上执行完毕，搭出骨�
     [{ type: 'ready' }],
     `启动后应当只发一条 ready；实际：${JSON.stringify(h.env.posted)}`,
   );
-});
-
-test('调用者卡片：按调用点显示，点击只发送当前调用点的 ID', async () => {
-  const h = await startPanel();
-  await h.pushState({
-    symbol: sym(),
-    incomingCalls: { kind: 'ready', groups: [{ name: 'main', sites: [
-      { id: 'site-1', label: '04/main.cpp:337', column: 17 },
-      { id: 'site-2', label: '04/main.cpp:338', column: 12 },
-    ] }] },
-  });
-  const calls = h.byId('callers');
-  assert.match(calls.textContent, /相关用法 · 谁调用它/);
-  assert.match(calls.textContent, /main/);
-  assert.deepEqual(buttonLabels(calls), ['刷新', '04/main.cpp:337:17', '04/main.cpp:338:12']);
-  calls.querySelector('.panel-call-site')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'site-1' });
-});
-
-test('被调函数的调用点与定义分别发送不同的定位 ID', async () => {
-  const h = await startPanel();
-  await h.pushState({
-    symbol: sym(),
-    outgoingCalls: { kind: 'ready', groups: [{ name: 'Application::init', definitionId: 'definition', sites: [
-      { id: 'site', label: '04/main.cpp:337', column: 17 },
-    ] }] },
-  });
-  const section = h.byId('callees');
-  assert.match(section.textContent, /它用到的函数/);
-  assert.deepEqual(buttonLabels(section), ['跳到定义', '04/main.cpp:337:17']);
-  section.querySelector('.panel-definition-link')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition' });
-  section.querySelector('.panel-caller-sites')?.querySelector('.panel-call-site')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'site' });
 });
 
 test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async () => {
@@ -233,11 +197,8 @@ test('选区和提交历史在侧栏显示对应的标题及 Git 证据', async 
   assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-selection-line', line: 8, analysisId: 3 });
   assert.doesNotMatch(reading.textContent, /为什么改过|原始提交说明/);
   assert.equal(h.byId('composer').hidden, false);
-  assert.equal(h.byId('related').tagName, 'SECTION', '相关跳转在正文后常驻，不设折叠入口');
-  assert.equal(h.byId('related').hidden, false);
+  assert.equal(h.env.document.getElementById?.('related'), null, '不再显示独立相关跳转区块');
   assert.equal(h.byId('tools').children[0]?.textContent, '×', '关闭选区不再返回符号讲解');
-  h.byId('related-actions').children[1]?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'refresh-calls', analysisId: 3 });
 });
 
 test('启动：无选区时只提示选择代码并提供连接配置入口', async () => {
@@ -257,10 +218,10 @@ test('启动：无选区时只提示选择代码并提供连接配置入口', as
   assert.equal(h.byId('sections').children.length, 0, '无选区时不渲染无人请求的骨架');
   assert.equal(h.byId('levels').hidden, true);
   assert.equal(h.byId('composer').hidden, true);
-  assert.equal(h.byId('related').hidden, true);
+  assert.equal(h.env.document.getElementById?.('related'), null);
   assert.equal(h.byId('notes').hidden, true);
   assert.equal(h.byId('empty-selection').hidden, false);
-  assert.match(h.byId('empty-selection').textContent, /选择一段代码/);
+  assert.match(h.byId('empty-selection').textContent, /选择一段代码.*继续追问/);
   assert.equal(h.byId('title').textContent, '解释选中代码');
   assert.equal(h.byId('subtitle').textContent, '');
   assert.deepEqual(buttonLabels(h.byId('tools')), ['⚙']);
@@ -268,11 +229,11 @@ test('启动：无选区时只提示选择代码并提供连接配置入口', as
   assert.deepEqual(h.env.posted.at(-1), { type: 'configure-connection' });
 });
 
-test('同一选区的独立进度更新：解释未完成即可查询调用关系，固定按钮双向切换', async () => {
+test('同一选区的独立进度更新：解释继续加载，固定按钮双向切换', async () => {
   const h = await startPanel();
   const loading = { id: 9, kind: 'selection', subtitle: 'run.cpp:7–10', sourceLine: 7, status: 'loading' } as const;
   await h.pushState({ codeAnalysis: loading });
-  assert.doesNotMatch(h.byId('related-actions').textContent, /查看调用关系/);
+  assert.equal(h.env.document.getElementById?.('related-actions'), null);
   assert.match(h.byId('code-analysis').textContent, /正在解释/);
   const pin = h.byId('tools').querySelector('.panel-pin');
   assert.ok(pin);
@@ -282,10 +243,6 @@ test('同一选区的独立进度更新：解释未完成即可查询调用关�
 
   await h.pushState({ pinned: true, codeAnalysis: { ...loading, canShowCalls: true } });
   assert.match(h.byId('code-analysis').textContent, /正在解释/, '独立进度不应将AI结果误标为完成');
-  const calls = h.byId('related-actions').children.find((child) => child.textContent === '查看调用关系');
-  assert.ok(calls, '同一分析id/status的进度更新必须立即呈现调用查询入口');
-  calls.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'refresh-calls', analysisId: 9 });
   const pinned = h.byId('tools').querySelector('.panel-pin');
   assert.ok(pinned);
   assert.equal(pinned.getAttribute('aria-pressed'), 'true');
@@ -697,43 +654,7 @@ test('窄视图（<320px）：分区变成 <details>，L3 默认折叠、L0–L2
 /* 十、协议一致性：webview 发出的每一种消息都能被扩展侧解析              */
 /* ------------------------------------------------------------------ */
 
-test('小图：渲染调用者与端点，点函数名和证据分别发送宿主 ID', async () => {
-  const h = await startPanel();
-  await h.pushState({
-    symbol: sym(),
-    callGraph: { kind: 'ready', graph: {
-      title: 'RSMainThread::Init',
-      root: 'src/rs_main_thread.cpp:268:RSMainThread::Init',
-      nodes: [
-        { id: 'src/rs_main_thread.cpp:268:RSMainThread::Init', name: 'RSMainThread::Init', path: 'src/rs_main_thread.cpp', line: 268, kind: 'function' },
-        { id: 'src/main.cpp:40:main', name: 'main', path: 'src/main.cpp', line: 40, kind: 'function' },
-        { id: 'src/loop.cpp:12:Loop::Run', name: 'Loop::Run', path: 'src/loop.cpp', line: 12, kind: 'function' },
-      ],
-      edges: [
-        { from: 'src/main.cpp:40:main', to: 'src/rs_main_thread.cpp:268:RSMainThread::Init', label: '调用', navigationId: 'call-1', evidence: { id: 'call-1', path: 'src/main.cpp', line: 44 } },
-        { from: 'src/rs_main_thread.cpp:268:RSMainThread::Init', to: 'src/loop.cpp:12:Loop::Run', label: '调用', navigationId: 'definition-2', evidence: { id: 'call-2', path: 'src/rs_main_thread.cpp', line: 300 } },
-      ],
-      evidence: 'static',
-    } },
-  });
-  const graph = h.byId('graph');
-  assert.equal(graph.hidden, false);
-  assert.match(graph.textContent, /RSMainThread::Init/);
-  assert.match(graph.textContent, /main/);
-  assert.match(graph.textContent, /Loop::Run/);
 
-  // 证据按钮：点击把「支撑这条关系的代码位置」传回扩展侧。
-  graph.querySelector('.panel-graph-evidence')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'call-1' });
-  graph.querySelectorAll('.panel-graph-edge')[1]?.querySelector('.panel-graph-name')?.click();
-  assert.deepEqual(h.env.posted.at(-1), { type: 'jump-to-call', id: 'definition-2' });
-});
-
-test('小图：没有可画的关系时整块 hidden，不占空间', async () => {
-  const h = await startPanel();
-  await h.pushState({ symbol: sym() });
-  assert.equal(h.byId('graph').hidden, true, '没有 callGraph 时不应显示图区');
-});
 
 /* ------------------------------------------------------------------ */
 /* 相关跳转里的按名字实时搜索                                          */
@@ -825,12 +746,12 @@ test('按名字实时搜：候选带 `路径:行号`，点一条只回传宿主 
   assert.deepEqual(h.env.posted.at(-1), {
     type: 'open-proposal',
     targetId: 'proposal-1',
+    activationId: 1,
   });
 });
 
-test('双击候选补全并加空格锁定，取消单击跳转；保留中文说明', async () => {
+test('同一候选两次点击：第一次立即跳转，快速第二次等跳转完成再锁定', async () => {
   const h = await startPanel();
-  await h.pushState({ symbol: sym() });
   const input = h.byId('propose-input');
   input.value = 'CFS';
   input.dispatchEvent({ type: 'input' });
@@ -840,18 +761,70 @@ test('双击候选补全并加空格锁定，取消单击跳转；保留中文�
   const button = h.byId('propose-list').querySelector('.panel-proposal-open')!;
   assert.match(button.textContent, /处理冻结的表面缓冲区/);
   button.dispatchEvent({type:'click', detail:1});
-  button.dispatchEvent({type:'click', detail:2});
-  button.dispatchEvent({type:'dblclick',detail:2});
+  assert.deepEqual(h.env.posted.at(-1), {type:'open-proposal',targetId:'proposal-1',activationId:1});
+  button.dispatchEvent({type:'click', detail:1}); // A normal second click; no OS double-click timing requirement.
+  assert.equal(input.value, 'CFS');
+  assert.equal(h.env.posted.filter(m => m.type === 'open-proposal').length, 1);
+  await h.panel.post({type:'proposal-opened',targetId:'proposal-1',activationId:1,ok:true});
   const query = 'ConsumeFrozenSurfaceBuffers ';
   assert.equal(input.value, query);
-  assert.deepEqual(h.env.posted.at(-1), {type:'find-proposals',query});
-  assert.deepEqual(parseInboundMessage(h.env.posted.at(-1)), {type:'find-proposals',query});
-  await waitDebounce(450);
-  assert.ok(!h.env.posted.some(m => m.type === 'open-proposal'));
-  await h.panel.post({type:'find-proposals',query,status:'ready',items:[proposal()]});
-  h.byId('propose-list').querySelector('.panel-proposal-open')!.dispatchEvent({type:'click',detail:1});
-  await waitDebounce(450);
-  assert.deepEqual(h.env.posted.at(-1), {type:'open-proposal',targetId:'proposal-1'});
+  assert.deepEqual(parseInboundMessage(h.env.posted.at(-1)), {type:'find-proposals',query,lockedTargetId:'proposal-1'});
+});
+
+test('方向键选中同名重载；AI 重排按候选 ID 保持高亮，第二次 Enter 锁定', async () => {
+  const h = await startPanel();
+  const input = h.byId('propose-input');
+  const key = (key: string, data = {}) => input.dispatchEvent({type:'keydown',key,preventDefault(){},...data});
+  const a = proposal();
+  const b = proposal({targetId:'proposal-2',line:311});
+  const show = (items: unknown[], filter?: string) => h.panel.post({type:'find-proposals',query:'CFS',status:'ready',items,filter});
+  const options = () => h.byId('propose-list').querySelectorAll('.panel-proposal-open');
+  input.value = 'CFS';
+  input.dispatchEvent({type:'input'});
+  await waitDebounce();
+  await show([a,b]);
+  key('ArrowDown'); key('ArrowDown'); key('ArrowUp'); key('ArrowDown');
+  assert.equal(input.getAttribute('aria-activedescendant'), options()[1]!.id);
+  key('Enter',{isComposing:true});
+  key('Enter',{keyCode:229});
+  assert.equal(h.env.posted.filter(m => m.type === 'open-proposal').length,0);
+  key('Enter');
+  assert.deepEqual(h.env.posted.at(-1), {type:'open-proposal',targetId:'proposal-2',activationId:1});
+  await h.panel.post({type:'proposal-opened',targetId:'proposal-2',activationId:1,ok:true});
+  await show([b,a],'applied');
+  assert.equal(input.getAttribute('aria-activedescendant'), options()[0]!.id);
+  key('Enter',{repeat:true});
+  assert.equal(input.value,'CFS');
+  key('Enter');
+  assert.equal(input.value,'ConsumeFrozenSurfaceBuffers ');
+  assert.deepEqual(h.env.posted.at(-1), {type:'find-proposals',query:'ConsumeFrozenSurfaceBuffers ',lockedTargetId:'proposal-2'});
+  assert.equal(h.env.posted.filter(m => m.type === 'open-proposal').length,1);
+});
+
+test('切换候选、失败或修改查询后，旧跳转回执不会补全', async () => {
+  const h = await startPanel();
+  const input = h.byId('propose-input');
+  const key = (key: string) => input.dispatchEvent({type:'keydown',key,preventDefault(){}});
+  const ack = (targetId: string, activationId: number, ok: boolean) => h.panel.post({type:'proposal-opened',targetId,activationId,ok});
+  input.value = 'CFS';
+  input.dispatchEvent({type:'input'});
+  await waitDebounce();
+  await h.panel.post({type:'find-proposals',query:'CFS',status:'ready',items:[proposal(),proposal({targetId:'ref',name:'OtherName',kind:'text'})]});
+  key('ArrowDown'); key('Enter'); key('Enter'); key('ArrowDown'); key('Enter');
+  await ack('proposal-1',1,true);
+  key('Enter'); // text results remain navigable and never lock
+  assert.equal(h.env.posted.at(-1)?.targetId,'ref');
+  assert.equal(input.value,'CFS');
+  key('ArrowUp'); key('Enter'); key('Enter');
+  await ack('proposal-1',4,false);
+  assert.equal(input.value,'CFS');
+  key('Enter'); key('Enter');
+  assert.equal(h.env.posted.at(-1)?.activationId,5);
+  input.value = 'new';
+  input.dispatchEvent({type:'input'});
+  await ack('proposal-1',5,true);
+  assert.equal(input.value,'new');
+  assert.equal(input.getAttribute('aria-activedescendant'),null);
 });
 
 test('按名字实时搜：迟到的旧结果被丢弃，不会盖掉新输入', async () => {
@@ -904,7 +877,7 @@ test('按名字实时搜：候选出现后整页重画不会把列表连同区�
   // 讲解被关掉、面板回到空态：`#related-actions` 里不再有按钮，也没有调用关系与图。
   // 按旧公式 `#related` 会被重新藏起来，刚搜出来的候选跟着消失，用户看到列表闪一下。
   await h.pushState();
-  assert.equal(h.byId('related').hidden, true, '无上下文跳转时不必展开独立区块');
+  assert.equal(h.env.document.getElementById?.('related'), null, '无上下文跳转时不必展开独立区块');
   assert.equal(h.byId('propose-list').hidden, false, '重画后候选列表必须仍然可见');
   assert.equal(h.byId('propose-list').querySelectorAll('.panel-proposal').length, 1);
 });
@@ -930,16 +903,16 @@ test('按名字实时搜：三种空结果的状态文案互不混用', async ()
   assert.doesNotMatch(status.textContent, /搜索工具/);
 });
 
-test('常驻「按名字找定义」：空面板也可见，Enter/按钮发出 find-definition，空输入不发', async () => {
+test('手动名称查找仍然可用', async () => {
   const h = await startPanel();
   // 骨架建好、还没收到任何 state 时，常驻输入区就在：它不依赖面板状态。
-  assert.equal(h.byId('find').hidden, false, '收到 state 前常驻输入区就应可见');
+  assert.equal(h.byId('find').hidden, false, '未加载时也可手动查找');
   // 空态：`#empty-selection` 显示、底部追问框隐藏，常驻输入区仍然可见——这正是它与
   // 底部追问框分开的理由。
   await h.pushState();
   assert.equal(h.byId('empty-selection').hidden, false, '前提：空态提示应可见');
   assert.equal(h.byId('composer').hidden, true, '前提：底部追问框在空态是隐藏的');
-  assert.equal(h.byId('find').hidden, false, '按名字找定义不依赖 state，空态也必须可见');
+  assert.equal(h.byId('find').hidden, false, '空态仍可手动查找');
 
   const input = h.byId('find-input');
   const go = h.byId('find-go');
@@ -971,7 +944,7 @@ test('常驻「按名字找定义」：空面板也可见，Enter/按钮发出 f
 
   // 空态收到的 state 推送也不该把它藏起来。
   await h.pushState({ symbol: sym() });
-  assert.equal(h.byId('find').hidden, false, '有符号时同样常驻');
+  assert.equal(h.byId('find').hidden, false, '解释时手动查找仍可使用');
 });
 
 test('协议：面板发出的全部消息都能被 parseInboundMessage 接受', async () => {
@@ -992,23 +965,31 @@ test('协议：面板发出的全部消息都能被 parseInboundMessage 接受',
   }
 });
 
-test('AI 推荐注释随相关链接渲染并仅使用宿主 ID；未点击筛选不发送请求', async () => {
+test('follow-up inserts only per-turn verified links and has no standalone related-jump UI', async () => {
   const h = await startPanel();
-  const patch: Partial<PanelState> = { symbol: sym(), outgoingCalls: { kind: 'ready', groups: [
-    { name: 'Draw', definitionId: 'definition-01', sites: [{ id: 'site-02', label: 'main.cpp:13', column: 7 }] },
-  ] } };
-  await h.pushState(patch);
-  assert.equal(h.env.posted.some(m => m.type === 'filter-related' || m.type === 'rank-related-definition'), false);
-  const actions = h.byId('related-actions');
-  actions.querySelectorAll('button').find(x => x.textContent === 'AI 筛选相关跳转')!.click();
-  assert.deepEqual(h.env.posted.at(-1), {type: 'filter-related'});
-  await h.pushState({ ...patch, relatedRanking: { status: 'ready', links: [
-    { id:'site-02', label:'Draw · main.cpp:13:7', reason:'AI 推荐：查看入口调用' },
-    { id:'definition-01', label:'Draw · 定义', reason:'本地候选 · 未获 AI 推荐' },
-  ] } });
-  assert.match(actions.querySelector('.panel-related-recommendations')!.textContent, /main.cpp:13:7.*查看入口调用.*定义.*未获 AI 推荐/);
-  actions.querySelector('.panel-related-recommendations')!.querySelector('button')!.click();
-  assert.deepEqual(h.env.posted.at(-1), {type:'jump-to-call', id:'site-02'});
-  actions.querySelectorAll('button').find(x => x.textContent === '恢复本地相关跳转')!.click();
-  assert.deepEqual(h.env.posted.at(-1), {type: 'restore-related'});
+  const selection: NonNullable<PanelState['codeAnalysis']> = {
+    id: 9, kind: 'selection', subtitle: 'run.cpp:7', sourceLine: 7, status: 'ready',
+    chat: { busy: false, turns: [
+      { question: '在哪里？', answer: '实现见 [[src:real-id]]，未知 [[src:fake-id]]。', at: 1, bodyHash: null,
+        sourceLinks: [{ id: 'real-id', label: 'run.cpp:7' }] },
+      { question: '另一轮', answer: '尝试复用 [[src:real-id]]', at: 2, bodyHash: null },
+    ] },
+  };
+  await h.pushState({ codeAnalysis: selection });
+  assert.equal(h.env.document.getElementById?.('related'), null);
+  assert.equal(h.env.document.getElementById?.('propose-filter'), null);
+  assert.equal(h.env.document.getElementById?.('propose-restore'), null);
+  const turns = h.byId('turns');
+  const links = turns.querySelectorAll('.followup-source-link');
+  assert.equal(links.length, 1);
+  assert.equal(links[0]?.textContent, 'run.cpp:7');
+  assert.doesNotMatch(turns.textContent, /\[\[src:/);
+  links[0]?.click();
+  assert.deepEqual(h.env.posted.at(-1), { type: 'openFollowupLink', id: 'real-id', analysisId: 9 });
+  assert.deepEqual(parseInboundMessage(h.env.posted.at(-1)), { type: 'openFollowupLink', id: 'real-id' });
+  await h.pushState({ codeAnalysis: { ...selection, id: 10, kind: 'history' } });
+  assert.equal(turns.querySelectorAll('.followup-source-link').length, 0);
+  const oldMessageCount = h.env.posted.length;
+  links[0]?.click();
+  assert.equal(h.env.posted.length, oldMessageCount);
 });

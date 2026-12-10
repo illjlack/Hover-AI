@@ -140,12 +140,12 @@ export function fuzzyLiveSearchPattern(query: string): string | undefined {
  * `--no-config`：不读用户/仓库里的 ripgreprc，保证行为可复现；
  * `--max-count`：单文件条数上限。
  */
-export function buildLiveSearchArgs(query: string, target = '.', perFile = LIVE_PER_FILE_MATCHES, pattern = liveSearchPattern(query)): string[] {
+export function buildLiveSearchArgs(query: string, target = '.', perFile: number | null = LIVE_PER_FILE_MATCHES, pattern = liveSearchPattern(query)): string[] {
   return [
     '--json', '--before-context', String(LIVE_CONTEXT_BEFORE), '--after-context', String(LIVE_CONTEXT_AFTER),
     '--no-messages',
     '--no-config',
-    '--max-count', String(perFile),
+    ...(perFile === null ? [] : ['--max-count', String(perFile)]),
     '--max-filesize', String(LIVE_MAX_BYTES_PER_FILE),
     ...LIVE_EXCLUDED_DIR_NAMES.flatMap((name) => ['--glob', `!**/${name}/**`]),
     '--glob', `*.{${CANDIDATE_EXTENSIONS.join(',')}}`,
@@ -461,10 +461,10 @@ export class LiveHitCollector {
   private readonly byKey = new Map<string, FuzzyCandidate>();
 
   /** 加一条命中；返回是否新增（用于调用方判断是否达到 `LIVE_MAX_MATCHES`）。 */
-  add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string } = {}): boolean {
+  add(hit: RipgrepHit, options: { rootPath?: string; currentPath?: string; definitionsOnly?: boolean } = {}): boolean {
     if (this.byKey.size >= LIVE_MAX_MATCHES) return false;
     const classified = classifyHit(hit);
-    if (classified === null) return false;
+    if (classified === null || (options.definitionsOnly && !isLiveDefinition(classified))) return false;
     const column = hit.text.lastIndexOf(classified.name, hit.start ?? hit.text.indexOf(hit.matchText)) + 1;
     const key = JSON.stringify([options.rootPath ?? '', hit.path, hit.line, column, classified.name]);
     const existing = this.byKey.get(key);
@@ -509,6 +509,8 @@ export class LiveHitCollector {
  * 全部确定性，保证同一批结果每次顺序一致。
  */
 function liveTier(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): number { return c.kind === 'text' ? 3 : c.usage ? 2 : c.kind === 'declaration' ? 1 : 0; }
+
+export function isLiveDefinition(c: Pick<FuzzyCandidate, 'kind' | 'usage'>): boolean { return liveTier(c) === 0; }
 
 export function rankLiveCandidates(
   candidates: readonly FuzzyCandidate[],

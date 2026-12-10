@@ -1,6 +1,7 @@
 // Reading tools are capabilities for one captured selection, not a filesystem API.
 // The model may choose a relation or a selected identifier, never a path or line number.
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { lstat, open, realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import type { AgentTooling, ToolResult } from '../core/agent/types.ts';
@@ -93,7 +94,9 @@ async function projectFor(file: string, workspace: string, check: () => void): P
 }
 
 
-function readingSession({ document, version, range, enabled }: Anchor) {
+type SourceLink = { id: string; label: string };
+type SourceTarget = SourceLink & { document: vscode.TextDocument; range: vscode.Range };
+function readingSession({ document, version, range, enabled }: Anchor, includeLinks = false) {
   const folder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri;
   if (enabled?.() === false || !vscode.workspace.isTrusted || !folder || folder.scheme !== 'file' || document.uri.scheme !== 'file'
     || document.uri.authority !== folder.authority || !isSafeReadingSnippet(relative(folder.fsPath, document.uri.fsPath) ?? '', '')) return;
@@ -153,6 +156,29 @@ function readingSession({ document, version, range, enabled }: Anchor) {
     }
     return slice;
   }
+  const sourceLinks = new Map<string, SourceTarget>();
+  function citation(sample: { file: string; document: vscode.TextDocument; text: string }, location: vscode.Range): string {
+    if (!includeLinks || !sample.document.validateRange(location).isEqual(location)) return sample.text;
+    const id = randomBytes(10).toString('hex');
+    const label = `${sample.file}:${location.start.line + 1}`;
+    sourceLinks.set(id, { id, label, document: sample.document, range: location });
+    return `[[src:${id}]] ${sample.text}`;
+  }
+  function linksFor(answer: string): SourceLink[] {
+    return [...sourceLinks.values()].filter(({ id }) => answer.includes(`[[src:${id}]]`)).map(({ id, label }) => ({ id, label }));
+  }
+  async function openLink(id: string): Promise<void> {
+    const target = sourceLinks.get(id);
+    if (!target) throw new Error('没有这个源码位置。');
+    assertCurrent();
+    const signal = AbortSignal.timeout(TOOL_MS);
+    const slice = await reader(signal);
+    if (!await slice(target.document.uri, target.range.start.line, 0, 0)) throw new Error('该源码位置已不可用。');
+    assertCurrent(); signal.throwIfAborted();
+    if (!target.document.validateRange(target.range).isEqual(target.range)) throw new Error('该源码位置已变更。');
+    const editor = await vscode.window.showTextDocument(target.document, { preview: false, selection: target.range });
+    editor.revealRange(target.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  }
   async function collect(name: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<ToolResult> {
     const slice = await reader(signal);
     signal.throwIfAborted(); assertCurrent();
@@ -162,10 +188,12 @@ function readingSession({ document, version, range, enabled }: Anchor) {
       const before = range.start.line - 1;
       const after = range.end.line + (range.end.character === 0 && range.end.line > range.start.line ? 0 : 1);
       if (before >= 0) {
-        const s = await slice(document.uri, before, 7, 0); if (s) snippets.push(s.text);
+        const s = await slice(document.uri, before, 7, 0);
+        if (s) snippets.push(citation(s, new vscode.Range(new vscode.Position(before, 0), new vscode.Position(before, 0))));
       }
       if (after < document.lineCount) {
-        const s = await slice(document.uri, after, 0, 7); if (s) snippets.push(s.text);
+        const s = await slice(document.uri, after, 0, 7);
+        if (s) snippets.push(citation(s, new vscode.Range(new vscode.Position(after, 0), new vscode.Position(after, 0))));
       }
     } else if (name === 'selection_definition' && Object.keys(args).length === 1 && typeof args.symbol === 'string'
       && /^[A-Za-z_][A-Za-z0-9_]{0,79}$/.test(args.symbol)) {
@@ -179,10 +207,24 @@ function readingSession({ document, version, range, enabled }: Anchor) {
       const at = document.positionAt(document.offsetAt(range.start) + match[0].index);
       const locations = await definitionsAt(document.uri, at);
       signal.throwIfAborted(); assertCurrent();
-      if (locations.length !== 1 || !locations[0]) return denied();
-      const { uri, range: dest } = locations[0];
-      const s = await slice(uri, dest.start.line, 1, 8, { token: chosen, character: dest.start.character });
-      if (s) snippets.push(s.text);
+      if (locations.length === 0 || (!includeLinks && locations.length !== 1)) return denied();
+      const seen = new Set<string>();
+      const candidates: string[] = [];
+      for (const { uri, range: dest } of locations.slice(0, 4)) {
+        const key = `${uri.toString()}:${dest.start.line}:${dest.start.character}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const s = await slice(uri, dest.start.line, 1, 8, { token: chosen, character: dest.start.character });
+        if (!s) continue;
+        const evidence = citation(s, new vscode.Range(dest.start,
+          new vscode.Position(dest.start.line, dest.start.character + chosen.length)));
+        candidates.push(locations.length > 1 ? bounded(evidence, 1150) : evidence);
+        if (candidates.length === 2) break;
+      }
+      if (candidates.length && locations.length > 1) {
+        snippets.push('语言服务返回多个位置。以下是已核实的候选，请展示候选供选择，不要擅自确定目标。');
+      }
+      snippets.push(...candidates);
     } else if (name === 'selection_callers' && !Object.keys(args).length) {
       const position = await selectionFunctionPosition(document, range);
       signal.throwIfAborted(); assertCurrent();
@@ -196,7 +238,7 @@ function readingSession({ document, version, range, enabled }: Anchor) {
       for (const call of (callers ?? []).slice(0, 4)) {
         const site = call.fromRanges[0]; if (!site) continue;
         const s = await slice(call.from.uri, site.start.line, 2, 2);
-        if (s) snippets.push(s.text);
+        if (s) snippets.push(citation(s, site));
         if (snippets.length === 2) break;
       }
     }
@@ -207,7 +249,7 @@ function readingSession({ document, version, range, enabled }: Anchor) {
   const agent: AgentTooling = {
     maxRounds: 2, maxToolChars: MAX_EVIDENCE, assertCurrent,
     tools: [
-      { name: 'selection_definition', parameters: { symbol: '选区内只出现一次的标识符' }, description: '查询语言服务给出的唯一声明/定义位置，并读取带行号的源码；仅函数体能证明实现。' },
+      { name: 'selection_definition', parameters: { symbol: '选区内只出现一次的标识符' }, description: includeLinks ? '查询语言服务的声明/定义位置；有多个结果时返回可核实候选。仅函数体能证明实现。' : '查询语言服务给出的唯一声明/定义位置，并读取带行号的源码；仅函数体能证明实现。' },
       { name: 'selection_callers', parameters: {}, description: '查询选区所属函数的直接调用点，最多两个源码片段。' },
       { name: 'selection_context', parameters: {}, description: '补读同一文件紧邻选区的前后各八行。' },
     ],
@@ -223,11 +265,17 @@ function readingSession({ document, version, range, enabled }: Anchor) {
     },
   };
 
-  return { agent, reader, assertCurrent };
+  return { agent, reader, assertCurrent, linksFor, openLink };
 }
 
 export function createReadingTools(anchor: Anchor): AgentTooling | undefined {
   return readingSession(anchor)?.agent;
+}
+
+/** A turn-scoped reader that can cite only successfully verified tool evidence. */
+export function createFollowupReadingTools(anchor: Anchor) {
+  const session = readingSession(anchor, true);
+  if (session) return { agent: session.agent, linksFor: session.linksFor, openLink: session.openLink };
 }
 
 // Optional AI annotations on host-generated call links follow exactly the same policy as tools.

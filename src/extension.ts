@@ -37,8 +37,9 @@ import { captureSelectionAnalysis, codeSelectionKey, historySource, isCpp, isDif
 import type { CapturedCodeAnalysis } from './vscode/code-analysis.ts';
 import { readSelectionHistory } from './vscode/selection-history.ts';
 import { findCallRelationships, findCallRelationshipsAt, revealCallLocation, selectionFunctionPosition, selectionNavigationTargets } from './vscode/call-hierarchy.ts';
-import { createReadingTools, hasSensitiveReadingMaterial, readCallUsageContext } from './vscode/reading-tools.ts';
+import { createFollowupReadingTools, createReadingTools, hasSensitiveReadingMaterial, readCallUsageContext } from './vscode/reading-tools.ts';
 import { filterSearchProposals } from './core/search-filter.ts';
+import { readingContextAllowed } from './core/config.ts';
 import { createBudgetStore } from './vscode/budget-store.ts';
 import type { BudgetStore } from './vscode/budget-store.ts';
 import { gotoDefinitionForQuery, gotoFuzzy, workspaceFolderForUri } from './vscode/fuzzy.ts';
@@ -475,11 +476,12 @@ function registerPanel(stateRef: ExtensionState, deps: PanelDepsCtx): vscode.Dis
     // 结果用 `find-proposals` 出站消息推回面板，由 webview 渲染候选列表。
     // 搜索根按「活动文档所在工作区 → 文件所在目录 → 第一个工作区根」的顺序算，
     // 见 `proposals.ts` 的 `proposalScopeOf`。
-    findProposals: (query: string) => {
+    findProposals: (query: string, lockedTargetId?: string) => {
       const logger = deps.fuzzyDepsForNotify((message) => panel.notifyError(message)).logger;
       const search = searchProposals(query, {
         scope: proposalScopeOf(vscode.window.activeTextEditor?.document),
         targets: proposalTargets,
+        lockedTargetId,
         logger,
         emit: (payload) => panel.postProposals(payload),
       });
@@ -1190,15 +1192,19 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
       if (hasSensitiveReadingMaterial(sourceLabel, text)) throw new Error('为保护隐私，含敏感文件名或疑似凭据的代码不会发送给 AI。');
     };
     const allowLiveContext = history === undefined && captured.uri.scheme !== 'git' && !isDiffEditor();
-    const extraContextEnabled = () => allowLiveContext && !isDiffEditor() && vscode.workspace.isTrusted
-      && stateRef.config.followupTools && !captured.document.isClosed && captured.document.version === captured.version;
+    const contextScope = () => ({
+      trusted: vscode.workspace.isTrusted,
+      live: allowLiveContext && !isDiffEditor(),
+      current: !captured.document.isClosed && captured.document.version === captured.version,
+    });
+    const extraContextEnabled = () => readingContextAllowed(stateRef.config, 'followup', contextScope());
     let usageSubject = '当前选区所属函数';
     const usageDocuments = new Map<string, { document: vscode.TextDocument; version: number }>();
     const sourceUris = [...captured.sourceUris];
     const syntax = () => profileSyntaxOf(stateRef, context.extensionPath, logger);
-    const readingAgent = () => extraContextEnabled()
-      ? createReadingTools({ document: captured.document, range: captured.range, version: captured.version, enabled: extraContextEnabled })
-      : undefined;
+    const readingAnchor = { document: captured.document, range: captured.range, version: captured.version };
+    const selectionContextEnabled = () => readingContextAllowed(stateRef.config, 'selection', contextScope());
+    const followupLinkTargets = new Map<string, () => Promise<void>>();
     return withPanel((panel) => panel.showCodeAnalysis(
       { kind: history === undefined ? 'selection' : 'history', subtitle: captured.input.subtitle, sourceLine: captured.start },
       sourceUris,
@@ -1208,7 +1214,8 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
         if (history === undefined) {
           // No speculative filesystem or language-server work. Tools run only on a model request.
           // Call-graph discovery remains available as a separate, explicit navigation action.
-          return runCodeAnalysis(signal, (complete) => explainCodeAnalysis(input, complete, signal, readingAgent()));
+          return runCodeAnalysis(signal, (complete) => explainCodeAnalysis(input, complete, signal, selectionContextEnabled()
+             ? createReadingTools({ ...readingAnchor, enabled: selectionContextEnabled }) : undefined));
         }
         const commit = await readSelectionHistory(history, captured.start, captured.end,
           AbortSignal.any([signal, AbortSignal.timeout(9000)]));
@@ -1239,15 +1246,15 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
             () => !captured.document.isClosed && captured.document.version === captured.version, logger, rank);
         },
         getCallUsages: async (calls, signal) => {
-          if (!extraContextEnabled() || calls.incoming.kind !== 'ready') return [];
+          if (!selectionContextEnabled() || calls.incoming.kind !== 'ready') return [];
           usageSubject = calls.subject?.name || '当前选区所属函数';
           usageDocuments.clear();
           return readCallUsageContext({document: captured.document, version: captured.version, range: captured.range,
-            enabled: extraContextEnabled}, calls, usageDocuments, signal);
+            enabled: selectionContextEnabled}, calls, usageDocuments, signal);
         },
         explainCallUsages: async (usages, signal) => {
-          if (!extraContextEnabled()) return {};
-          const unchanged = () => extraContextEnabled() && [...usageDocuments.values()].every(({ document, version }) => document.version === version);
+          if (!selectionContextEnabled()) return {};
+          const unchanged = () => selectionContextEnabled() && [...usageDocuments.values()].every(({ document, version }) => document.version === version);
           if (!unchanged()) throw new Error('相关调用源码已变更，请刷新调用关系。');
           const result = await runCodeAnalysis(signal, (complete) => {
             if (!unchanged()) return Promise.resolve({});
@@ -1269,16 +1276,32 @@ export async function activate(context: vscode.ExtensionContext, connectionPath 
           // 调用图据此造中心，不再从面板状态反推。
           return findCallRelationshipsAt(captured.uri, functionPosition, syntax, signal, 'code-analysis');
         },
-        ask: (explanation, question, turns, signal) => {
+        ask: async (explanation, question, turns, signal) => {
           // 追问工具（读文件 / 查定义 / 查调用者 / 列符号）：开关来自当前配置快照。
           // **不传 `beforeCall`**：`runCodeAnalysis` 包装的 `complete` 已经对每次真实
           // 请求判一次额度、记一笔（循环每轮都调它），再传一次会重复记账——这条路径
           // 的护栏本来就是逐请求生效的。
           rejectSensitive(input.material);
-          const agent = readingAgent();
-          return runCodeAnalysis(signal, (complete) => askCodeAnalysis(
-            input, explanation, question, turns, complete, signal, agent,
+          const toolkit = extraContextEnabled()
+            ? createFollowupReadingTools({ ...readingAnchor, enabled: extraContextEnabled }) : undefined;
+          const answer = await runCodeAnalysis(signal, (complete) => askCodeAnalysis(
+            input, explanation, question, turns, complete, signal, toolkit?.agent, toolkit !== undefined,
           ));
+          signal.throwIfAborted();
+          if (toolkit === undefined) return answer;
+          const links = toolkit.linksFor(answer);
+          for (const { id } of links) followupLinkTargets.set(id, () => toolkit.openLink(id));
+          while (followupLinkTargets.size > 64) {
+            const first = followupLinkTargets.keys().next();
+            if (first.done) break;
+            followupLinkTargets.delete(first.value);
+          }
+          return { answer, links };
+        },
+        openFollowupLink: async (id) => {
+          const open = followupLinkTargets.get(id);
+          if (!extraContextEnabled() || !open) throw new Error('该源码位置已失效，请重新追问。');
+          await open();
         },
         navigate: async (line) => {
           const document = await vscode.workspace.openTextDocument(captured.uri);

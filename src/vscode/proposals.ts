@@ -31,9 +31,9 @@ import * as vscode from 'vscode';
 
 import {
   LIVE_ENOUGH_TOTAL, LIVE_MAX_RESULTS, LIVE_PER_FILE_MATCHES, LIVE_CONTEXT_BEFORE, LIVE_CONTEXT_AFTER, LIVE_MIN_WORKSPACE_CHARS, LIVE_PHASE1_BUDGET_MS,
-  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern,
+  LIVE_PHASE2_BUDGET_MS, buildLiveSearchArgs, classifyHit, isCppLivePath, isLiveDefinition, liveLineDigest, liveWitnessDigest, rankLiveCandidates, fuzzyLiveSearchPattern,
 } from '../core/live-search.ts';
-import { normalizeProposalQuery } from '../core/proposal-query.ts';
+import { exactProposalName, normalizeProposalQuery } from '../core/proposal-query.ts';
 import type { FuzzyCandidate } from '../core/fuzzy.ts';
 import type { Logger } from '../core/log.ts';
 import type { ProposalItem } from '../core/panel-model.ts';
@@ -90,9 +90,11 @@ export function proposalScopeOf(document: vscode.TextDocument | undefined): Prop
 }
 
 /** Only rows actually shown by this panel may be opened. Never resolve a webview-supplied path. */
+interface ProposalTarget { uri: vscode.Uri; candidate: FuzzyCandidate }
+
 export class ProposalTargets {
   private epoch = 0;
-  private targets = new Map<string, { uri: vscode.Uri; candidate: FuzzyCandidate }>();
+  private targets = new Map<string, ProposalTarget>();
 
   begin(scope: ProposalScope | null) {
     const epoch = ++this.epoch;
@@ -108,7 +110,7 @@ export class ProposalTargets {
     return {
       bind: (candidates: readonly FuzzyCandidate[]): ProposalItem[] => {
         if (!scope || epoch !== this.epoch) return [];
-        const visible = new Map<string, { uri: vscode.Uri; candidate: FuzzyCandidate }>();
+        const visible = new Map<string, ProposalTarget>();
         const items: ProposalItem[] = [];
         for (const candidate of candidates) {
           const parts = candidate.path.split('/');
@@ -135,6 +137,11 @@ export class ProposalTargets {
     };
   }
 
+  captureLock(targetId: string, exactName: string): ProposalTarget | undefined {
+    const entry = this.targets.get(targetId);
+    return entry && entry.candidate.name === exactName && isLiveDefinition(entry.candidate) ? entry : undefined;
+  }
+
   async open(targetId: string): Promise<void> {
     const entry = this.targets.get(targetId);
     if (!entry) throw new Error('候选已更新，请从当前列表重新选择。');
@@ -143,43 +150,126 @@ export class ProposalTargets {
     if (!current || current.candidate.id !== entry.candidate.id || current.uri.toString() !== entry.uri.toString() ||
       current.candidate.sourceDigest !== entry.candidate.sourceDigest ||
       current.candidate.declaratorSnapshot?.digest !== entry.candidate.declaratorSnapshot?.digest) throw new Error('候选已更新，请重新选择。');
-    const { line, column, name, sourceDigest, usage } = entry.candidate;
-    const originalRow = line - 1;
-    const locate = (row: number): vscode.Range | undefined => {
-      if (!sourceDigest || row < 0 || row >= document.lineCount) return;
-      const text = document.lineAt(row).text;
-      if (liveLineDigest(text) !== sourceDigest) return;
-      const start = (column ?? 1) - 1;
-      // If only indentation changed, a unique occurrence is still safe.
-      const at = text.startsWith(name, start) ? start : (text.indexOf(name) === text.lastIndexOf(name) ? text.indexOf(name) : -1);
-      if (at < 0) return;
-      const { path, kind } = entry.candidate;
-      if (isCppLivePath(path) && ['function', 'method', 'class', 'enum', 'declaration'].includes(kind)) {
-        const before = [], after = [];
-        for (let i = Math.max(0, row - LIVE_CONTEXT_BEFORE); i < row; i++) before.push(document.lineAt(i).text);
-        for (let i = row + 1; i < Math.min(document.lineCount, row + 1 + LIVE_CONTEXT_AFTER); i++) after.push(document.lineAt(i).text);
-        const witness = entry.candidate.declaratorSnapshot;
-        if (witness && (before.length < witness.before || after.length < witness.after ||
-          liveWitnessDigest(witness.before ? before.slice(-witness.before) : [], after.slice(0,witness.after)) !== witness.digest)) return;
-        if (classifyHit({ path, line: row + 1, text, matchText: name, start: at, before, after })?.kind !== kind) return;
-      }
-      return new vscode.Range(row, at, row, at + name.length);
-    };
-    let range = locate(originalRow);
-    // Never substitute a nearby call-site for a removed definition. Only follow a unique
-    // identical definition signature; repeated usages are never relocated by proximity.
-    if (!range && !usage) {
-      const nearby: vscode.Range[] = [];
-      for (let row = Math.max(0, originalRow - 80); row < Math.min(document.lineCount, originalRow + 81); row++) {
-        const hit = locate(row);
-        if (hit) nearby.push(hit);
-      }
-      if (nearby.length === 1) range = nearby[0];
-    }
+    const range = locateProposal(document, entry.candidate);
     if (!range) throw new Error('源码已变化，无法确认原位置。请重新搜索。');
-    const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range });
+    const editor = await vscode.window.showTextDocument(document, { preview: false, selection: range, preserveFocus: true });
     editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
   }
+}
+
+/** Revalidate the same source witness for navigation and for a semantic lock. */
+function locateProposal(document: vscode.TextDocument, candidate: FuzzyCandidate): vscode.Range | undefined {
+  const { line, column, name, sourceDigest, usage } = candidate;
+  const originalRow = line - 1;
+  const locate = (row: number): vscode.Range | undefined => {
+    if (!sourceDigest || row < 0 || row >= document.lineCount) return;
+    const text = document.lineAt(row).text;
+    if (liveLineDigest(text) !== sourceDigest) return;
+    const start = (column ?? 1) - 1;
+    // If only indentation changed, a unique occurrence is still safe.
+    const at = text.startsWith(name, start) ? start : (text.indexOf(name) === text.lastIndexOf(name) ? text.indexOf(name) : -1);
+    if (at < 0) return;
+    const { path, kind } = candidate;
+    if (isCppLivePath(path) && ['function', 'method', 'class', 'enum', 'declaration'].includes(kind)) {
+      const before = [], after = [];
+      for (let i = Math.max(0, row - LIVE_CONTEXT_BEFORE); i < row; i++) before.push(document.lineAt(i).text);
+      for (let i = row + 1; i < Math.min(document.lineCount, row + 1 + LIVE_CONTEXT_AFTER); i++) after.push(document.lineAt(i).text);
+      const witness = candidate.declaratorSnapshot;
+      if (witness && (before.length < witness.before || after.length < witness.after ||
+        liveWitnessDigest(witness.before ? before.slice(-witness.before) : [], after.slice(0,witness.after)) !== witness.digest)) return;
+      if (classifyHit({ path, line: row + 1, text, matchText: name, start: at, before, after })?.kind !== kind) return;
+    }
+    return new vscode.Range(row, at, row, at + name.length);
+  };
+  let range = locate(originalRow);
+  // Never substitute a nearby call-site for a removed definition. Only follow a unique
+  // identical definition signature; repeated usages are never relocated by proximity.
+  if (!range && !usage) {
+    const nearby: vscode.Range[] = [];
+    for (let row = Math.max(0, originalRow - 80); row < Math.min(document.lineCount, originalRow + 81); row++) {
+      const hit = locate(row);
+      if (hit) nearby.push(hit);
+    }
+    if (nearby.length === 1) range = nearby[0];
+  }
+  return range;
+}
+
+const LOCK_LOOKUP_TIMEOUT_MS = 3000;
+
+async function semanticLockCandidates(entry: ProposalTarget, scope: ProposalScope, signal: AbortSignal): Promise<FuzzyCandidate[]> {
+  const document = await vscode.workspace.openTextDocument(entry.uri);
+  const range = locateProposal(document, entry.candidate);
+  if (!range || signal.aborted) return [];
+  const version = document.version;
+  const roots = [scope.rootUri, ...(scope.otherRoots ?? [])];
+  const ensureRoot = (uri: vscode.Uri) => roots.flatMap(root => {
+    if (root.scheme !== uri.scheme || root.authority !== uri.authority) return [];
+    const relative = path.relative(root.fsPath, uri.fsPath);
+    return relative && !path.isAbsolute(relative) && !relative.split(path.sep).includes('..') ? [{ root, relative }] : [];
+  }).sort((a,b) => b.root.fsPath.length - a.root.fsPath.length)[0];
+  if (!ensureRoot(entry.uri)) return [];
+  const selected = { ...entry.candidate, line: range.start.line + 1, column: range.start.character + 1 };
+  const resolved: FuzzyCandidate[] = [selected];
+  const seen = new Set([JSON.stringify([entry.uri.toString(), range.start.line, range.start.character])]);
+  const shortName = entry.candidate.name.split(/::|[.]/u).at(-1)!;
+  // Put the cursor on the symbol itself, not on the namespace/class qualifier.
+  const cursor = new vscode.Position(range.start.line, range.end.character - shortName.length + (shortName.startsWith('~') ? 1 : 0));
+  type ProviderLocation = vscode.Location | vscode.LocationLink;
+  const lookup = async (command: string): Promise<readonly ProviderLocation[]> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return (await Promise.race([
+        Promise.resolve(vscode.commands.executeCommand<ProviderLocation[]>(command, entry.uri, cursor)),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), LOCK_LOOKUP_TIMEOUT_MS); }),
+      ])) ?? [];
+    } catch { return []; }
+    finally { if (timer !== undefined) clearTimeout(timer); }
+  };
+  const [declarations, references] = await Promise.all([
+    lookup('vscode.executeDeclarationProvider'), lookup('vscode.executeReferenceProvider'),
+  ]);
+  if (signal.aborted || document.version !== version) return [];
+  const documents = new Map([[entry.uri.toString(), document]]);
+  for (const [kind, locations] of [['declaration', declarations], ['usage', references]] as const) {
+    for (const location of locations.slice(0, LIVE_MAX_RESULTS * 2)) {
+      if (signal.aborted) return [];
+      if (resolved.length >= LIVE_MAX_RESULTS) break;
+      const target = 'targetUri' in location ? location.targetUri : location.uri;
+      const at = ('targetUri' in location ? location.targetSelectionRange : location.range)?.start;
+      if (!target || !at) continue;
+      const scoped = ensureRoot(target);
+      if (!scoped) continue;
+      const key = JSON.stringify([target.toString(), at.line, at.character]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        let targetDoc = documents.get(target.toString());
+        if (!targetDoc) {
+          targetDoc = await vscode.workspace.openTextDocument(target);
+          documents.set(target.toString(), targetDoc);
+        }
+        if (at.line >= targetDoc.lineCount) continue;
+        const text = targetDoc.lineAt(at.line).text;
+        if (!text.startsWith(shortName, at.character) || /[A-Za-z0-9_]/u.test(text[at.character + shortName.length] ?? '')) continue;
+        const rel = scoped.relative.split(path.sep).join('/');
+        const before: string[] = [], after: string[] = [];
+        for (let i = Math.max(0, at.line - LIVE_CONTEXT_BEFORE); i < at.line; i++) before.push(targetDoc.lineAt(i).text);
+        for (let i = at.line + 1; i < Math.min(at.line + 1 + LIVE_CONTEXT_AFTER, targetDoc.lineCount); i++) after.push(targetDoc.lineAt(i).text);
+        const evidence = classifyHit({path:rel, line:at.line+1, text, matchText:shortName, start:at.character, before, after});
+        if (!evidence || evidence.kind === 'text' || (kind === 'declaration' && evidence.kind !== 'declaration')) continue;
+        // References providers can return declarations too. Keep one ordered category per location.
+        const resolvedKind = evidence.kind === 'declaration' ? 'declaration' : kind;
+        if (resolvedKind === 'usage' && !evidence.usage) continue;
+        resolved.push({ id:key, name:shortName, kind:resolvedKind, usage:resolvedKind==='usage', path:rel, searchRoot:scoped.root.toString(),
+          line:at.line+1, column:at.character+1, signature:text.trim().slice(0,200), sourceDigest:liveLineDigest(text),
+          ...(resolvedKind === 'declaration' ? { declaratorSnapshot:{ before:before.length, after:after.length, digest:liveWitnessDigest(before,after) } } : {}),
+        });
+      } catch { /* Editor/provider results can become stale while reading a document. */ }
+    }
+  }
+  return document.version === version ? [selected, ...resolved.slice(1)
+    .sort((a,b) => Number(b.kind === 'declaration') - Number(a.kind === 'declaration'))] : [];
 }
 
 /** 一条搜索的生命周期句柄：给调用方 abort，并判断结果是否已过期。 */
@@ -216,9 +306,14 @@ export function searchProposals(
     logger: Pick<Logger, 'warn'>;
     /** 预算覆盖，仅测试用。 */
     budgets?: { phase1?: number; phase2?: number };
+    lockedTargetId?: string;
   },
 ): ProposalSearch {
   const query = normalizeProposalQuery(rawQuery);
+  // Capture only a previously bound definition before resetting the active epoch.
+  const exactName = exactProposalName(query);
+  const lockedTargetId = options.lockedTargetId;
+  const locked = exactName && lockedTargetId ? options.targets.captureLock(lockedTargetId, exactName) : undefined;
   const controller = new AbortController();
   const bound = options.targets.begin(options.scope);
   const abort = () => { controller.abort(); bound.clear(); };
@@ -235,6 +330,17 @@ export function searchProposals(
     return { abort, done: Promise.resolve() };
   }
 
+  if (lockedTargetId !== undefined) {
+    options.emit({ query, status: 'loading', items: [] });
+    const done = (async () => {
+      let matches: FuzzyCandidate[] = [];
+      try { if (locked) matches = await semanticLockCandidates(locked, scope, controller.signal); }
+      catch (error) { options.logger.warn('panel.proposals.lock-failed', { error: error instanceof Error ? error.message : 'unknown' }); }
+      if (!controller.signal.aborted) options.emit({ query, status: 'ready', items: bound.bind(matches), final: true });
+    })();
+    return {abort, done};
+  }
+  const definitionsOnly = exactName === undefined;
   const binary = findRipgrep();
   const phase1Budget = options.budgets?.phase1 ?? LIVE_PHASE1_BUDGET_MS;
   const phase2Budget = options.budgets?.phase2 ?? LIVE_PHASE2_BUDGET_MS;
@@ -243,8 +349,8 @@ export function searchProposals(
   const run = async (target: string, budgetMs: number, perFile = LIVE_PER_FILE_MATCHES, root = scope.rootUri, pattern?: string): Promise<LiveSearchResult> => {
     const result = await runLiveSearch(
     binary,
-    buildLiveSearchArgs(query, target, perFile, pattern),
-    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal },
+    buildLiveSearchArgs(query, target, definitionsOnly ? null : perFile, pattern),
+    { query, cwd: root.fsPath, target, budgetMs, currentPath: root === scope.rootUri ? scope.currentPath : undefined, signal, definitionsOnly },
     options.logger,
     );
     return {...result, candidates: result.candidates.map(c => ({...c, searchRoot: root.toString(), id: JSON.stringify([root.toString(),c.id])}))};
@@ -267,13 +373,13 @@ export function searchProposals(
       return;
     }
 
-    const localOnly = query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
+    const localOnly = definitionsOnly && query.trim().length < LIVE_MIN_WORKSPACE_CHARS;
     const fuzzyPattern = fuzzyLiveSearchPattern(query);
-    const definitions = phase1.candidates.filter(c => !c.usage && c.kind !== 'declaration').length;
+    const definitions = phase1.candidates.filter(isLiveDefinition).length;
     // rg's per-file max can hide a definition after six calls, even at the workspace root.
     const counts = new Map<string, number>();
     for (const c of phase1.candidates) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
-    const saturated = [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
+    const saturated = !definitionsOnly && [...counts.values()].some(count => count >= LIVE_PER_FILE_MATCHES);
     const expand = definitions < LIVE_ENOUGH_TOTAL && (scope.localTarget !== '.' || phase1.truncated || saturated);
     const roots = localOnly ? [] : [...(expand || fuzzyPattern ? [scope.rootUri] : []), ...(scope.otherRoots ?? [])];
     // Literal matches are shown before the broader, bounded fuzzy pass.

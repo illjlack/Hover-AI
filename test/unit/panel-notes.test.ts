@@ -34,12 +34,8 @@ test('notes remain available when AI explanation fails and treat markup as text'
   await ui.push({ notes: { anchor, items: [{ id: 'existing', anchor, text: '<img src=x onerror=alert(1)>', updatedAt: '2026-12-03T08:00:00Z' }], status: 'ready' } });
   assert.match(ui.byId('notes').textContent, /<img/);
   assert.equal(ui.byId('notes').querySelector('img'), null);
-  assert.equal(ui.byId('related').tagName, 'SECTION');
-  assert.equal(ui.byId('related').hidden, false);
+  assert.equal(ui.byId('related'), null);
   assert.match(ui.byId('notes').textContent, /相关笔记/);
-  ui.byId('related-actions').querySelectorAll('button')[1]!.click();
-  assert.equal(ui.posted.at(-1)!.type, 'refresh-calls');
-  assert.equal(ui.posted.at(-1)!.analysisId, 3);
 });
 
 test('saving retains the editor DOM and adopts the new id for later edits', async () => {
@@ -110,10 +106,10 @@ test('oversized notes show a character limit error without discarding the draft'
   assert.equal(input.value.length, 20001);
 });
 
-test('loading explanations keep navigation, notes, pin and connection settings available', async () => {
+test('loading explanations keep notes, pin and connection settings available', async () => {
   const ui = await start();
   await ui.push({ codeAnalysis: { id: 3, kind: 'selection', subtitle: 'demo.cpp:8–12', status: 'loading', sourceLine: 8, canShowCalls: true } });
-  assert.equal(ui.byId('related').hidden, false);
+  assert.equal(ui.byId('related'), null);
   assert.equal(ui.byId('notes').hidden, false);
   const pin = ui.byId('tools').querySelector('.panel-pin')!;
   assert.equal(pin.getAttribute('aria-pressed'), 'false');
@@ -127,70 +123,4 @@ test('loading explanations keep navigation, notes, pin and connection settings a
   ui.byId('tools').querySelector('.panel-connection')!.click();
   assert.equal(ui.posted.at(-1)!.type, 'configure-connection');
   assert.equal(ui.posted.at(-1)!.analysisId, 3);
-  ui.byId('related-actions').querySelectorAll('button')[1]!.click();
-  assert.equal(ui.posted.at(-1)!.type, 'refresh-calls');
-});
-
-test('related usages show source and jump links before AI purpose explanations arrive', async () => {
-  const ui = await start();
-  const preview = 'void Caller::Run() {\n  target("<img src=x onerror=alert(1)>");\n}';
-  const calls = { kind: 'ready' as const, explanationStatus: 'loading' as const,
-    groups: [{ name: 'Caller::Run', definitionId: 'caller-definition', sites: [
-      { id: 'usage-1', label: 'src/caller.cpp:42', column: 3, preview },
-    ] }] };
-  await ui.push({ codeAnalysis: { id: 3, kind: 'selection', subtitle: 'demo.cpp:8–12', status: 'loading' }, incomingCalls: calls });
-  const section = ui.byId('callers');
-  assert.equal(section.hidden, false);
-  assert.match(section.textContent, /相关用法 · 谁调用它/);
-  assert.match(section.textContent, /正在解释这些调用的用途/);
-  assert.equal(section.querySelector('.panel-call-preview')!.querySelector('code')!.textContent, preview);
-  assert.equal(section.querySelector('img'), null, 'actual source excerpts are always displayed as text');
-  section.querySelector('.panel-caller-sites')!.querySelector('.panel-call-site')!.click();
-  assert.equal(ui.posted.at(-1)!.type, 'jump-to-call');
-  assert.equal(ui.posted.at(-1)!.id, 'usage-1');
-  assert.equal(ui.posted.at(-1)!.analysisId, 3);
-  const explained = { ...calls, explanationStatus: 'ready' as const,
-    groups: [{ ...calls.groups[0]!, sites: [{ ...calls.groups[0]!.sites[0]!, explanation: '启动过程中调用 target，准备后续资源。<script>unsafe()</script>' }] }] };
-  await ui.push({ incomingCalls: explained });
-  assert.equal(section.querySelector('.panel-usage-progress'), null);
-  assert.match(section.querySelector('.panel-call-explanation')!.textContent, /启动过程中调用 target/);
-  assert.equal(section.querySelector('script'), null);
-  assert.equal(section.querySelector('.panel-call-preview')!.textContent, preview);
-  assert.match(ui.byId('code-analysis').textContent, /正在解释/, 'usage progress must not depend on or finish the main explanation');
-});
-
-test('purpose explanation failure preserves every source excerpt and navigation target', async () => {
-  const ui = await start();
-  const failed = { kind: 'ready' as const, explanationStatus: 'failed' as const, explanationMessage: '用途说明服务暂不可用。',
-    groups: [{ name: 'Caller', sites: [{ id: 'usage-2', label: 'caller.cpp:7', column: 4, preview: '  target();' }] }] };
-  await ui.push({ incomingCalls: failed });
-  const section = ui.byId('callers');
-  assert.match(section.textContent, /用途说明服务暂不可用/);
-  assert.equal(section.querySelector('.panel-call-preview')!.textContent, '  target();');
-  section.querySelector('.panel-call-site')!.click();
-  assert.equal(ui.posted.at(-1)!.id, 'usage-2');
-  assert.equal(section.querySelector('.panel-usage-progress'), null);
-});
-
-test('related usages explicitly report empty/error results and support outgoing previews too', async () => {
-  const ui = await start();
-  await ui.push({ incomingCalls: { kind: 'ready', groups: [] } });
-  assert.match(ui.byId('callers').textContent, /未找到当前项目中的相关用法/);
-  assert.equal(ui.byId('callers').querySelector('.panel-callers-groups'), null);
-  const outgoing = { kind: 'ready' as const, explanationStatus: 'ready' as const,
-    groups: [{ name: 'Prepare', definitionId: 'prepare-definition', sites: [
-      { id: 'prepare-call', label: 'demo.cpp:9', column: 2, preview: '  Prepare();', explanation: '先准备后续需要的资源。' },
-    ] }] };
-  await ui.push({ incomingCalls: { kind: 'message', message: '源码索引暂不可用，请稍后刷新。' }, outgoingCalls: outgoing });
-  assert.match(ui.byId('callers').textContent, /源码索引暂不可用/);
-  const section = ui.byId('callees');
-  assert.match(section.textContent, /它用到的函数/);
-  assert.equal(section.querySelector('.panel-call-preview')!.textContent, '  Prepare();');
-  assert.equal(section.querySelector('.panel-call-explanation')!.textContent, '先准备后续需要的资源。');
-  section.querySelector('.panel-definition-link')!.click();
-  assert.equal(ui.posted.at(-1)!.id, 'prepare-definition');
-  section.querySelector('.panel-caller-sites')!.querySelector('.panel-call-site')!.click();
-  assert.equal(ui.posted.at(-1)!.id, 'prepare-call');
-  await ui.push({ outgoingCalls: { kind: 'ready', groups: [] } });
-  assert.match(section.textContent, /未找到它用到的函数/);
 });

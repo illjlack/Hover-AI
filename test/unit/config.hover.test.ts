@@ -37,12 +37,13 @@ function singleNotice(notices: readonly ClampNotice[], key: string): ClampNotice
 
 // ---------------------------------------------------------------- 默认值
 
-test('DEFAULT_HOVER_SETTINGS: 20 项逐条对齐 03 §7.3（外加 followupTools 与 hoverCompact）', () => {
+test('DEFAULT_HOVER_SETTINGS: 默认值与配置清单对齐', () => {
   // 前 18 项必须与 03 §7.3 的清单表逐字一致；改任何一项都要先改文档。
   // 第 19、20 项是 03 §7.3 旧表外新增的开关（`followupTools` / `hoverCompact`），
   // 规格的唯一来源是 `core/config.ts` 的接口注释与 `package.json` 的清单。
   assert.equal(DEFAULT_HOVER_SETTINGS.enabled, true);
-  assert.equal(DEFAULT_HOVER_SETTINGS.followupTools, false);
+  assert.equal(DEFAULT_HOVER_SETTINGS.followupTools, true);
+  assert.equal(DEFAULT_HOVER_SETTINGS.selectionContextTools, false);
   assert.deepEqual(DEFAULT_HOVER_SETTINGS.enabledLanguages, ['cpp', 'c']);
   assert.equal(DEFAULT_HOVER_SETTINGS.baseUrl, 'http://gateway.example.invalid');
   assert.equal(DEFAULT_HOVER_SETTINGS.model, 'deepseek-v4.1-flash');
@@ -77,9 +78,9 @@ test('HOVER_NUMBER_KEYS: 恰好 12 个数值项，与 HoverSettings 的 number �
   for (const key of HOVER_NUMBER_KEYS) {
     assert.equal(typeof DEFAULT_HOVER_SETTINGS[key], 'number', `${key} 的默认值应是 number`);
   }
-  // 20 项 = 12 数值 + 3 boolean（enabled / followupTools / hoverCompact）+ 1 string[]
+  // 21 项 = 12 数值 + 4 boolean + 1 string[]
   // + 2 string + 2 enum。
-  assert.equal(Object.keys(DEFAULT_HOVER_SETTINGS).length, 20);
+  assert.equal(Object.keys(DEFAULT_HOVER_SETTINGS).length, 21);
 });
 
 // ---------------------------------------------------------------- 空输入
@@ -116,6 +117,7 @@ test('normalizeHoverSettings: 合法值原样保留，不产生 notice', () => {
   const raw: Partial<Record<keyof HoverSettings, unknown>> = {
     enabled: false,
     followupTools: false,
+    selectionContextTools: true,
     enabledLanguages: ['cpp'],
     baseUrl: 'http://example.internal',
     model: 'other-model',

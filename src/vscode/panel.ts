@@ -47,6 +47,7 @@ import {
   switchSymbol,
   toRenderTree,
   type ChatTurn,
+  type FollowupSourceLink,
   type LayerState,
   type PanelInboundMessage,
   type PanelLayer,
@@ -110,7 +111,9 @@ interface CodeAnalysisActions {
   findCalls?(signal: AbortSignal): Promise<CallRelationships>;
   getCallUsages?(calls: CallRelationships, signal: AbortSignal): Promise<readonly CallUsageInput[]>;
   explainCallUsages?(usages: readonly CallUsageInput[], signal: AbortSignal): Promise<Record<string, string>>;
-  ask?(explanation: CodeAnalysisResult, question: string, history: readonly ChatTurn[], signal: AbortSignal): Promise<string>;
+  ask?(explanation: CodeAnalysisResult, question: string, history: readonly ChatTurn[], signal: AbortSignal):
+    Promise<string | { answer: string; links: readonly FollowupSourceLink[] }>;
+  openFollowupLink?(id: string): Promise<void>;
 }
 
 /** 请求在途时刷新已用时长的间隔（只用于 8s 进度提示，不是超时判定）。 */
@@ -189,7 +192,7 @@ export interface PanelDeps {
    * 返回的句柄用于取消（用户继续输入时 abort 上一次搜索，`runLiveSearch` 据此
    * SIGTERM 子进程）。可选：不传时面板的输入框只保留「按一次查一次」的旧行为。
    */
-  findProposals?: (query: string) => { abort(): void };
+  findProposals?: (query: string, lockedTargetId?: string) => { abort(): void };
   /** 点了候选列表里的一条：打开该文件并定位。可选，不传时提示未接入。 */
   openProposal?: (targetId: string) => Promise<void>;
   filterProposals?: (query: string, items: readonly ProposalItem[], signal: AbortSignal, searchMetadataOnly?: boolean) => Promise<SearchFilterResult>;
@@ -872,9 +875,13 @@ export class PanelController {
     this.pushState();
     let chat: NonNullable<typeof review.chat>;
     try {
-      const answer = await this.withTimeout(ask({ reading, sections }, question, recentTurnsForPrompt(turns),
+      const result = await this.withTimeout(ask({ reading, sections }, question, recentTurnsForPrompt(turns),
         controller.signal), controller, CODE_ANALYSIS_TIMEOUT_MS);
-      chat = { turns: [...turns, { question, answer, at: Date.now(), bodyHash: null }], busy: false };
+      const answer = typeof result === 'string' ? result : result.answer;
+      const sourceLinks = typeof result === 'string' || review.kind === 'history' ? undefined
+        : result.links.filter(({ id }) => /^[A-Za-z0-9_-]{1,128}$/.test(id) && answer.includes(`[[src:${id}]]`));
+      chat = { turns: [...turns, { question, answer, at: Date.now(), bodyHash: null,
+        ...(sourceLinks?.length ? { sourceLinks } : {}) }], busy: false };
     } catch (err) {
       chat = { turns, busy: false, pendingQuestion: question, error: err instanceof PanelTimeoutError
         ? '追问超时，请重新发送。' : this.failureMessage(err) };
@@ -1261,7 +1268,11 @@ export class PanelController {
       }
       this.deps.log('panel.message', { type: message.type });
       if (message.type === 'ready') this.onReady(viewType, attachment);
-      else {
+      else if (message.type === 'open-proposal') {
+        void this.openProposalAt(message.targetId, message.activationId, 'view' in attachment ? attachment.view.webview : attachment.webview);
+      } else if (message.type === 'find-proposals' || message.type === 'filter-proposals' || message.type === 'restore-proposals') {
+        this.dispatch(message);
+      } else {
         const analysisId = (raw as { analysisId?: unknown }).analysisId;
         if (analysisId === this.state.codeAnalysis?.id) this.dispatch(message);
       }
@@ -1317,16 +1328,12 @@ export class PanelController {
     if (message.type === 'find-proposals') {
       // 相关跳转里的输入框：边输入边搜，候选推回面板而不是弹 QuickPick。
       // 同样独立于当前选区，放在两条主分支之前。
-      this.findProposals(message.query);
+      this.findProposals(message.query, message.lockedTargetId);
       return;
     }
     if (message.type === 'filter-proposals' || message.type === 'restore-proposals') {
       if (message.type === 'filter-proposals') void this.filterProposalSnapshot(message.query);
       else this.restoreProposalSnapshot(message.query);
-      return;
-    }
-    if (message.type === 'open-proposal') {
-      void this.openProposalAt(message.targetId);
       return;
     }
     if (message.type === 'save-note' || message.type === 'delete-note') {
@@ -1354,6 +1361,16 @@ export class PanelController {
       if (message.type === 'jump-to-call') void this.jumpToCall(message.id);
       const actions = this.codeAnalysisActions;
       const review = this.state.codeAnalysis;
+      if (message.type === 'openFollowupLink') {
+        if (review?.status === 'ready' && review.kind !== 'history'
+          && review.chat?.turns.some(turn => turn.sourceLinks?.some(link => link.id === message.id))) {
+          void actions.openFollowupLink?.(message.id).catch((error: unknown) => {
+            this.deps.log('panel.followup.sourceOpenFailed', { error: errorText(error) });
+            this.notifyUser('无法打开此源码位置，请重新追问后再试。', 'warning');
+          });
+        }
+        return;
+      }
       let task: Promise<void> | undefined;
       if (message.type === 'jump-to-selection-line'
         && (message.line === review?.sourceLine || (review?.status === 'ready' && review.reading?.steps.some((step) => step.start === message.line)))) {
@@ -1720,22 +1737,25 @@ export class PanelController {
    * `query === ''` 也要执行：用户清空输入时要把列表撤掉，而撤销同样走这一条
    * （`searchProposals` 会立刻 emit 一个空列表）。
    */
-  private findProposals(query: string): void {
+  private findProposals(query: string, lockedTargetId?: string): void {
     this.suppressProposalAuto = false;
     this.proposalFilter?.abort();
     this.proposalSnapshot = undefined;
-    this.proposalSearch?.abort();
+    const previousSearch = this.proposalSearch;
     this.proposalSearch = undefined;
     const action = this.deps.findProposals;
-    if (action === undefined) {
-      this.notifyUser('当前面板未接入边输入边搜。', 'warning');
-      return;
-    }
     try {
-      this.proposalSearch = action(query);
+      if (action === undefined) {
+        this.notifyUser('当前面板未接入边输入边搜。', 'warning');
+        return;
+      }
+      // On exact lock the host first resolves the selected ID from the preceding snapshot.
+      this.proposalSearch = action(query, lockedTargetId);
     } catch (err) {
       this.deps.log('panel.proposals.failed', { error: errorText(err) });
       this.notifyUser(`搜索失败：${errorText(err)}`, 'warning');
+    } finally {
+      previousSearch?.abort();
     }
   }
 
@@ -1825,16 +1845,22 @@ export class PanelController {
   }
 
   /** 点了候选：打开文件并定位；失败落 `notifyUser`，不静默。 */
-  private async openProposalAt(targetId: string): Promise<void> {
+  private async openProposalAt(targetId: string, activationId: number | undefined, webview: vscode.Webview): Promise<void> {
+    const finish = (ok: boolean): void => {
+      if (activationId !== undefined) this.postToWebview(webview, { type: 'proposal-opened', targetId, activationId, ok });
+    };
     const action = this.deps.openProposal;
     if (action === undefined) {
+      finish(false);
       this.notifyUser('当前面板未接入候选跳转。', 'warning');
       return;
     }
     try {
       await action(targetId);
+      finish(true);
       this.deps.log('panel.proposal.open', {});
     } catch (err) {
+      finish(false);
       this.deps.log('panel.proposal.open-failed', { error: errorText(err) });
       this.notifyUser(`定位失败：${errorText(err)}`, 'warning');
     }
